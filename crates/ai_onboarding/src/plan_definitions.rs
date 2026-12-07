@@ -13,16 +13,9 @@ impl PlanDefinitions {
             .child(ListBulletItem::new("Unlimited use of external agents"))
     }
 
-    pub fn sign_in_upsell(&self) -> impl IntoElement {
-        List::new()
-            .child(ListBulletItem::new("Unlimited edit predictions"))
-            .child(ListBulletItem::new("$5 of GPT Luna"))
-            .child(ListBulletItem::new("No credit card required"))
-    }
-
     pub fn pro_trial(&self, period: bool) -> impl IntoElement {
         List::new()
-            .child(ListBulletItem::new("$5 of GPT Luna"))
+            .child(ListBulletItem::new("$5 of tokens in Zed agent"))
             .child(ListBulletItem::new("Unlimited edit predictions"))
             .when(period, |this| {
                 this.child(ListBulletItem::new(
@@ -53,7 +46,7 @@ impl PlanDefinitions {
     pub fn student_plan(&self) -> impl IntoElement {
         List::new()
             .child(ListBulletItem::new("Unlimited edit predictions"))
-            .child(ListBulletItem::new("$10/month in GPT Luna credits"))
+            .child(ListBulletItem::new("$10/month in Zed agent credits"))
             .child(ListBulletItem::new(
                 "Optional credit packs for additional usage",
             ))

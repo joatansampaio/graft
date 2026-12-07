@@ -529,7 +529,7 @@ fn zed_ai_description(
     is_connected: bool,
     plan: Option<Plan>,
     is_zed_model_provider_enabled: bool,
-    eligible_for_trial: bool,
+    _eligible_for_trial: bool,
 ) -> &'static str {
     if !is_connected {
         return "Sign in to have access to Zed's complete agentic experience with hosted models.";
@@ -540,10 +540,10 @@ fn zed_ai_description(
             "You have access to Zed's hosted models through your Pro subscription."
         }
         Some(Plan::ZedProTrial) => {
-            "Your Pro trial includes $5 of GPT Luna and unlimited edit predictions for 14 days from trial start."
+            "Your Pro trial includes $5 of hosted model usage and unlimited edit predictions for 14 days from trial start."
         }
         Some(Plan::ZedStudent) => {
-            "Your Student subscription includes hosted AI access to GPT Luna."
+            "Your Student subscription includes access to Zed's hosted models."
         }
         Some(Plan::ZedBusiness) => {
             if is_zed_model_provider_enabled {
@@ -558,13 +558,7 @@ fn zed_ai_description(
         Some(Plan::DeltaTrial | Plan::DeltaPayAsYouGo) => {
             "Your organization is on a Delta plan. Create a new organization to subscribe to Zed."
         }
-        Some(Plan::ZedFree) | None => {
-            if eligible_for_trial {
-                "Start a free trial with $5 of GPT Luna and unlimited edit predictions for 14 days from trial start."
-            } else {
-                "Subscribe for access to Zed's hosted models."
-            }
-        }
+        Some(Plan::ZedFree) | None => "Subscribe for access to Zed's hosted models.",
     }
 }
 

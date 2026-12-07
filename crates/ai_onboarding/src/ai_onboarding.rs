@@ -167,13 +167,12 @@ impl ZedAiOnboarding {
             .gap_1()
             .child(Headline::new("Welcome to Zed AI"))
             .child(
-                Label::new("Sign in to try GPT Luna. Your 14 days begin when you start the trial.")
+                Label::new("Sign in to use Zed's hosted AI features.")
                     .color(Color::Muted)
                     .mb_2(),
             )
-            .child(PlanDefinitions.sign_in_upsell())
             .child(
-                Button::new("sign_in", "Sign In to Try GPT Luna")
+                Button::new("sign_in", "Sign In")
                     .disabled(signing_in)
                     .full_width()
                     .style(ButtonStyle::Tinted(ui::TintColor::Accent))

@@ -1242,7 +1242,7 @@ impl EditPredictionButton {
 
                 if zed_cloud_has_no_active_subscription {
                     menu = menu
-                        .header("Zed AI")
+                        .header("Zed Hosted")
                         .item(
                             ContextMenuEntry::new(
                                 "This organization has no active subscription",

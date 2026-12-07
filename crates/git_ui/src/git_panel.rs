@@ -28,7 +28,9 @@ use branch_mode::{BranchBase, ChangesMode};
 use client::zed_urls;
 use collections::{BTreeMap, HashMap, HashSet};
 use db::kvp::KeyValueStore;
-use editor::{Editor, EditorElement, EditorMode, MultiBuffer, MultiBufferOffset, SizingBehavior};
+use editor::{
+    Editor, EditorElement, EditorMode, HighlightKey, MultiBuffer, MultiBufferOffset, SizingBehavior,
+};
 use editor::{EditorStyle, RewrapOptions};
 use file_icons::FileIcons;
 use futures::StreamExt as _;
@@ -65,7 +67,7 @@ use language_model::{
     LanguageModelRequestMessage, Role,
 };
 use menu;
-use multi_buffer::ExcerptBoundaryInfo;
+use multi_buffer::{ExcerptBoundaryInfo, MultiBufferRow};
 use notifications::status_toast::StatusToast;
 use project::{
     Fs, Project, ProjectPath,
@@ -1449,6 +1451,14 @@ pub(crate) fn commit_message_editor(
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) -> Editor {
+    cx.subscribe(&commit_message_buffer, |editor, _, event, cx| {
+        if matches!(event, BufferEvent::Edited { .. }) {
+            update_commit_title_overflow_highlight(editor, cx);
+        }
+    })
+    .detach();
+    cx.observe_global::<SettingsStore>(update_commit_title_overflow_highlight)
+        .detach();
     let buffer = cx.new(|cx| MultiBuffer::singleton(commit_message_buffer, cx));
     let max_lines = if in_panel { MAX_PANEL_EDITOR_LINES } else { 18 };
     let mut commit_editor = Editor::new(
@@ -1465,7 +1475,6 @@ pub(crate) fn commit_message_editor(
     commit_editor.set_use_autoclose(false);
     commit_editor.set_show_gutter(false, cx);
     commit_editor.set_use_modal_editing(true);
-    commit_editor.set_show_wrap_guides(false, cx);
     commit_editor.set_show_indent_guides(false, cx);
     let placeholder = placeholder.unwrap_or("Enter commit message".into());
     commit_editor.set_placeholder_text(&placeholder, window, cx);
@@ -1480,7 +1489,37 @@ pub(crate) fn commit_message_editor(
                 .action("Paste", Box::new(editor::actions::Paste))
         }))
     });
+    update_commit_title_overflow_highlight(&mut commit_editor, cx);
     commit_editor
+}
+
+/// Underlines the part of the commit title that runs past `commit_title_max_length`.
+fn update_commit_title_overflow_highlight(editor: &mut Editor, cx: &mut Context<Editor>) {
+    let max_title_length = GitPanelSettings::get_global(cx).commit_title_max_length;
+    let snapshot = editor.buffer().read(cx).snapshot(cx);
+    let title_end = language::Point::new(0, snapshot.line_len(MultiBufferRow(0)));
+    let title = snapshot
+        .text_for_range(language::Point::zero()..title_end)
+        .collect::<String>();
+    let Some(overflow_start) = commit_title_overflow_start(&title, max_title_length) else {
+        editor.clear_highlights(HighlightKey::CommitTitleOverflow, cx);
+        return;
+    };
+    let overflow = snapshot.anchor_after(language::Point::new(0, overflow_start as u32))
+        ..snapshot.anchor_before(title_end);
+    editor.highlight_text(
+        HighlightKey::CommitTitleOverflow,
+        vec![overflow],
+        gpui::HighlightStyle {
+            underline: Some(gpui::UnderlineStyle {
+                color: Some(cx.theme().status().warning),
+                thickness: px(1.),
+                wavy: true,
+            }),
+            ..Default::default()
+        },
+        cx,
+    );
 }
 
 impl GitPanel {
@@ -10988,7 +11027,18 @@ impl Component for PanelRepoFooter {
 }
 
 pub(crate) fn commit_title_exceeds_limit(title: &str, max_length: usize) -> bool {
-    max_length > 0 && title.chars().count() > max_length
+    commit_title_overflow_start(title, max_length).is_some()
+}
+
+/// The byte offset of the first character past the limit, if the title has one.
+fn commit_title_overflow_start(title: &str, max_length: usize) -> Option<usize> {
+    if max_length == 0 {
+        return None;
+    }
+    title
+        .char_indices()
+        .nth(max_length)
+        .map(|(offset, _)| offset)
 }
 
 #[cfg(test)]
@@ -15651,6 +15701,15 @@ mod tests {
 
         // Empty title never exceeds a positive limit
         assert!(!commit_title_exceeds_limit("", 72));
+    }
+
+    #[test]
+    fn test_commit_title_overflow_start() {
+        assert_eq!(commit_title_overflow_start("abcde", 5), None);
+        assert_eq!(commit_title_overflow_start("abcdef", 5), Some(5));
+        // The offset is in bytes, so it lands on a character boundary.
+        assert_eq!(commit_title_overflow_start("あいう", 2), Some(6));
+        assert_eq!(commit_title_overflow_start("anything goes", 0), None);
     }
 
     #[gpui::test]

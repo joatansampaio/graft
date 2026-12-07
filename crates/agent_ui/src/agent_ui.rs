@@ -3,6 +3,7 @@ pub mod agent_connection_store;
 mod agent_diff;
 mod agent_panel;
 mod agent_registry_ui;
+mod agent_shortcuts;
 mod buffer_codegen;
 mod completion_provider;
 mod config_options;
@@ -76,6 +77,7 @@ pub use crate::agent_panel::{
     AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo, TerminalId, ThreadTitleRegenerationResult,
 };
 use crate::agent_registry_ui::AgentRegistryPage;
+pub use crate::agent_shortcuts::AgentShortcuts;
 pub use crate::inline_assistant::InlineAssistant;
 pub use crate::message_editor::MessageEditorEvent;
 pub use crate::thread_metadata_store::ThreadId;
@@ -478,6 +480,12 @@ pub struct NewExternalAgentThread {
     /// The agent id to use for the conversation.
     #[serde(deserialize_with = "deserialize_external_agent_id")]
     agent: AgentId,
+}
+
+impl NewExternalAgentThread {
+    pub fn new(agent: AgentId) -> Self {
+        Self { agent }
+    }
 }
 
 fn deserialize_external_agent_id<'de, D>(deserializer: D) -> Result<AgentId, D::Error>
