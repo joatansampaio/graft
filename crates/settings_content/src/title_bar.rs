@@ -114,6 +114,16 @@ pub struct TitleBarSettingsContent {
     ///
     /// Default: false
     pub show_branch_status_icon: Option<bool>,
+    /// The color of the project name in the title bar, as a hex string
+    /// (e.g. "#e5c07b"). When unset, the theme's muted text color is used.
+    ///
+    /// Default: null
+    pub project_name_color: Option<String>,
+    /// The color of the branch name in the title bar, as a hex string
+    /// (e.g. "#b8a06a"). When unset, the theme's muted text color is used.
+    ///
+    /// Default: null
+    pub branch_name_color: Option<String>,
     /// Whether to show onboarding banners in the title bar.
     ///
     /// Default: true

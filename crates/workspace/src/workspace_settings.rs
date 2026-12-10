@@ -224,6 +224,17 @@ pub struct StatusBarSettings {
     pub line_endings_button: bool,
     pub active_encoding_button: EncodingDisplayOptions,
     pub pending_keystrokes_indicator: bool,
+    pub icon_size: Option<settings::StatusBarIconSize>,
+}
+
+impl StatusBarSettings {
+    /// The configured status bar icon size, or `default` when none is set.
+    pub fn icon_size_or(default: ui::IconSize, cx: &App) -> ui::IconSize {
+        match Self::get_global(cx).icon_size {
+            Some(size) => ui::IconSize::Custom(ui::rems_from_px(size.pixels() as f32)),
+            None => default,
+        }
+    }
 }
 
 impl Settings for StatusBarSettings {
@@ -237,6 +248,7 @@ impl Settings for StatusBarSettings {
             line_endings_button: status_bar.line_endings_button.unwrap(),
             active_encoding_button: status_bar.active_encoding_button.unwrap(),
             pending_keystrokes_indicator: status_bar.pending_keystrokes_indicator.unwrap(),
+            icon_size: status_bar.icon_size,
         }
     }
 }

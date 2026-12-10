@@ -629,6 +629,12 @@
     "show": "always",
     // Whether to show git status indicators on the branch icon in the titlebar.
     "show_branch_status_icon": false,
+    // The color of the project name in the titlebar, as a hex string (e.g. "#e5c07b").
+    // When null, the theme's muted text color is used.
+    "project_name_color": null,
+    // The color of the branch name in the titlebar, as a hex string (e.g. "#b8a06a").
+    // When null, the theme's muted text color is used.
+    "branch_name_color": null,
     // Whether to show the branch name button in the titlebar.
     "show_branch_name": true,
     // Whether to show the worktree name button in the titlebar.
@@ -2098,6 +2104,9 @@
     // If the input has a timeout, a countdown is shown and hovering pauses it.
     // Its binding preview popover is disabled when "which_key.enabled" is true.
     "pending_keystrokes_indicator": true,
+    // The size of the status bar icons: "small", "medium", "large", or a size
+    // in pixels between 10 and 32. When null, each item keeps its built-in size.
+    "icon_size": "large",
   },
   // Settings specific to the terminal
   "terminal": {

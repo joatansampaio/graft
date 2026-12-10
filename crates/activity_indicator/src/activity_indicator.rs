@@ -763,7 +763,10 @@ impl Render for ActivityIndicator {
                         ActivityIcon::LoadingSpinner => this.loading(true),
                         ActivityIcon::Icon(icon_name) => this.start_icon(
                             Icon::new(icon_name)
-                                .size(IconSize::Small)
+                                .size(workspace::StatusBarSettings::icon_size_or(
+                                    IconSize::Small,
+                                    cx,
+                                ))
                                 .color(Color::Muted),
                         ),
                     })

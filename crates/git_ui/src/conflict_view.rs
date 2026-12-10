@@ -660,7 +660,10 @@ impl Render for MergeConflictIndicator {
                             .gap_1()
                             .child(
                                 Icon::new(IconName::GitMergeConflict)
-                                    .size(IconSize::Small)
+                                    .size(workspace::StatusBarSettings::icon_size_or(
+                                        IconSize::Small,
+                                        cx,
+                                    ))
                                     .color(Color::Muted),
                             )
                             .child(Label::new(message).size(LabelSize::Small)),

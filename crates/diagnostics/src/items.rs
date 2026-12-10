@@ -36,7 +36,10 @@ impl Render for DiagnosticIndicator {
         let diagnostic_indicator = match (self.summary.error_count, self.summary.warning_count) {
             (0, 0) => h_flex().child(
                 Icon::new(IconName::Check)
-                    .size(IconSize::Small)
+                    .size(workspace::StatusBarSettings::icon_size_or(
+                        IconSize::Small,
+                        cx,
+                    ))
                     .color(Color::Default),
             ),
             (error_count, warning_count) => h_flex()
@@ -44,7 +47,10 @@ impl Render for DiagnosticIndicator {
                 .when(error_count > 0, |this| {
                     this.child(
                         Icon::new(IconName::XCircle)
-                            .size(IconSize::Small)
+                            .size(workspace::StatusBarSettings::icon_size_or(
+                                IconSize::Small,
+                                cx,
+                            ))
                             .color(Color::Error),
                     )
                     .child(Label::new(error_count.to_string()).size(LabelSize::Small))
@@ -52,7 +58,10 @@ impl Render for DiagnosticIndicator {
                 .when(warning_count > 0, |this| {
                     this.child(
                         Icon::new(IconName::Warning)
-                            .size(IconSize::Small)
+                            .size(workspace::StatusBarSettings::icon_size_or(
+                                IconSize::Small,
+                                cx,
+                            ))
                             .color(Color::Warning),
                     )
                     .child(Label::new(warning_count.to_string()).size(LabelSize::Small))

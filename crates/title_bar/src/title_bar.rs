@@ -872,7 +872,13 @@ impl TitleBar {
                         )
                     })
                     .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                    .when(!is_project_selected, |s| s.color(Color::Muted)),
+                    .when(!is_project_selected, |s| s.color(Color::Muted))
+                    .when_some(
+                        TitleBarSettings::get_global(cx)
+                            .project_name_color
+                            .filter(|_| is_project_selected),
+                        |s, color| s.color(Color::Custom(color)),
+                    ),
                 move |_window, cx| {
                     Tooltip::for_action("Recent Projects", &zed_actions::OpenRecent::default(), cx)
                 },
@@ -924,7 +930,13 @@ impl TitleBar {
                         )
                     })
                     .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                    .when(!is_project_selected, |s| s.color(Color::Muted)),
+                    .when(!is_project_selected, |s| s.color(Color::Muted))
+                    .when_some(
+                        TitleBarSettings::get_global(cx)
+                            .project_name_color
+                            .filter(|_| is_project_selected),
+                        |s, color| s.color(Color::Custom(color)),
+                    ),
                 move |_window, cx| {
                     Tooltip::for_action("Recent Projects", &zed_actions::OpenRecent::default(), cx)
                 },
@@ -1061,7 +1073,11 @@ impl TitleBar {
                     Button::new("project_branch_trigger", branch_name)
                         .selected_style(ButtonStyle::Tinted(TintColor::Accent))
                         .label_size(LabelSize::Small)
-                        .color(Color::Muted)
+                        .color(
+                            settings
+                                .branch_name_color
+                                .map_or(Color::Muted, Color::Custom),
+                        )
                         .tab_index(0isize)
                         .start_icon(
                             Icon::new(branch_icon)

@@ -1463,7 +1463,10 @@ impl Render for LspButton {
                 .trigger_with_tooltip(
                     IconButton::new("zed-lsp-tool-button", IconName::BoltOutlined)
                         .when_some(indicator, IconButton::indicator)
-                        .icon_size(IconSize::Small)
+                        .icon_size(workspace::StatusBarSettings::icon_size_or(
+                            IconSize::Small,
+                            cx,
+                        ))
                         .tab_index(0isize)
                         .aria_label("Language Servers")
                         .when(is_restricted, |s| s.icon_color(Color::Warning))

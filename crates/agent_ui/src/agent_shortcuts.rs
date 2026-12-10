@@ -60,7 +60,13 @@ impl Render for AgentShortcuts {
 
                 Some(
                     ButtonLike::new(SharedString::from(format!("agent-shortcut-{id}")))
-                        .child(icon.size(IconSize::Small).color(Color::Muted))
+                        .child(
+                            icon.size(workspace::StatusBarSettings::icon_size_or(
+                                IconSize::Small,
+                                cx,
+                            ))
+                            .color(Color::Muted),
+                        )
                         .tooltip(Tooltip::text(label))
                         .on_click(move |_, window, cx| {
                             window.dispatch_action(

@@ -1,10 +1,12 @@
-use gpui::{App, Window, WindowButtonLayout};
+use gpui::{App, Hsla, Window, WindowButtonLayout};
 use settings::{RegisterSetting, Settings, SettingsContent, TitleBarVisibility};
 
 #[derive(Copy, Clone, Debug, RegisterSetting)]
 pub struct TitleBarSettings {
     pub show: TitleBarVisibility,
     pub show_branch_status_icon: bool,
+    pub project_name_color: Option<Hsla>,
+    pub branch_name_color: Option<Hsla>,
     pub show_onboarding_banner: bool,
     pub show_user_picture: bool,
     pub show_branch_name: bool,
@@ -35,6 +37,14 @@ impl Settings for TitleBarSettings {
         TitleBarSettings {
             show: content.show.unwrap(),
             show_branch_status_icon: content.show_branch_status_icon.unwrap(),
+            project_name_color: parse_optional_color(
+                "title_bar.project_name_color",
+                content.project_name_color.as_deref(),
+            ),
+            branch_name_color: parse_optional_color(
+                "title_bar.branch_name_color",
+                content.branch_name_color.as_deref(),
+            ),
             show_onboarding_banner: content.show_onboarding_banner.unwrap(),
             show_user_picture: content.show_user_picture.unwrap(),
             show_branch_name: content.show_branch_name.unwrap(),
@@ -45,6 +55,16 @@ impl Settings for TitleBarSettings {
             show_menus: content.show_menus.unwrap(),
             open_menus_on_hover: content.open_menus_on_hover.unwrap(),
             button_layout: content.button_layout.unwrap_or_default().into_layout(),
+        }
+    }
+}
+
+fn parse_optional_color(setting_name: &str, color: Option<&str>) -> Option<Hsla> {
+    match theme::try_parse_color(color?) {
+        Ok(color) => Some(color),
+        Err(error) => {
+            log::error!("invalid color for {setting_name}: {error}");
+            None
         }
     }
 }

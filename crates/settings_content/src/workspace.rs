@@ -591,6 +591,42 @@ pub struct StatusBarSettingsContent {
     ///
     /// Default: true
     pub pending_keystrokes_indicator: Option<bool>,
+    /// The size of the icons in the status bar: "small", "medium", "large",
+    /// or a size in pixels between 10 and 32. When unset, each item keeps
+    /// its built-in size.
+    ///
+    /// Default: "large"
+    pub icon_size: Option<StatusBarIconSize>,
+}
+
+/// The size of the icons in the status bar.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+#[serde(untagged)]
+pub enum StatusBarIconSize {
+    Named(StatusBarIconSizeName),
+    Pixels(u32),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusBarIconSizeName {
+    Small,
+    Medium,
+    Large,
+}
+
+impl StatusBarIconSize {
+    pub const MIN_PIXELS: u32 = 10;
+    pub const MAX_PIXELS: u32 = 32;
+
+    pub fn pixels(self) -> u32 {
+        match self {
+            StatusBarIconSize::Named(StatusBarIconSizeName::Small) => 14,
+            StatusBarIconSize::Named(StatusBarIconSizeName::Medium) => 16,
+            StatusBarIconSize::Named(StatusBarIconSizeName::Large) => 20,
+            StatusBarIconSize::Pixels(pixels) => pixels.clamp(Self::MIN_PIXELS, Self::MAX_PIXELS),
+        }
+    }
 }
 
 #[derive(

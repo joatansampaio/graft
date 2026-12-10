@@ -14121,6 +14121,7 @@ name = "platform_title_bar"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "log",
  "project",
  "settings",
  "smallvec",
