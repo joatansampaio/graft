@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+#
+# Checks that Graft is still Graft: its name, its privacy choices and its own
+# features. Run it after merging Zed, or any time.
+#
+#   script/graft-check            check the code
+#   script/graft-check --tests    also run the tests for Graft's features
+#   script/graft-check --since <rev>
+#                                 also flag new sign-in or hosted AI code added
+#                                 since <rev> (defaults to the merge's first
+#                                 parent when HEAD is a merge)
+#
+# When adding a Graft feature, add a line for it below.
+
+set -uo pipefail
+
+cd "$(dirname "$0")/.."
+
+run_tests=false
+since=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --tests) run_tests=true ;;
+        --since)
+            shift
+            since="${1:-}"
+            ;;
+        *)
+            echo "Unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+failures=0
+defaults=assets/settings/default.json
+
+pass() { printf '  \033[32m✓\033[0m %s\n' "$1"; }
+fail() {
+    printf '  \033[31m✗\033[0m %s\n' "$1"
+    failures=$((failures + 1))
+}
+section() { printf '\n%s\n' "$1"; }
+
+# has <description> <file> <extended regex>
+has() {
+    if grep -qE -- "$3" "$2" 2>/dev/null; then pass "$1"; else fail "$1 ($2)"; fi
+}
+
+# lacks <description> <file> <extended regex>
+lacks() {
+    if [[ ! -f "$2" ]]; then
+        fail "$1 ($2 is missing)"
+    elif grep -qE -- "$3" "$2"; then
+        fail "$1 ($2)"
+    else
+        pass "$1"
+    fi
+}
+
+# default <description> <top-level block, or "" for top level> <key> <value>
+default() {
+    local description="$1" block="$2" key="$3" value="$4" found
+    if [[ -z "$block" ]]; then
+        found=$(grep -cE "^  \"$key\": $value,?$" "$defaults")
+    else
+        found=$(awk -v block="  \"$block\": {" -v line="    \"$key\": $value" '
+            $0 == block { inside = 1; next }
+            inside && /^  }/ { inside = 0 }
+            inside && ($0 == line || $0 == line ",") { count++ }
+            END { print count + 0 }
+        ' "$defaults")
+    fi
+    if [[ "$found" -gt 0 ]]; then pass "$description"; else fail "$description ($defaults)"; fi
+}
+
+section "Identity"
+has "App name is Graft" crates/paths/src/paths.rs 'pub const APP_NAME: &str = "Graft";'
+if grep -A1 '^\[\[bin\]\]' crates/zed/Cargo.toml | grep -q 'name = "graft"'; then
+    pass "Binary is graft"
+else
+    fail "Binary is graft (crates/zed/Cargo.toml)"
+fi
+has "Release channel is named Graft" crates/release_channel/src/lib.rs 'ReleaseChannel::Stable => "Graft"'
+has "Welcome page says Graft" crates/workspace/src/welcome.rs '"Welcome to Graft"'
+has "Onboarding says Graft" crates/onboarding/src/onboarding.rs 'Headline::new\("Welcome to Graft"\)'
+has "About dialog says Graft" crates/zed/src/zed.rs '"About Graft"'
+has "README is Graft's" README.md '^# Graft$'
+
+section "No account, no hosted AI"
+lacks "Hosted AI provider is not registered" crates/language_models/src/language_models.rs 'CloudLanguageModelProvider::new'
+lacks "No sign-in button in the title bar" crates/title_bar/src/title_bar.rs 'self\.render_sign_in_button\('
+lacks "No global sign-in action" crates/client/src/client.rs 'move \|_: &SignIn'
+lacks "No sign-in in the collaboration panel" crates/collab_ui/src/collab_panel.rs '"Sign In with GitHub"'
+lacks "No built-in Zed agent in the new-thread menu" crates/agent_ui/src/agent_panel.rs 'ContextMenuEntry::new\("Zed Agent"\)'
+lacks "No sign-in upsell" crates/ai_onboarding/src/plan_definitions.rs 'fn sign_in_upsell'
+
+section "Defaults"
+default "Crash reports off" telemetry diagnostics false
+default "Usage metrics off" telemetry metrics false
+default "Auto-update off" "" auto_update false
+default "Edit prediction provider is none" edit_predictions provider '"none"'
+default "Sign-in button hidden" title_bar show_sign_in false
+default "Collaboration panel button off" collaboration_panel button false
+
+section "Graft features"
+has "Agent shortcuts exist" crates/agent_ui/src/agent_shortcuts.rs 'pub struct AgentShortcuts'
+has "Agent shortcuts are in the status bar" crates/zed/src/zed.rs 'add_left_item\(agent_shortcuts'
+if [[ $(grep -c 'update_commit_title_overflow_highlight' crates/git_ui/src/git_panel.rs) -ge 2 ]]; then
+    pass "Long commit title warning is wired up"
+else
+    fail "Long commit title warning is wired up (crates/git_ui/src/git_panel.rs)"
+fi
+default "Title bar project color setting" title_bar project_name_color null
+default "Title bar branch color setting" title_bar branch_name_color null
+has "Title bar uses the project color" crates/title_bar/src/title_bar.rs '\.project_name_color'
+has "Title bar uses the branch color" crates/title_bar/src/title_bar.rs '\.branch_name_color'
+default "Status bar icons default to large" status_bar icon_size '"large"'
+has "Panel buttons use the status bar icon size" crates/workspace/src/dock.rs 'StatusBarSettings::icon_size_or'
+has "Tool calls with images start expanded" crates/agent_ui/src/entry_view_state.rs 'tool_call_has_image\(tool_call\)'
+has "Image paths in agent replies are shown" crates/agent_ui/src/conversation_view/thread_view.rs 'crate::image_paths_in_text'
+has "Agent images open in the image viewer" crates/agent_ui/src/conversation_view/thread_view.rs 'fn open_image_output'
+has "Agents are told Graft shows images" crates/agent_servers/src/acp.rs 'const CLIENT_SYSTEM_PROMPT'
+has "ACP v1 sessions send the system prompt" crates/agent_servers/src/acp/v1.rs '\.system_prompt\(system_prompt\)'
+has "ACP v2 sessions send the system prompt" crates/agent_servers/src/acp/v2.rs '\.system_prompt\(self\.client_system_prompt\(\)\)'
+
+if [[ -z "$since" ]] && git rev-parse -q --verify HEAD^2 >/dev/null; then
+    since=$(git rev-parse HEAD^1)
+fi
+if [[ -n "$since" ]]; then
+    section "New upstream code to look at (since ${since:0:10})"
+    leaks=$(git diff "$since" HEAD -- crates ':!crates/*/tests' |
+        grep -E '^\+' | grep -v '^+++' |
+        grep -iE 'zed ai|zed pro|sign_in_with|&SignIn|"sign ?in|upsell|subscription' |
+        head -20)
+    if [[ -z "$leaks" ]]; then
+        pass "Nothing new about sign-in or hosted AI"
+    else
+        printf '  \033[33m!\033[0m Possible sign-in or hosted AI code, check by hand:\n'
+        printf '%s\n' "$leaks" | cut -c1-140 | sed 's/^/      /'
+    fi
+fi
+
+if $run_tests; then
+    section "Tests"
+    if cargo test -p agent_servers --lib v2_new_session_sends_client_system_prompt_only_when_supported &&
+        cargo test -p agent_ui --lib -- test_image_paths_in_text test_image_tool_call_output_is_visible_until_collapsed; then
+        pass "Graft feature tests pass"
+    else
+        fail "Graft feature tests"
+    fi
+fi
+
+echo
+if [[ $failures -gt 0 ]]; then
+    printf '\033[31m%d check(s) failed.\033[0m Graft lost something; see above.\n' "$failures"
+    exit 1
+fi
+printf '\033[32mGraft is still Graft.\033[0m\n'

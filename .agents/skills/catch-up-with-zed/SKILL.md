@@ -67,21 +67,15 @@ On a conflict, keep Graft's intent and take Zed's new code around it. `git diff 
 
 ## 6. Check that Graft is still Graft
 
-A clean merge can still undo Graft's choices, because Zed can add new code in files Graft never touched. After merging, check each of these and fix what slipped back:
-
-- **Name.** `APP_NAME` in `crates/paths/src/paths.rs` is `Graft`; the binary in `crates/zed/Cargo.toml` is `graft`; the display names and app ids in `crates/release_channel/src/lib.rs` say Graft.
-- **No account.** No sign-in button in the title bar, onboarding or collaboration panel. Search new upstream code for `SignIn` and "Sign in".
-- **No hosted AI.** `CloudLanguageModelProvider` is not registered in `crates/language_models/src/language_models.rs`; the agent panel's new-thread menu has no built-in Zed agent entry; no subscription or plan pitch in `crates/ai_onboarding`. Search the new upstream diff for "Zed AI", "Zed Pro" and new plan names.
-- **Agent shortcuts.** `crates/agent_ui/src/agent_shortcuts.rs` exists and is added to the status bar in `crates/zed/src/zed.rs`.
-- **Commit title warning.** `update_commit_title_overflow_highlight` is still wired up in `crates/git_ui/src/git_panel.rs`.
-- **Defaults.** In `assets/settings/default.json`: telemetry off, `auto_update` false, edit prediction provider `none`, `show_sign_in` false, collaboration panel button off.
-- **README.** Still the short Graft one.
+A clean merge can still undo Graft's choices, because Zed can add new code in files Graft never touched. After merging, run:
 
 ```sh
-git diff $BASE upstream/main | grep -inE '^\+.*(zed ai|zed pro|sign ?in)' | head -40
+script/graft-check --tests
 ```
 
-Commit any fixes as their own commit on top of the merge.
+It checks Graft's name, that there is no sign-in or hosted AI, the privacy defaults in `assets/settings/default.json`, and that each Graft feature is still wired in, then runs the tests for those features. When HEAD is the merge, it also lists new upstream lines that mention sign-in or hosted AI; read those by hand, since they can be harmless (tests, docs).
+
+Fix anything that fails and commit the fixes as their own commit on top of the merge. If a check fails because Zed moved or renamed code while Graft's behavior is intact, update the check in `script/graft-check` instead.
 
 ## 7. Build
 
