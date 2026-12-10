@@ -1,5 +1,5 @@
 ---
-name: graft-update-from-zed
+name: catch-up-with-zed
 description: Bring Zed's latest changes into Graft. Run only when the user asks for it by name; never start it on your own.
 disable-model-invocation: true
 ---
