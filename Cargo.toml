@@ -1163,6 +1163,16 @@ debug = "full"
 lto = false
 codegen-units = 16
 
+# Graft's personal builds trade a little runtime speed for much faster compiles.
+[profile.graft]
+inherits = "release"
+debug = false
+lto = false
+codegen-units = 16
+
+[profile.graft.package]
+zed = { codegen-units = 16 }
+
 [workspace.lints.cargo]
 # Production-only dependencies appear unused in test-support builds.
 # cargo-shear serves the same purpose without these configuration-dependent warnings.
