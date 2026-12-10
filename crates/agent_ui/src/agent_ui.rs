@@ -122,6 +122,68 @@ pub(crate) fn resolve_agent_image(
     None
 }
 
+const IMAGE_PATH_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+
+pub(crate) fn has_image_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            IMAGE_PATH_EXTENSIONS
+                .iter()
+                .any(|image_extension| extension.eq_ignore_ascii_case(image_extension))
+        })
+}
+
+/// Finds absolute (or `~/`) image file paths that an agent mentions as plain
+/// text or in code spans, so they can be shown as images. Paths already used
+/// as markdown image destinations are skipped because markdown renders them.
+pub(crate) fn image_paths_in_text(text: &str) -> Vec<PathBuf> {
+    let markdown_image_destinations = markdown_image_destinations(text);
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let is_separator = |character: char| {
+        character.is_whitespace()
+            || matches!(
+                character,
+                '`' | '"' | '\'' | '(' | ')' | '<' | '>' | '[' | ']'
+            )
+    };
+    for token in text.split(is_separator) {
+        let token = token.trim_end_matches(['.', ',', ':', ';', '!', '?']);
+        if markdown_image_destinations.contains(&token) {
+            continue;
+        }
+        let path = if let Some(relative) = token.strip_prefix("~/") {
+            util::paths::home_dir().join(relative)
+        } else if token.starts_with('/') {
+            PathBuf::from(token)
+        } else {
+            continue;
+        };
+        if has_image_extension(&path) && !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+fn markdown_image_destinations(text: &str) -> Vec<&str> {
+    let mut destinations = Vec::new();
+    let mut remaining = text;
+    while let Some(start) = remaining.find("![") {
+        remaining = &remaining[start + 2..];
+        let Some(destination_start) = remaining.find("](") else {
+            break;
+        };
+        remaining = &remaining[destination_start + 2..];
+        let Some(destination_end) = remaining.find(')') else {
+            break;
+        };
+        destinations.push(remaining[..destination_end].trim());
+        remaining = &remaining[destination_end..];
+    }
+    destinations
+}
+
 pub(crate) fn project_path_for_file_link(
     project: &Project,
     path: &Path,
@@ -1020,6 +1082,20 @@ fn update_active_language_model_from_settings(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_image_paths_in_text() {
+        let text = "I took the screenshot. It's saved at /tmp/tmly-shot/home.png (1440x900).\n\
+            Also `~/Pictures/shot.JPG`, again /tmp/tmly-shot/home.png, \
+            not /tmp/notes.txt, not relative.png, and ![inline](/tmp/inline.png).";
+        assert_eq!(
+            image_paths_in_text(text),
+            vec![
+                PathBuf::from("/tmp/tmly-shot/home.png"),
+                util::paths::home_dir().join("Pictures/shot.JPG"),
+            ]
+        );
+    }
     use agent_settings::{AgentProfileId, AgentSettings};
     use command_palette_hooks::CommandPaletteFilter;
     use db::kvp::KeyValueStore;

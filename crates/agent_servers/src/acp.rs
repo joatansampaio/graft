@@ -1706,3 +1706,8 @@ done
         }
     }
 }
+
+/// Sent to agents that accept a client system prompt. Agents running in a
+/// terminal often assume images can't be shown, and tell the user so even
+/// when Graft is already displaying the image.
+const CLIENT_SYSTEM_PROMPT: &str = "You are running inside Graft, a code editor that displays images in the conversation. When a tool returns an image, such as a screenshot read with a file reading tool, the user can already see it, so don't say that images can't be shown here.";

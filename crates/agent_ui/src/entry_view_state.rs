@@ -65,6 +65,9 @@ pub struct EntryViewState {
     user_toggled_thinking_blocks: HashSet<(usize, usize)>,
     expanded_compactions: HashSet<usize>,
     expanded_tool_calls: HashSet<acp_v2::ToolCallId>,
+    /// Tool calls with image output start expanded; this records the ones the
+    /// user collapsed.
+    collapsed_image_tool_calls: HashSet<acp_v2::ToolCallId>,
     /// Subagent cards shown for an ACP parent's outgoing session messages.
     expanded_session_message_cards: HashSet<acp_v2::MessageId>,
 }
@@ -89,6 +92,7 @@ impl EntryViewState {
             user_toggled_thinking_blocks: HashSet::default(),
             expanded_compactions: HashSet::default(),
             expanded_tool_calls: HashSet::default(),
+            collapsed_image_tool_calls: HashSet::default(),
             expanded_session_message_cards: HashSet::default(),
         }
     }
@@ -98,7 +102,24 @@ impl EntryViewState {
     }
 
     pub(crate) fn is_tool_call_content_visible(&self, tool_call: &ToolCall) -> bool {
-        self.is_tool_call_expanded(&tool_call.id) || tool_call.authorization_id().is_some()
+        self.is_tool_call_expanded(&tool_call.id)
+            || tool_call.authorization_id().is_some()
+            || (tool_call_has_image(tool_call)
+                && !self.collapsed_image_tool_calls.contains(&tool_call.id))
+    }
+
+    pub(crate) fn set_tool_call_expanded(
+        &mut self,
+        tool_call_id: &acp_v2::ToolCallId,
+        expanded: bool,
+    ) {
+        if expanded {
+            self.expanded_tool_calls.insert(tool_call_id.clone());
+            self.collapsed_image_tool_calls.remove(tool_call_id);
+        } else {
+            self.expanded_tool_calls.remove(tool_call_id);
+            self.collapsed_image_tool_calls.insert(tool_call_id.clone());
+        }
     }
 
     pub(crate) fn expand_tool_call(&mut self, tool_call_id: acp_v2::ToolCallId) {
@@ -1191,4 +1212,11 @@ mod tests {
             release_channel::init(semver::Version::new(0, 0, 0), cx);
         });
     }
+}
+
+pub(crate) fn tool_call_has_image(tool_call: &ToolCall) -> bool {
+    tool_call
+        .content()
+        .iter()
+        .any(|content| content.image().is_some())
 }

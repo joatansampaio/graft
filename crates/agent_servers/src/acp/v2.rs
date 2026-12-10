@@ -847,6 +847,19 @@ impl AcpV2Connection {
     }
 
     /// `session/options` is still a draft, so Zed only uses it with the ACP beta flag.
+    fn client_system_prompt(&self) -> Option<acp::SystemPrompt> {
+        self.initialize_response
+            .capabilities
+            .session
+            .as_ref()
+            .is_some_and(|session| session.system_prompt.is_some())
+            .then(|| {
+                acp::SystemPrompt::new(vec![acp::ContentBlock::Text(acp::TextContent::new(
+                    super::CLIENT_SYSTEM_PROMPT,
+                ))])
+            })
+    }
+
     fn supports_initial_config_options(&self, cx: &App) -> bool {
         cx.has_flag::<AcpBetaFeatureFlag>()
             && self
@@ -1089,7 +1102,8 @@ impl AcpV2Connection {
         }
         let mut request = acp::ResumeSessionRequest::new(session_id.clone(), context.cwd.clone())
             .additional_directories(context.additional_directories.clone())
-            .mcp_servers(context.mcp_servers.clone());
+            .mcp_servers(context.mcp_servers.clone())
+            .system_prompt(self.client_system_prompt());
         if replay_history {
             request = request.replay_from(acp::ReplayFrom::Start(acp::ReplayFromStart::new()));
         }
@@ -1390,7 +1404,8 @@ impl AgentConnection for AcpV2Connection {
         };
         let mut request = acp::NewSessionRequest::new(context.cwd.clone())
             .additional_directories(context.additional_directories.clone())
-            .mcp_servers(context.mcp_servers.clone());
+            .mcp_servers(context.mcp_servers.clone())
+            .system_prompt(self.client_system_prompt());
         if self.supports_initial_config_options(cx) {
             // `apply_new_session_defaults` still runs after creation, so defaults the agent
             // ignored here (for example, ones that depend on another option) get another chance.
@@ -2633,6 +2648,40 @@ mod tests {
                 cx,
             );
         });
+    }
+
+    #[gpui::test]
+    async fn v2_new_session_sends_client_system_prompt_only_when_supported(
+        cx: &mut TestAppContext,
+    ) {
+        for (capabilities, expects_system_prompt) in [
+            (session_capabilities(), false),
+            (
+                acp::AgentCapabilities::new().session(
+                    acp::SessionCapabilities::new()
+                        .system_prompt(acp::SessionSystemPromptCapabilities::new()),
+                ),
+                true,
+            ),
+        ] {
+            let harness = SessionHarness::new(capabilities, vec![], vec![], cx).await;
+            let mut creation = harness.create(cx);
+            let (request, _) = harness.new_request(&mut creation, cx).await;
+            assert_eq!(request.system_prompt.is_some(), expects_system_prompt);
+            if let Some(system_prompt) = request.system_prompt {
+                assert_eq!(
+                    system_prompt.content,
+                    vec![acp::ContentBlock::Text(acp::TextContent::new(
+                        crate::acp::CLIENT_SYSTEM_PROMPT
+                    ))]
+                );
+            }
+            harness
+                .new_responses
+                .try_send(Ok(acp::NewSessionResponse::new("session")))
+                .expect("new response");
+            bounded(creation, cx).await.expect("initialized");
+        }
     }
 
     #[gpui::test]

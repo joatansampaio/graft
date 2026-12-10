@@ -5025,7 +5025,7 @@ impl ThreadView {
                         .shape(ui::IconButtonShape::Square)
                         .tooltip(Tooltip::text("Open Plan File"))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_plan_file(path.clone(), window, cx);
+                            this.open_file(path.clone(), window, cx);
                             cx.stop_propagation();
                         })),
                 )
@@ -5047,7 +5047,7 @@ impl ThreadView {
             .into_any_element()
     }
 
-    fn open_plan_file(&self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_file(&self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let project_path = self
             .project
             .upgrade()
@@ -7893,11 +7893,39 @@ impl ThreadView {
                                 let this_is_blank = !block.visible_content(cx);
                                 is_blank = is_blank && this_is_blank;
                                 (!this_is_blank).then(|| {
-                                    div()
+                                    let mentioned_images = block
+                                        .markdowns()
+                                        .flat_map(|markdown| {
+                                            crate::image_paths_in_text(markdown.read(cx).source())
+                                        })
+                                        .filter(|path| {
+                                            path.is_file()
+                                                && !self.tool_call_shows_image_of(path, cx)
+                                        })
+                                        .enumerate()
+                                        .map(|(image_ix, path)| {
+                                            img(gpui::ImageSource::Resource(gpui::Resource::Path(
+                                                Arc::from(path.as_path()),
+                                            )))
+                                            .id(SharedString::from(format!(
+                                                "agent-mentioned-image-{entry_ix}-{chunk_ix}-{image_ix}"
+                                            )))
+                                            .min_w_0()
+                                            .max_w_full()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .tooltip(Tooltip::text("Open in Image Viewer"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_file(path.clone(), window, cx);
+                                            }))
+                                        });
+                                    v_flex()
                                         .id(("assistant-message-chunk", chunk_ix))
+                                        .gap_2()
                                         .child(self.render_message_content(
                                             entry_ix, chunk_ix, block, window, cx,
                                         ))
+                                        .children(mentioned_images)
                                         .into_any_element()
                                 })
                             }
@@ -10357,10 +10385,9 @@ impl ThreadView {
                                                                 this.entry_view_state.update(
                                                                     cx,
                                                                     |state, _cx| {
-                                                                        state
-                                                                            .toggle_tool_call_expansion(
-                                                                                &id,
-                                                                            );
+                                                                        state.set_tool_call_expanded(
+                                                                            &id, !is_open,
+                                                                        );
                                                                     },
                                                                 );
                                                                 this.materialize_tool_call_views(entry_ix, window, cx);
@@ -12414,6 +12441,14 @@ impl ThreadView {
         )
     }
 
+    fn tool_call_shows_image_of(&self, path: &Path, cx: &App) -> bool {
+        self.thread.read(cx).entries().iter().any(|entry| {
+            matches!(entry, AgentThreadEntry::ToolCall(tool_call)
+                if crate::entry_view_state::tool_call_has_image(tool_call)
+                    && tool_call.locations.iter().any(|location| location.path == path))
+        })
+    }
+
     fn render_image_output(
         &self,
         entry_ix: usize,
@@ -12422,6 +12457,7 @@ impl ThreadView {
         card_layout: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let location_path = location.as_ref().map(|location| location.path.clone());
         v_flex()
             .debug_selector(|| "agent-output-image".into())
             .gap_2()
@@ -12447,12 +12483,51 @@ impl ThreadView {
                 )
             })
             .child(
-                img(image)
-                    .max_w_96()
-                    .max_h_96()
-                    .object_fit(ObjectFit::ScaleDown),
+                img(image.clone())
+                    .id(SharedString::from(format!(
+                        "agent-output-image-{}",
+                        image.id
+                    )))
+                    .min_w_0()
+                    .max_w_full()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .tooltip(Tooltip::text("Open in Image Viewer"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_image_output(image.clone(), location_path.clone(), window, cx);
+                    })),
             )
             .into_any_element()
+    }
+
+    /// Opens a tool's image output in the image viewer, which can zoom. Images
+    /// that weren't read from a file are written to a temporary file first.
+    fn open_image_output(
+        &self,
+        image: Arc<gpui::Image>,
+        location_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = location_path
+            && crate::has_image_extension(&path)
+            && path.is_file()
+        {
+            self.open_file(path, window, cx);
+            return;
+        }
+        let write_task = cx.background_spawn(async move {
+            let directory = paths::temp_dir().join("agent-images");
+            std::fs::create_dir_all(&directory)?;
+            let path = directory.join(format!("{}.{}", image.id, image.format.extension()));
+            std::fs::write(&path, image.bytes())?;
+            anyhow::Ok(path)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let path = write_task.await?;
+            this.update_in(cx, |this, window, cx| this.open_file(path, window, cx))
+        })
+        .detach_and_log_err(cx);
     }
 
     fn render_subagent_tool_call(

@@ -966,6 +966,18 @@ impl AcpConnection {
     }
 
     /// `session/options` is still a draft, so Zed only uses it with the ACP beta flag.
+    fn client_system_prompt(&self) -> Option<acp::SystemPrompt> {
+        self.agent_capabilities
+            .session_capabilities
+            .system_prompt
+            .is_some()
+            .then(|| {
+                acp::SystemPrompt::new(vec![acp::ContentBlock::Text(acp::TextContent::new(
+                    super::CLIENT_SYSTEM_PROMPT,
+                ))])
+            })
+    }
+
     fn agent_supports_initial_config_options(&self, cx: &App) -> bool {
         cx.has_flag::<AcpBetaFeatureFlag>()
             && self
@@ -1286,30 +1298,39 @@ struct SessionDirectories {
 }
 
 impl SessionDirectories {
-    fn into_new_session_request(self, mcp_servers: Vec<acp::McpServer>) -> acp::NewSessionRequest {
+    fn into_new_session_request(
+        self,
+        mcp_servers: Vec<acp::McpServer>,
+        system_prompt: Option<acp::SystemPrompt>,
+    ) -> acp::NewSessionRequest {
         acp::NewSessionRequest::new(self.cwd)
             .additional_directories(self.additional_directories)
             .mcp_servers(mcp_servers)
+            .system_prompt(system_prompt)
     }
 
     fn into_load_session_request(
         self,
         session_id: acp_v2::SessionId,
         mcp_servers: Vec<acp::McpServer>,
+        system_prompt: Option<acp::SystemPrompt>,
     ) -> acp::LoadSessionRequest {
         acp::LoadSessionRequest::new(acp::SessionId::new(session_id.0), self.cwd)
             .additional_directories(self.additional_directories)
             .mcp_servers(mcp_servers)
+            .system_prompt(system_prompt)
     }
 
     fn into_resume_session_request(
         self,
         session_id: acp_v2::SessionId,
         mcp_servers: Vec<acp::McpServer>,
+        system_prompt: Option<acp::SystemPrompt>,
     ) -> acp::ResumeSessionRequest {
         acp::ResumeSessionRequest::new(acp::SessionId::new(session_id.0), self.cwd)
             .additional_directories(self.additional_directories)
             .mcp_servers(mcp_servers)
+            .system_prompt(system_prompt)
     }
 }
 
@@ -1407,11 +1428,12 @@ impl AgentConnection for AcpConnection {
         let name = self.id.0.clone();
         let mcp_servers = mcp_servers_for_project(&project, cx);
         let sends_initial_config_options = self.agent_supports_initial_config_options(cx);
+        let system_prompt = self.client_system_prompt();
 
         cx.spawn(async move |cx| {
             let (response_sender, response_received) = futures::channel::oneshot::channel();
             let (registered, registration_finished) = futures::channel::oneshot::channel();
-            let mut request = directories.into_new_session_request(mcp_servers);
+            let mut request = directories.into_new_session_request(mcp_servers, system_prompt);
             if sends_initial_config_options {
                 // The default-application pass below still runs, so defaults the agent ignored
                 // here (for example, ones that depend on another option) get another chance.
@@ -1599,6 +1621,7 @@ impl AgentConnection for AcpConnection {
         }
 
         let mcp_servers = mcp_servers_for_project(&project, cx);
+        let system_prompt = self.client_system_prompt();
         self.open_or_create_session(
             session_id,
             project,
@@ -1609,7 +1632,11 @@ impl AgentConnection for AcpConnection {
                 Box::pin(async move {
                     let response = ordered_response(
                         &connection,
-                        directories.into_load_session_request(session_id.clone(), mcp_servers),
+                        directories.into_load_session_request(
+                            session_id.clone(),
+                            mcp_servers,
+                            system_prompt,
+                        ),
                         applied,
                     )
                     .await?;
@@ -1643,6 +1670,7 @@ impl AgentConnection for AcpConnection {
         }
 
         let mcp_servers = mcp_servers_for_project(&project, cx);
+        let system_prompt = self.client_system_prompt();
         self.open_or_create_session(
             session_id,
             project,
@@ -1653,7 +1681,11 @@ impl AgentConnection for AcpConnection {
                 Box::pin(async move {
                     let response = ordered_response(
                         &connection,
-                        directories.into_resume_session_request(session_id.clone(), mcp_servers),
+                        directories.into_resume_session_request(
+                            session_id.clone(),
+                            mcp_servers,
+                            system_prompt,
+                        ),
                         applied,
                     )
                     .await?;
@@ -6225,12 +6257,15 @@ mod tests {
         );
 
         let session_id = acp_v2::SessionId::new("session-1");
-        let new_session_request = directories.clone().into_new_session_request(Vec::new());
-        let load_session_request = directories
+        let new_session_request = directories
             .clone()
-            .into_load_session_request(session_id.clone(), Vec::new());
+            .into_new_session_request(Vec::new(), None);
+        let load_session_request =
+            directories
+                .clone()
+                .into_load_session_request(session_id.clone(), Vec::new(), None);
         let resume_session_request =
-            directories.into_resume_session_request(session_id, Vec::new());
+            directories.into_resume_session_request(session_id, Vec::new(), None);
 
         assert_eq!(
             new_session_request.cwd,
@@ -6262,10 +6297,11 @@ mod tests {
                 cwd: PathBuf::from("/workspace"),
                 additional_directories: Vec::new(),
             };
-            let load = directories
-                .clone()
-                .into_load_session_request(session_id.clone(), Vec::new());
-            let resume = directories.into_resume_session_request(session_id, Vec::new());
+            let load =
+                directories
+                    .clone()
+                    .into_load_session_request(session_id.clone(), Vec::new(), None);
+            let resume = directories.into_resume_session_request(session_id, Vec::new(), None);
 
             for wire_id in [&load.session_id, &resume.session_id] {
                 assert_eq!(wire_id.0.as_ref(), value);

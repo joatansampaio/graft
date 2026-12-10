@@ -27,9 +27,9 @@ use file_icons::FileIcons;
 use futures::FutureExt as _;
 use gpui::{
     Action, Animation, AnimationExt, App, ClickEvent, ClipboardItem, CursorStyle, ElementId, Empty,
-    Entity, EventEmitter, FocusHandle, Focusable, Hsla, ListOffset, ListState, ObjectFit,
-    ScrollHandle, SharedString, StyledText, Subscription, Task, TextRun, TextStyle, WeakEntity,
-    Window, div, ease_in_out, img, linear_color_stop, linear_gradient, list, pulsating_between,
+    Entity, EventEmitter, FocusHandle, Focusable, Hsla, ListOffset, ListState, ScrollHandle,
+    SharedString, StyledText, Subscription, Task, TextRun, TextStyle, WeakEntity, Window, div,
+    ease_in_out, img, linear_color_stop, linear_gradient, list, pulsating_between,
 };
 use language::{Buffer, Language};
 use language_model::{
@@ -13999,6 +13999,67 @@ pub(crate) mod tests {
                 "expanded tool search should track the latest raw fallback",
             );
         }
+    }
+
+    #[gpui::test]
+    async fn test_image_tool_call_output_is_visible_until_collapsed(cx: &mut TestAppContext) {
+        use agent_client_protocol::v2::schema as acp_v2;
+
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let tool_call_id = acp_v2::ToolCallId::new("read-image");
+
+        // A 1x1 transparent PNG.
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        let read_image: acp_v2::ToolCallUpdate = serde_json::from_value(json!({
+            "toolCallId": "read-image",
+            "title": "Read home.png",
+            "kind": "read",
+            "status": "completed",
+            "locations": [{"path": "/tmp/home.png"}],
+            "content": [{
+                "type": "content",
+                "content": {"type": "image", "data": png, "mimeType": "image/png"}
+            }]
+        }))
+        .expect("image tool call should deserialize");
+        thread
+            .update(cx, |thread, cx| {
+                thread.upsert_wire_tool_call(read_image, cx)
+            })
+            .expect("image tool call should apply");
+        cx.run_until_parked();
+
+        let is_visible = |thread_view: &Entity<ThreadView>, cx: &mut VisualTestContext| {
+            thread_view.read_with(cx, |view, cx| {
+                let (_, tool_call) = thread
+                    .read(cx)
+                    .tool_call(&tool_call_id)
+                    .expect("tool call exists");
+                assert!(crate::entry_view_state::tool_call_has_image(tool_call));
+                view.entry_view_state
+                    .read(cx)
+                    .is_tool_call_content_visible(tool_call)
+            })
+        };
+        assert!(is_visible(&thread_view, cx));
+
+        thread_view.update(cx, |view, cx| {
+            view.entry_view_state.update(cx, |state, _| {
+                state.set_tool_call_expanded(&tool_call_id, false);
+            });
+        });
+        assert!(!is_visible(&thread_view, cx));
+
+        thread_view.update(cx, |view, cx| {
+            view.entry_view_state.update(cx, |state, _| {
+                state.set_tool_call_expanded(&tool_call_id, true);
+            });
+        });
+        assert!(is_visible(&thread_view, cx));
     }
 
     #[gpui::test]
