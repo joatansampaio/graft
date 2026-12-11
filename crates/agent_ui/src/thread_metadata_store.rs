@@ -1484,9 +1484,12 @@ impl ThreadMetadataStore {
         let is_draft = thread_ref.is_draft_thread();
         let existing_thread = self.entry(thread_id);
 
-        // Draft session IDs may change on reload, so let's not save them until they're valid
+        // Draft session IDs may change on reload, so let's not save them until they're valid.
+        // A saved thread also has no entries while its history is still loading, so it keeps
+        // the session id it was saved with: dropping it would turn the row into a draft,
+        // which the draft cleanup deletes from the sidebar.
         let session_id = if is_draft {
-            None
+            existing_thread.and_then(|thread| thread.session_id.clone())
         } else {
             Some(thread_ref.session_id().clone())
         };
@@ -2966,6 +2969,45 @@ mod tests {
                 store.entry(thread_id).unwrap().session_id.as_ref(),
                 Some(&session_id),
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_loading_saved_thread_keeps_its_session_id(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None::<&Path>, cx).await;
+        let connection = StubAgentConnection::new();
+
+        let (panel, mut vcx) = setup_panel_with_project(project, cx);
+        crate::test_support::open_thread_with_connection(&panel, connection, &mut vcx);
+
+        let thread = panel.read_with(&vcx, |panel, cx| panel.active_agent_thread(cx).unwrap());
+        let thread_id = crate::test_support::active_thread_id(&panel, &vcx);
+        let saved_session_id = acp::SessionId::new("saved-session");
+
+        // Stands in for a saved thread reopened before its history loads: the
+        // row has a session id while the thread has no entries yet.
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                let mut entry = store.entry(thread_id).expect("thread row").clone();
+                entry.session_id = Some(saved_session_id.clone());
+                store.save(entry, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        thread.update_in(&mut vcx, |thread, _window, cx| {
+            thread.set_title("Loading".into(), cx).detach();
+        });
+        vcx.run_until_parked();
+
+        cx.read(|cx| {
+            let store = ThreadMetadataStore::global(cx).read(cx);
+            let entry = store.entry(thread_id).expect("thread row");
+            assert_eq!(entry.session_id.as_ref(), Some(&saved_session_id));
+            assert!(!entry.is_draft());
         });
     }
 

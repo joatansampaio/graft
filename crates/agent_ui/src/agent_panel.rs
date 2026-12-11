@@ -3281,7 +3281,14 @@ impl AgentPanel {
             (thread_id, is_draft, is_empty)
         };
 
-        if !is_draft || !is_empty {
+        // A saved thread whose history is still loading has no entries yet,
+        // but it isn't a draft, and an ephemeral draft gets deleted when it's
+        // replaced.
+        let is_saved_thread = ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry(thread_id)
+            .is_some_and(|thread| !thread.is_draft());
+        if !is_draft || !is_empty || is_saved_thread {
             return false;
         }
 
