@@ -7961,6 +7961,7 @@ impl ThreadView {
                                                     format!("Open {file_name} in Tab"),
                                                 )
                                                 .style(ButtonStyle::Tinted(TintColor::Accent))
+                                                .color(Color::Accent)
                                                 .start_icon(
                                                     Icon::new(IconName::Public)
                                                         .size(IconSize::Small)
@@ -7986,10 +7987,12 @@ impl ThreadView {
                                                     )),
                                                     format!("Open {file_name} in Browser"),
                                                 )
-                                                .style(ButtonStyle::Outlined)
+                                                .style(ButtonStyle::Tinted(TintColor::Success))
+                                                .color(Color::Success)
                                                 .start_icon(
                                                     Icon::new(IconName::ArrowUpRight)
-                                                        .size(IconSize::Small),
+                                                        .size(IconSize::Small)
+                                                        .color(Color::Success),
                                                 )
                                                 .tooltip(Tooltip::text(path.display().to_string()))
                                                 .on_click(move |_, _, cx| cx.open_url(url.as_str())),
