@@ -7962,9 +7962,11 @@ impl ThreadView {
                                                 )
                                                 .style(ButtonStyle::Tinted(TintColor::Accent))
                                                 .color(Color::Accent)
+                                                .size(ButtonSize::Large)
+                                                .label_size(LabelSize::Large)
                                                 .start_icon(
                                                     Icon::new(IconName::Public)
-                                                        .size(IconSize::Small)
+                                                        .size(IconSize::Medium)
                                                         .color(Color::Accent),
                                                 )
                                                 .tooltip(Tooltip::text(path.display().to_string()))
@@ -7989,9 +7991,11 @@ impl ThreadView {
                                                 )
                                                 .style(ButtonStyle::Tinted(TintColor::Success))
                                                 .color(Color::Success)
+                                                .size(ButtonSize::Large)
+                                                .label_size(LabelSize::Large)
                                                 .start_icon(
                                                     Icon::new(IconName::ArrowUpRight)
-                                                        .size(IconSize::Small)
+                                                        .size(IconSize::Medium)
                                                         .color(Color::Success),
                                                 )
                                                 .tooltip(Tooltip::text(path.display().to_string()))
