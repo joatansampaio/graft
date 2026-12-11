@@ -196,15 +196,28 @@ fn paths_in_text(text: &str, extensions: &[&str]) -> Vec<PathBuf> {
                 '`' | '"' | '\'' | '(' | ')' | '<' | '>' | '[' | ']'
             )
     };
+    let trailing_punctuation = ['.', ',', ':', ';', '!', '?'];
     for token in text.split(is_separator) {
-        let token = token.trim_end_matches(['.', ',', ':', ';', '!', '?']);
+        let token = token.trim_end_matches(trailing_punctuation);
         if markdown_image_destinations.contains(&token) {
             continue;
         }
+        // Agents often put paths in bold or italics: **/tmp/page.html**.
+        let token = token
+            .trim_matches('*')
+            .trim_end_matches(trailing_punctuation);
         let path = if let Some(relative) = token.strip_prefix("~/") {
             util::paths::home_dir().join(relative)
         } else if token.starts_with('/') {
             PathBuf::from(token)
+        } else if token.starts_with("file:///") {
+            let Some(path) = url::Url::parse(token)
+                .ok()
+                .and_then(|url| url.to_file_path().ok())
+            else {
+                continue;
+            };
+            path
         } else {
             continue;
         };
@@ -1136,6 +1149,17 @@ mod tests {
             vec![
                 PathBuf::from("/tmp/tmly-login-viz/login-flow.html"),
                 util::paths::home_dir().join("diagrams/flow.HTM"),
+            ]
+        );
+
+        let text = "I made the diagram: **/home/me/login-flow.html**. \
+            Also *~/pages/a.html*, and file:///home/me/b%20c.html in a command.";
+        assert_eq!(
+            html_paths_in_text(text),
+            vec![
+                PathBuf::from("/home/me/login-flow.html"),
+                util::paths::home_dir().join("pages/a.html"),
+                PathBuf::from("/home/me/b c.html"),
             ]
         );
     }
