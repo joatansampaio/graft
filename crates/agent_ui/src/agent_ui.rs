@@ -136,6 +136,8 @@ pub(crate) fn has_image_extension(path: &Path) -> bool {
 /// GPUI gives an image without an explicit size a box as tall as the image's
 /// pixel height, even when its width is scaled down to fit, which leaves empty
 /// space under wide images. A wrapper sized by the aspect ratio avoids that.
+/// The width cap sits on an outer box because layout derives the height from
+/// the uncapped width when both are on one box, which made small images huge.
 pub(crate) fn fit_image_to_width(
     image: gpui::Stateful<gpui::Img>,
     image_size: Option<gpui::Size<u32>>,
@@ -145,8 +147,12 @@ pub(crate) fn fit_image_to_width(
         Some(size) => gpui::div()
             .w_full()
             .max_w(gpui::px(size.width as f32))
-            .aspect_ratio(size.width as f32 / size.height as f32)
-            .child(image.size_full())
+            .child(
+                gpui::div()
+                    .w_full()
+                    .aspect_ratio(size.width as f32 / size.height as f32)
+                    .child(image.size_full()),
+            )
             .into_any_element(),
         None => image.min_w_0().max_w_full().into_any_element(),
     }
