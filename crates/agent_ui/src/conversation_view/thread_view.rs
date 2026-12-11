@@ -7940,8 +7940,9 @@ impl ThreadView {
                                                 image_size,
                                             )
                                         });
-                                    // Graft can't run HTML, so pages an agent builds
-                                    // (such as interactive diagrams) open in the browser.
+                                    // GPUI can't run HTML, so pages an agent builds (such as
+                                    // interactive diagrams) open in the browser, or in a tab
+                                    // rendered by the separately built browser host.
                                     let mentioned_pages = block
                                         .markdowns()
                                         .flat_map(|markdown| {
@@ -7951,7 +7952,30 @@ impl ThreadView {
                                         .filter_map(|path| {
                                             let url = url::Url::from_file_path(&path).ok()?;
                                             let file_name = path.file_name()?.to_string_lossy();
+                                            let open_in_tab = browser_view::is_available().then(|| {
+                                                let url = url.clone();
+                                                Button::new(
+                                                    SharedString::from(format!(
+                                                        "agent-open-page-in-tab-{entry_ix}-{chunk_ix}-{url}"
+                                                    )),
+                                                    "Open in Tab",
+                                                )
+                                                .style(ButtonStyle::Outlined)
+                                                .label_size(LabelSize::Small)
+                                                .tooltip(Tooltip::text(path.display().to_string()))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    let url = url.clone();
+                                                    this.workspace
+                                                        .update(cx, |workspace, cx| {
+                                                            browser_view::open_url(
+                                                                url, workspace, window, cx,
+                                                            );
+                                                        })
+                                                        .log_err();
+                                                }))
+                                            });
                                             Some(
+                                                h_flex().gap_1().children(open_in_tab).child(
                                                 Button::new(
                                                     SharedString::from(format!(
                                                         "agent-open-page-{entry_ix}-{chunk_ix}-{url}"
@@ -7967,7 +7991,7 @@ impl ThreadView {
                                                 )
                                                 .tooltip(Tooltip::text(path.display().to_string()))
                                                 .on_click(move |_, _, cx| cx.open_url(url.as_str())),
-                                            )
+                                            ))
                                         })
                                         .collect::<Vec<_>>();
                                     v_flex()

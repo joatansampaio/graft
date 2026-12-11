@@ -1,0 +1,43 @@
+[package]
+name = "browser_view"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/browser_view.rs"
+doctest = false
+
+[[bin]]
+name = "graft-browser-host"
+path = "src/host.rs"
+required-features = ["cef"]
+
+[features]
+# Builds the `graft-browser-host` helper, which embeds Chromium (CEF). Graft
+# itself never links CEF: it runs the helper as a separate process, so builds
+# without this feature don't download or compile the engine.
+cef = ["dep:cef", "dep:cef-dll-sys", "dep:libc"]
+
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+gpui.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol.workspace = true
+ui.workspace = true
+url.workspace = true
+util.workspace = true
+workspace.workspace = true
+
+cef = { version = "158.1.0", default-features = false, optional = true }
+# Only a direct dependency so the build script can learn where the CEF
+# distribution was unpacked (cargo passes it as DEP_CEF_DLL_WRAPPER_CEF_DIR).
+cef-dll-sys = { version = "158.1.0", optional = true }
+libc = { workspace = true, optional = true }

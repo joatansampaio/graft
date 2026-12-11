@@ -36,6 +36,7 @@ anyhow.workspace = true
 heapless.workspace = true
 audio = { workspace = true, optional = true }
 base64.workspace = true
+browser_view.workspace = true
 buffer_diff.workspace = true
 chrono.workspace = true
 client.workspace = true

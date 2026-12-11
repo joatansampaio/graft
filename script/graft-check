@@ -122,6 +122,8 @@ has "Tool calls with images start expanded" crates/agent_ui/src/entry_view_state
 has "Image paths in agent replies are shown" crates/agent_ui/src/conversation_view/thread_view.rs 'crate::image_paths_in_text'
 has "Agent images open in the image viewer" crates/agent_ui/src/conversation_view/thread_view.rs 'fn open_image_output'
 has "HTML files in agent replies get an Open in Browser button" crates/agent_ui/src/conversation_view/thread_view.rs 'crate::html_paths_in_text'
+has "HTML files in agent replies can open in a Graft tab" crates/agent_ui/src/conversation_view/thread_view.rs 'browser_view::open_url'
+has "Browser tab crate is in the workspace" Cargo.toml '"crates/browser_view"'
 has "Agents are told Graft shows images" crates/agent_servers/src/acp.rs 'const CLIENT_SYSTEM_PROMPT'
 has "ACP v1 sessions send the system prompt" crates/agent_servers/src/acp/v1.rs '\.system_prompt\(system_prompt\)'
 has "ACP v2 sessions send the system prompt" crates/agent_servers/src/acp/v2.rs '\.system_prompt\(self\.client_system_prompt\(\)\)'
