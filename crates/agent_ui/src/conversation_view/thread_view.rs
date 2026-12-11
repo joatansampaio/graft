@@ -7938,6 +7938,36 @@ impl ThreadView {
                                                 this.open_file(path.clone(), window, cx);
                                             }))
                                         });
+                                    // Graft can't run HTML, so pages an agent builds
+                                    // (such as interactive diagrams) open in the browser.
+                                    let mentioned_pages = block
+                                        .markdowns()
+                                        .flat_map(|markdown| {
+                                            crate::html_paths_in_text(markdown.read(cx).source())
+                                        })
+                                        .filter(|path| path.is_file())
+                                        .filter_map(|path| {
+                                            let url = url::Url::from_file_path(&path).ok()?;
+                                            let file_name = path.file_name()?.to_string_lossy();
+                                            Some(
+                                                Button::new(
+                                                    SharedString::from(format!(
+                                                        "agent-open-page-{entry_ix}-{chunk_ix}-{url}"
+                                                    )),
+                                                    format!("Open {file_name} in Browser"),
+                                                )
+                                                .style(ButtonStyle::Outlined)
+                                                .label_size(LabelSize::Small)
+                                                .start_icon(
+                                                    Icon::new(IconName::ArrowUpRight)
+                                                        .size(IconSize::XSmall)
+                                                        .color(Color::Muted),
+                                                )
+                                                .tooltip(Tooltip::text(path.display().to_string()))
+                                                .on_click(move |_, _, cx| cx.open_url(url.as_str())),
+                                            )
+                                        })
+                                        .collect::<Vec<_>>();
                                     v_flex()
                                         .id(("assistant-message-chunk", chunk_ix))
                                         .gap_2()
@@ -7945,6 +7975,11 @@ impl ThreadView {
                                             entry_ix, chunk_ix, block, window, cx,
                                         ))
                                         .children(mentioned_images)
+                                        .when(!mentioned_pages.is_empty(), |this| {
+                                            this.child(
+                                                h_flex().flex_wrap().gap_1().children(mentioned_pages),
+                                            )
+                                        })
                                         .into_any_element()
                                 })
                             }

@@ -117,20 +117,36 @@ pub(crate) fn resolve_agent_image(
 
 const IMAGE_PATH_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
 
-pub(crate) fn has_image_extension(path: &Path) -> bool {
+const HTML_PATH_EXTENSIONS: [&str; 2] = ["html", "htm"];
+
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
-            IMAGE_PATH_EXTENSIONS
+            extensions
                 .iter()
-                .any(|image_extension| extension.eq_ignore_ascii_case(image_extension))
+                .any(|known_extension| extension.eq_ignore_ascii_case(known_extension))
         })
+}
+
+pub(crate) fn has_image_extension(path: &Path) -> bool {
+    has_extension(path, &IMAGE_PATH_EXTENSIONS)
 }
 
 /// Finds absolute (or `~/`) image file paths that an agent mentions as plain
 /// text or in code spans, so they can be shown as images. Paths already used
 /// as markdown image destinations are skipped because markdown renders them.
 pub(crate) fn image_paths_in_text(text: &str) -> Vec<PathBuf> {
+    paths_in_text(text, &IMAGE_PATH_EXTENSIONS)
+}
+
+/// Finds absolute (or `~/`) HTML file paths that an agent mentions, such as a
+/// diagram it built, so they can be offered for opening in a browser.
+pub(crate) fn html_paths_in_text(text: &str) -> Vec<PathBuf> {
+    paths_in_text(text, &HTML_PATH_EXTENSIONS)
+}
+
+fn paths_in_text(text: &str, extensions: &[&str]) -> Vec<PathBuf> {
     let markdown_image_destinations = markdown_image_destinations(text);
     let mut paths: Vec<PathBuf> = Vec::new();
     let is_separator = |character: char| {
@@ -152,7 +168,7 @@ pub(crate) fn image_paths_in_text(text: &str) -> Vec<PathBuf> {
         } else {
             continue;
         };
-        if has_image_extension(&path) && !paths.contains(&path) {
+        if has_extension(&path, extensions) && !paths.contains(&path) {
             paths.push(path);
         }
     }
@@ -1058,6 +1074,20 @@ fn update_active_language_model_from_settings(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_html_paths_in_text() {
+        let text = "It's at /tmp/tmly-login-viz/login-flow.html (outside the repo); \
+            open it with xdg-open /tmp/tmly-login-viz/login-flow.html. \
+            Also `~/diagrams/flow.HTM`, not /tmp/login.png or flow.html.";
+        assert_eq!(
+            html_paths_in_text(text),
+            vec![
+                PathBuf::from("/tmp/tmly-login-viz/login-flow.html"),
+                util::paths::home_dir().join("diagrams/flow.HTM"),
+            ]
+        );
+    }
 
     #[test]
     fn test_image_paths_in_text() {

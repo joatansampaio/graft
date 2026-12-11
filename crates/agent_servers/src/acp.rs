@@ -1707,7 +1707,7 @@ done
     }
 }
 
-/// Sent to agents that accept a client system prompt. Agents running in a
-/// terminal often assume images can't be shown, and tell the user so even
-/// when Graft is already displaying the image.
-const CLIENT_SYSTEM_PROMPT: &str = "You are running inside Graft, a code editor that displays images in the conversation. When a tool returns an image, such as a screenshot read with a file reading tool, the user can already see it, so don't say that images can't be shown here.";
+/// Sent to agents that accept a client system prompt, so they know what Graft
+/// can display. Agents built for terminals otherwise assume images can't be
+/// shown, and don't know that HTML they write can only open in a browser.
+const CLIENT_SYSTEM_PROMPT: &str = "You are running inside Graft, a code editor. Graft displays images in the conversation, including animated GIFs: when a tool returns an image, such as a screenshot read with a file reading tool, the user can already see it, so don't say that images can't be shown here. Graft can't run HTML or JavaScript in the conversation. When the user asks for something visual, prefer an image or an animated GIF they can see inline. For something interactive, write an HTML file and mention its absolute path; Graft shows a button that opens it in the browser.";
