@@ -221,6 +221,8 @@ if [[ -n $pacman ]]; then
     lld
     musl
     cmake
+    # Graft: CEF's build script (for the browser tab helper) requires Ninja.
+    ninja
     alsa-lib
     fontconfig
     glib2

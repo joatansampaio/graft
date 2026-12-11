@@ -124,6 +124,7 @@ has "Agent images open in the image viewer" crates/agent_ui/src/conversation_vie
 has "HTML files in agent replies get an Open in Browser button" crates/agent_ui/src/conversation_view/thread_view.rs 'crate::html_paths_in_text'
 has "HTML files in agent replies can open in a Graft tab" crates/agent_ui/src/conversation_view/thread_view.rs 'browser_view::open_url'
 has "Browser tab crate is in the workspace" Cargo.toml '"crates/browser_view"'
+has "script/linux installs Ninja for the browser host" script/linux '^    ninja$'
 if sed -n '/^default-members/,/^]/p' Cargo.toml | grep -q '"crates/browser_host"'; then
     pass "A plain build also builds the browser host"
 else
