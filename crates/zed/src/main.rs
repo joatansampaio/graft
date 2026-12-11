@@ -219,6 +219,10 @@ fn main() {
     #[cfg(target_os = "linux")]
     sandbox_linux::run_hidden_entrypoint_if_invoked();
 
+    // `graft --mods-mcp` is the MCP server agents use to fill mod slots. Like the sandbox helper,
+    // it must run before argument parsing because its flags aren't Graft's own.
+    agent_mods::run_mcp_server_if_invoked();
+
     #[cfg(unix)]
     util::prevent_root_execution();
 

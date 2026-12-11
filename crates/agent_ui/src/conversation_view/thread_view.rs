@@ -1576,7 +1576,7 @@ impl ThreadView {
         }
     }
 
-    fn is_subagent(&self) -> bool {
+    pub(crate) fn is_subagent(&self) -> bool {
         self.parent_session_id.is_some()
     }
 
@@ -5801,6 +5801,7 @@ impl ThreadView {
                                     .gap_0p5()
                                     .child(self.render_add_context_button(cx))
                                     .child(self.render_follow_toggle(cx))
+                                    .child(self.render_mods_menu(cx))
                                     .map(|this| match &self.config_options_view {
                                         Some(config_view) => this
                                             .children(config_view.read(cx).response_controls(cx)),
@@ -14573,6 +14574,20 @@ impl Render for ThreadView {
                     this.into_any()
                 }
             });
+        let mod_slots = self.mod_slots(cx);
+        let conversation = match has_messages
+            .then(|| self.render_mod_panel(&mod_slots, cx))
+            .flatten()
+        {
+            Some(mod_panel) => h_flex()
+                .flex_1()
+                .size_full()
+                .min_h_0()
+                .child(v_flex().flex_1().min_w_0().h_full().child(conversation))
+                .child(mod_panel)
+                .into_any_element(),
+            None => conversation,
+        };
 
         v_flex()
             .key_context("AcpThread")
@@ -14924,6 +14939,7 @@ impl Render for ThreadView {
             )
             .children(self.render_token_limit_callout(cx))
             .children(self.render_request_elicitations(cx))
+            .children(self.render_mod_bands(&mod_slots, cx))
             .child(self.render_message_editor(window, cx))
     }
 }

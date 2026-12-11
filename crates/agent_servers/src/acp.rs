@@ -43,6 +43,7 @@ use project::agent_server_store::{
 };
 use project::context_server_store::ContextServerConfiguration;
 use project::{AgentId, Project};
+use settings::ContextServerCommand;
 use std::{cell::RefCell, path::PathBuf, process::ExitStatus, rc::Rc, sync::Arc};
 use task::SpawnInTerminal;
 use thiserror::Error;
@@ -57,7 +58,7 @@ fn mcp_configurations_for_project(
 ) -> Vec<(String, Arc<ContextServerConfiguration>)> {
     let store = project.read(cx).context_server_store().read(cx);
     let is_local = project.read(cx).is_local();
-    store
+    let mut configurations = store
         .configured_server_ids()
         .iter()
         .filter_map(|id| {
@@ -72,7 +73,31 @@ fn mcp_configurations_for_project(
                 _ => Some((id.0.to_string(), configuration)),
             }
         })
-        .collect()
+        .collect::<Vec<_>>();
+    // The mods server is this machine's Graft binary, which a remote agent can't start.
+    if is_local {
+        configurations.extend(mods_mcp_configuration(cx));
+    }
+    configurations
+}
+
+fn mods_mcp_configuration(cx: &App) -> Option<(String, Arc<ContextServerConfiguration>)> {
+    let (path, args) = agent_mods::AgentMods::try_global(cx)?
+        .mcp_server_command()
+        .log_err()?;
+    Some((
+        agent_mods::MCP_SERVER_NAME.to_string(),
+        Arc::new(ContextServerConfiguration::Custom {
+            command: ContextServerCommand {
+                path,
+                args,
+                env: None,
+                timeout: None,
+            },
+            remote: false,
+            launcher: None,
+        }),
+    ))
 }
 
 fn work_dirs_from_session_info(cwd: PathBuf, additional_directories: Vec<PathBuf>) -> PathList {

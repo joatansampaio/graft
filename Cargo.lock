@@ -374,12 +374,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent_mods"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "collections",
+ "component",
+ "db",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "log",
+ "paths",
+ "schemars 1.0.4",
+ "serde",
+ "serde_json",
+ "ui",
+ "util",
+]
+
+[[package]]
 name = "agent_servers"
 version = "0.1.0"
 dependencies = [
  "acp_thread",
  "action_log",
  "agent-client-protocol",
+ "agent_mods",
  "anyhow",
  "async-channel 2.5.0",
  "base64 0.22.1",
@@ -465,6 +486,7 @@ dependencies = [
  "action_log",
  "agent",
  "agent-client-protocol",
+ "agent_mods",
  "agent_servers",
  "agent_settings",
  "agent_skills",
@@ -23276,6 +23298,7 @@ dependencies = [
  "activity_indicator",
  "agent",
  "agent-client-protocol",
+ "agent_mods",
  "agent_servers",
  "agent_settings",
  "agent_skills",

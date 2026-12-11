@@ -58,6 +58,7 @@
     - [Agent Sandboxing](./ai/sandboxing.md)
     - [Model Context Protocol](./ai/mcp.md)
   - [Skills](./ai/skills.md)
+  - [Mods](./ai/mods.md)
   - [Instructions](./ai/instructions.md)
 - [Parallel Agents](./ai/parallel-agents.md)
 - [Moving from the Inline Assistant](./ai/inline-assistant.md)
