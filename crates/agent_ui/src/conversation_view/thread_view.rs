@@ -7958,10 +7958,14 @@ impl ThreadView {
                                                     SharedString::from(format!(
                                                         "agent-open-page-in-tab-{entry_ix}-{chunk_ix}-{url}"
                                                     )),
-                                                    "Open in Tab",
+                                                    format!("Open {file_name} in Tab"),
                                                 )
-                                                .style(ButtonStyle::Outlined)
-                                                .label_size(LabelSize::Small)
+                                                .style(ButtonStyle::Tinted(TintColor::Accent))
+                                                .start_icon(
+                                                    Icon::new(IconName::Public)
+                                                        .size(IconSize::Small)
+                                                        .color(Color::Accent),
+                                                )
                                                 .tooltip(Tooltip::text(path.display().to_string()))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     let url = url.clone();
@@ -7983,11 +7987,9 @@ impl ThreadView {
                                                     format!("Open {file_name} in Browser"),
                                                 )
                                                 .style(ButtonStyle::Outlined)
-                                                .label_size(LabelSize::Small)
                                                 .start_icon(
                                                     Icon::new(IconName::ArrowUpRight)
-                                                        .size(IconSize::XSmall)
-                                                        .color(Color::Muted),
+                                                        .size(IconSize::Small),
                                                 )
                                                 .tooltip(Tooltip::text(path.display().to_string()))
                                                 .on_click(move |_, _, cx| cx.open_url(url.as_str())),
