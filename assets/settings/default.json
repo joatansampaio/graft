@@ -1407,6 +1407,11 @@
     //
     // Default: true
     "expand_terminal_card": true,
+    // Whether to fold each run of tool calls in the agent panel into one line,
+    // such as "Ran 6 commands, read 2 files", that expands on click.
+    //
+    // Default: true
+    "group_tool_calls": true,
     // Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
     // The command is sent to the shell as if typed, so it is interpreted by your
     // configured shell (including on Windows and remote/WSL projects).

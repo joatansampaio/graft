@@ -14172,6 +14172,83 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_runs_of_tool_calls_fold_into_one_line(cx: &mut TestAppContext) {
+        use agent_client_protocol::v2::schema as acp_v2;
+
+        init_test(cx);
+        cx.update(|cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    group_tool_calls: true,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        let tool_calls = [
+            json!({"toolCallId": "ls", "title": "ls", "kind": "execute", "status": "completed"}),
+            json!({"toolCallId": "pwd", "title": "pwd", "kind": "execute", "status": "failed"}),
+            json!({"toolCallId": "read", "title": "Read a.rs", "kind": "read", "status": "completed"}),
+            json!({
+                "toolCallId": "screenshot",
+                "title": "Read home.png",
+                "kind": "read",
+                "status": "completed",
+                "content": [{
+                    "type": "content",
+                    "content": {"type": "image", "data": png, "mimeType": "image/png"}
+                }]
+            }),
+            json!({"toolCallId": "alone", "title": "ls", "kind": "execute", "status": "completed"}),
+        ];
+        for tool_call in tool_calls {
+            let update: acp_v2::ToolCallUpdate =
+                serde_json::from_value(tool_call).expect("tool call should deserialize");
+            thread
+                .update(cx, |thread, cx| thread.upsert_wire_tool_call(update, cx))
+                .expect("tool call should apply");
+        }
+        cx.run_until_parked();
+
+        thread_view.read_with(cx, |view, cx| {
+            let entries = thread.read(cx).entries();
+            assert_eq!(
+                view.tool_call_group_of(0, cx).map(|group| group.0),
+                Some(0..3)
+            );
+            assert_eq!(
+                view.tool_call_group_of(2, cx).map(|group| group.0),
+                Some(0..3)
+            );
+            // The image stays visible, and the tool call after it is alone.
+            assert_eq!(view.tool_call_group_of(3, cx), None);
+            assert_eq!(view.tool_call_group_of(4, cx), None);
+            assert_eq!(
+                crate::entry_view_state::tool_call_group_summary(
+                    crate::entry_view_state::tool_calls_in(&entries[0..3])
+                ),
+                "Ran 2 commands, read 1 file"
+            );
+            assert!(!view.tool_call_group_of(1, cx).expect("grouped").2);
+        });
+
+        thread_view.update(cx, |view, cx| {
+            view.entry_view_state.update(cx, |state, _| {
+                state.toggle_tool_call_group(&acp_v2::ToolCallId::new("ls"));
+            });
+        });
+        thread_view.read_with(cx, |view, cx| {
+            assert!(view.tool_call_group_of(1, cx).expect("grouped").2);
+        });
+    }
+
+    #[gpui::test]
     async fn test_new_patch_hunk_auto_expands_only_on_creation(cx: &mut TestAppContext) {
         use agent_client_protocol::v2::schema as acp_v2;
 
@@ -22969,6 +23046,16 @@ pub(crate) mod tests {
         tool_call_count: usize,
         cx: &mut TestAppContext,
     ) -> (Entity<ThreadView>, &mut VisualTestContext) {
+        // The scroll positions below count each tool call as its own row.
+        cx.update(|cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    group_tool_calls: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
         let (conversation_view, cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);

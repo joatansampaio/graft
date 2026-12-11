@@ -1,6 +1,6 @@
 use std::{ops::Range, sync::Arc};
 
-use acp_thread::{AcpThread, AgentThreadEntry, AssistantMessageChunk, ToolCall};
+use acp_thread::{AcpThread, AgentThreadEntry, AssistantMessageChunk, ToolCall, ToolCallStatus};
 use agent::ThreadStore;
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_settings::AgentSettings;
@@ -70,6 +70,8 @@ pub struct EntryViewState {
     collapsed_image_tool_calls: HashSet<acp_v2::ToolCallId>,
     /// Subagent cards shown for an ACP parent's outgoing session messages.
     expanded_session_message_cards: HashSet<acp_v2::MessageId>,
+    /// Groups of tool calls the user opened, keyed by the group's first tool call.
+    expanded_tool_call_groups: HashSet<acp_v2::ToolCallId>,
 }
 
 impl EntryViewState {
@@ -94,6 +96,18 @@ impl EntryViewState {
             expanded_tool_calls: HashSet::default(),
             collapsed_image_tool_calls: HashSet::default(),
             expanded_session_message_cards: HashSet::default(),
+            expanded_tool_call_groups: HashSet::default(),
+        }
+    }
+
+    pub(crate) fn is_tool_call_group_expanded(&self, first_tool_call: &acp_v2::ToolCallId) -> bool {
+        self.expanded_tool_call_groups.contains(first_tool_call)
+    }
+
+    pub(crate) fn toggle_tool_call_group(&mut self, first_tool_call: &acp_v2::ToolCallId) {
+        if !self.expanded_tool_call_groups.remove(first_tool_call) {
+            self.expanded_tool_call_groups
+                .insert(first_tool_call.clone());
         }
     }
 
@@ -1211,6 +1225,111 @@ mod tests {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             release_channel::init(semver::Version::new(0, 0, 0), cx);
         });
+    }
+}
+
+/// Whether an entry can be folded into a group of tool calls. Tool calls that
+/// need the user (a permission prompt) or that show an image stay visible, and
+/// they split the run around them.
+fn joins_tool_call_group(entry: &AgentThreadEntry) -> bool {
+    match entry {
+        AgentThreadEntry::ToolCall(tool_call) => {
+            !tool_call.is_subagent()
+                && !matches!(
+                    tool_call.status(),
+                    ToolCallStatus::WaitingForConfirmation | ToolCallStatus::Canceled
+                )
+                && tool_call.authorization_id().is_none()
+                && !tool_call_has_image(tool_call)
+        }
+        AgentThreadEntry::AssistantMessage(message) => {
+            !message.indented
+                && !message.is_subagent_output
+                && !message.chunks.is_empty()
+                && message
+                    .chunks
+                    .iter()
+                    .all(|chunk| matches!(chunk, AssistantMessageChunk::Thought { .. }))
+        }
+        _ => false,
+    }
+}
+
+/// The run of entries folded together with `entry_ix`: consecutive tool calls,
+/// along with the thinking between them. A run needs at least two tool calls,
+/// since a single collapsed card is already one line.
+pub(crate) fn tool_call_group(
+    entries: &[AgentThreadEntry],
+    entry_ix: usize,
+) -> Option<Range<usize>> {
+    if !entries.get(entry_ix).is_some_and(joins_tool_call_group) {
+        return None;
+    }
+    let start = entries[..entry_ix]
+        .iter()
+        .rposition(|entry| !joins_tool_call_group(entry))
+        .map_or(0, |ix| ix + 1);
+    let end = entries[entry_ix..]
+        .iter()
+        .position(|entry| !joins_tool_call_group(entry))
+        .map_or(entries.len(), |offset| entry_ix + offset);
+    let tool_calls = tool_calls_in(&entries[start..end]).count();
+    (tool_calls >= 2).then_some(start..end)
+}
+
+pub(crate) fn tool_calls_in(entries: &[AgentThreadEntry]) -> impl Iterator<Item = &ToolCall> {
+    entries.iter().filter_map(|entry| match entry {
+        AgentThreadEntry::ToolCall(tool_call) => Some(tool_call),
+        _ => None,
+    })
+}
+
+/// Describes a group of tool calls in one line, such as "Ran 6 commands, read 2 files".
+pub(crate) fn tool_call_group_summary<'a>(
+    tool_calls: impl IntoIterator<Item = &'a ToolCall>,
+) -> String {
+    const KINDS: [(&str, &str, &str); 7] = [
+        ("ran", "command", "commands"),
+        ("read", "file", "files"),
+        ("edited", "file", "files"),
+        ("searched", "time", "times"),
+        ("fetched", "page", "pages"),
+        ("moved or deleted", "file", "files"),
+        ("used", "other tool", "other tools"),
+    ];
+    let mut counts = [0usize; KINDS.len()];
+    for tool_call in tool_calls {
+        let kind_ix = match tool_call.kind() {
+            acp_v2::ToolKind::Execute => 0,
+            acp_v2::ToolKind::Read => 1,
+            acp_v2::ToolKind::Edit => 2,
+            acp_v2::ToolKind::Search => 3,
+            acp_v2::ToolKind::Fetch => 4,
+            acp_v2::ToolKind::Move | acp_v2::ToolKind::Delete => 5,
+            _ => 6,
+        };
+        counts[kind_ix] += 1;
+    }
+    let only_other_tools = counts[..KINDS.len() - 1].iter().all(|count| *count == 0);
+    let parts = KINDS
+        .iter()
+        .zip(counts)
+        .filter(|(_, count)| *count > 0)
+        .map(|((verb, singular, plural), count)| {
+            let noun = match (only_other_tools, count) {
+                (true, 1) => "tool",
+                (true, _) => "tools",
+                (false, 1) => singular,
+                (false, _) => plural,
+            };
+            format!("{verb} {count} {noun}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut characters = parts.chars();
+    match characters.next() {
+        Some(first) => first.to_uppercase().chain(characters).collect(),
+        None => parts,
     }
 }
 

@@ -6,7 +6,7 @@ use crate::{
     thread_metadata_store::{ThreadId, ThreadMetadataStore},
 };
 use agent_client_protocol::v2::schema as acp_v2;
-use std::{cell::RefCell, path::Path};
+use std::{cell::RefCell, ops::Range, path::Path};
 
 use acp_thread::{
     Elicitation, ElicitationEntryId, ElicitationStatus, ForegroundActivity, OutputTokensUpdate,
@@ -8148,6 +8148,28 @@ impl ThreadView {
             }
         };
 
+        let primary = match self.tool_call_group_of(entry_ix, cx) {
+            None => primary,
+            Some((group, first_tool_call, expanded)) => {
+                if entry_ix == group.start {
+                    v_flex()
+                        .w_full()
+                        .child(self.render_tool_call_group_header(
+                            group,
+                            first_tool_call,
+                            expanded,
+                            cx,
+                        ))
+                        .when(expanded, |this| this.child(primary))
+                        .into_any_element()
+                } else if expanded {
+                    primary
+                } else {
+                    Empty.into_any()
+                }
+            }
+        };
+
         let is_subagent_output = self.is_subagent()
             && matches!(entry, AgentThreadEntry::AssistantMessage(msg) if msg.is_subagent_output);
 
@@ -8292,6 +8314,110 @@ impl ThreadView {
         } else {
             primary
         }
+    }
+
+    /// The folded group `entry_ix` belongs to, its first tool call (which keys
+    /// whether it is open) and whether the user opened it.
+    pub(crate) fn tool_call_group_of(
+        &self,
+        entry_ix: usize,
+        cx: &App,
+    ) -> Option<(Range<usize>, acp_v2::ToolCallId, bool)> {
+        if !AgentSettings::get_global(cx).group_tool_calls {
+            return None;
+        }
+        let entries = self.thread.read(cx).entries();
+        let group = crate::entry_view_state::tool_call_group(entries, entry_ix)?;
+        let first_tool_call = crate::entry_view_state::tool_calls_in(entries.get(group.clone())?)
+            .next()?
+            .id
+            .clone();
+        let expanded = self
+            .entry_view_state
+            .read(cx)
+            .is_tool_call_group_expanded(&first_tool_call);
+        Some((group, first_tool_call, expanded))
+    }
+
+    fn render_tool_call_group_header(
+        &self,
+        group: Range<usize>,
+        first_tool_call: acp_v2::ToolCallId,
+        expanded: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let entries = self.thread.read(cx).entries();
+        let tool_calls = entries
+            .get(group.clone())
+            .map(|entries| crate::entry_view_state::tool_calls_in(entries).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let is_running = tool_calls.iter().any(|tool_call| {
+            matches!(
+                tool_call.status(),
+                ToolCallStatus::Pending | ToolCallStatus::InProgress
+            )
+        });
+        let failed = tool_calls
+            .iter()
+            .filter(|tool_call| {
+                matches!(
+                    tool_call.status(),
+                    ToolCallStatus::Failed | ToolCallStatus::Rejected
+                )
+            })
+            .count();
+        let summary = crate::entry_view_state::tool_call_group_summary(tool_calls);
+
+        h_flex()
+            .id(("tool-call-group", group.start))
+            .px_5()
+            .py_1()
+            .gap_1p5()
+            .w_full()
+            .cursor_pointer()
+            .child(
+                Icon::new(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(IconSize::Small)
+                .color(Color::Muted),
+            )
+            .child(
+                Label::new(summary)
+                    .size(LabelSize::Custom(self.tool_name_font_size()))
+                    .color(Color::Muted),
+            )
+            .when(failed > 0, |this| {
+                this.child(
+                    Label::new(format!("· {failed} failed"))
+                        .size(LabelSize::Custom(self.tool_name_font_size()))
+                        .color(Color::Error),
+                )
+            })
+            .when(is_running, |this| {
+                this.child(SpinnerLabel::new().size(LabelSize::Small))
+            })
+            .hover(|this| this.bg(cx.theme().colors().element_hover))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let opening = !this
+                    .entry_view_state
+                    .read(cx)
+                    .is_tool_call_group_expanded(&first_tool_call);
+                this.entry_view_state.update(cx, |state, _cx| {
+                    state.toggle_tool_call_group(&first_tool_call);
+                });
+                if opening {
+                    for entry_ix in group.clone() {
+                        this.materialize_tool_call_views(entry_ix, window, cx);
+                    }
+                }
+                this.list_state.remeasure_items(group.clone());
+                this.refresh_thread_search(window, cx);
+                cx.notify();
+            }))
+            .into_any_element()
     }
 
     fn render_elicitation(

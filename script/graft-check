@@ -130,6 +130,8 @@ if sed -n '/^default-members/,/^]/p' Cargo.toml | grep -q '"crates/browser_host"
 else
     fail "A plain build also builds the browser host (Cargo.toml default-members)"
 fi
+default "Tool call runs fold into one line by default" agent group_tool_calls true
+has "Agent panel folds tool call runs" crates/agent_ui/src/conversation_view/thread_view.rs 'fn render_tool_call_group_header'
 has "Agents are told Graft shows images" crates/agent_servers/src/acp.rs 'const CLIENT_SYSTEM_PROMPT'
 has "ACP v1 sessions send the system prompt" crates/agent_servers/src/acp/v1.rs '\.system_prompt\(system_prompt\)'
 has "ACP v2 sessions send the system prompt" crates/agent_servers/src/acp/v2.rs '\.system_prompt\(self\.client_system_prompt\(\)\)'
@@ -154,7 +156,7 @@ fi
 if $run_tests; then
     section "Tests"
     if cargo test -p agent_servers --lib v2_new_session_sends_client_system_prompt_only_when_supported &&
-        cargo test -p agent_ui --lib -- test_image_paths_in_text test_html_paths_in_text test_image_tool_call_output_is_visible_until_collapsed; then
+        cargo test -p agent_ui --lib -- test_image_paths_in_text test_html_paths_in_text test_image_tool_call_output_is_visible_until_collapsed test_runs_of_tool_calls_fold_into_one_line; then
         pass "Graft feature tests pass"
     else
         fail "Graft feature tests"
