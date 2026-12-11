@@ -133,6 +133,46 @@ pub(crate) fn has_image_extension(path: &Path) -> bool {
     has_extension(path, &IMAGE_PATH_EXTENSIONS)
 }
 
+/// GPUI gives an image without an explicit size a box as tall as the image's
+/// pixel height, even when its width is scaled down to fit, which leaves empty
+/// space under wide images. A wrapper sized by the aspect ratio avoids that.
+pub(crate) fn fit_image_to_width(
+    image: gpui::Stateful<gpui::Img>,
+    image_size: Option<gpui::Size<u32>>,
+) -> gpui::AnyElement {
+    use gpui::{IntoElement as _, ParentElement as _, Styled as _};
+    match image_size.filter(|size| size.width > 0 && size.height > 0) {
+        Some(size) => gpui::div()
+            .w_full()
+            .max_w(gpui::px(size.width as f32))
+            .aspect_ratio(size.width as f32 / size.height as f32)
+            .child(image.size_full())
+            .into_any_element(),
+        None => image.min_w_0().max_w_full().into_any_element(),
+    }
+}
+
+/// Reads an image file's dimensions from its header, cached by modification
+/// time because agent replies re-render often while they stream.
+pub(crate) fn image_file_size(path: &Path) -> Option<gpui::Size<u32>> {
+    static CACHE: std::sync::LazyLock<
+        std::sync::Mutex<
+            collections::HashMap<(PathBuf, std::time::SystemTime), Option<gpui::Size<u32>>>,
+        >,
+    > = std::sync::LazyLock::new(Default::default);
+
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let key = (path.to_path_buf(), modified);
+    if let Some(size) = CACHE.lock().ok()?.get(&key) {
+        return *size;
+    }
+    let size = image::image_dimensions(path)
+        .ok()
+        .map(|(width, height)| gpui::size(width, height));
+    CACHE.lock().ok()?.insert(key, size);
+    size
+}
+
 /// Finds absolute (or `~/`) image file paths that an agent mentions as plain
 /// text or in code spans, so they can be shown as images. Paths already used
 /// as markdown image destinations are skipped because markdown renders them.
@@ -1074,6 +1114,17 @@ fn update_active_language_model_from_settings(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_image_file_size() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("wide.png");
+        image::RgbaImage::new(1440, 900)
+            .save(&path)
+            .expect("write test image");
+        assert_eq!(image_file_size(&path), Some(gpui::size(1440, 900)));
+        assert_eq!(image_file_size(&directory.path().join("missing.png")), None);
+    }
 
     #[test]
     fn test_html_paths_in_text() {

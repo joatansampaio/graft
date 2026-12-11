@@ -7923,20 +7923,22 @@ impl ThreadView {
                                         })
                                         .enumerate()
                                         .map(|(image_ix, path)| {
-                                            img(gpui::ImageSource::Resource(gpui::Resource::Path(
-                                                Arc::from(path.as_path()),
-                                            )))
-                                            .id(SharedString::from(format!(
-                                                "agent-mentioned-image-{entry_ix}-{chunk_ix}-{image_ix}"
-                                            )))
-                                            .min_w_0()
-                                            .max_w_full()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .tooltip(Tooltip::text("Open in Image Viewer"))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_file(path.clone(), window, cx);
-                                            }))
+                                            let image_size = crate::image_file_size(&path);
+                                            crate::fit_image_to_width(
+                                                img(gpui::ImageSource::Resource(gpui::Resource::Path(
+                                                    Arc::from(path.as_path()),
+                                                )))
+                                                .id(SharedString::from(format!(
+                                                    "agent-mentioned-image-{entry_ix}-{chunk_ix}-{image_ix}"
+                                                )))
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .tooltip(Tooltip::text("Open in Image Viewer"))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.open_file(path.clone(), window, cx);
+                                                })),
+                                                image_size,
+                                            )
                                         });
                                     // Graft can't run HTML, so pages an agent builds
                                     // (such as interactive diagrams) open in the browser.
@@ -12256,9 +12258,16 @@ impl ThreadView {
             }
         } else if let Some(resource_link) = content.resource_link() {
             self.render_resource_link(resource_link, cx)
-        } else if let Some((image, _)) = content.image() {
+        } else if let Some((image, image_size)) = content.image() {
             let location = tool_call.and_then(|tool_call| tool_call.locations.first().cloned());
-            self.render_image_output(entry_ix, image.clone(), location, card_layout, cx)
+            self.render_image_output(
+                entry_ix,
+                image.clone(),
+                image_size,
+                location,
+                card_layout,
+                cx,
+            )
         } else {
             Empty.into_any_element()
         }
@@ -12507,6 +12516,7 @@ impl ThreadView {
         &self,
         entry_ix: usize,
         image: Arc<gpui::Image>,
+        image_size: Option<gpui::Size<u32>>,
         location: Option<ToolCallLocation>,
         card_layout: bool,
         cx: &Context<Self>,
@@ -12536,21 +12546,20 @@ impl ThreadView {
                     ),
                 )
             })
-            .child(
+            .child(crate::fit_image_to_width(
                 img(image.clone())
                     .id(SharedString::from(format!(
                         "agent-output-image-{}",
                         image.id
                     )))
-                    .min_w_0()
-                    .max_w_full()
                     .rounded_md()
                     .cursor_pointer()
                     .tooltip(Tooltip::text("Open in Image Viewer"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_image_output(image.clone(), location_path.clone(), window, cx);
                     })),
-            )
+                image_size,
+            ))
             .into_any_element()
     }
 
