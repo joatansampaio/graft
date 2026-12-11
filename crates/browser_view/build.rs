@@ -1,9 +1,17 @@
+use std::path::Path;
+
 fn main() {
-    println!("cargo::rerun-if-env-changed=DEP_CEF_DLL_WRAPPER_CEF_DIR");
-    if let Ok(cef_dir) = std::env::var("DEP_CEF_DLL_WRAPPER_CEF_DIR") {
-        // The helper loads libcef.so and Chromium's resources from the unpacked
-        // CEF distribution, so it can run straight from the target directory.
-        println!("cargo::rustc-link-arg-bins=-Wl,-rpath,{cef_dir}");
-        println!("cargo::rustc-env=GRAFT_CEF_DIR={cef_dir}");
+    println!("cargo::rerun-if-changed=build.rs");
+    // OUT_DIR is <target>/<profile>/build/<package>-<hash>/out. The browser
+    // host is built into <target>/<profile>, and Graft is often run from a
+    // copy installed elsewhere, so remember where to find the host.
+    let Ok(out_dir) = std::env::var("OUT_DIR") else {
+        return;
+    };
+    if let Some(profile_dir) = Path::new(&out_dir).ancestors().nth(3) {
+        println!(
+            "cargo::rustc-env=GRAFT_BUILD_PROFILE_DIR={}",
+            profile_dir.display()
+        );
     }
 }

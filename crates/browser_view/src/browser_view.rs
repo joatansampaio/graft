@@ -31,8 +31,10 @@ use workspace::{
 
 const HOST_EXECUTABLE_NAME: &str = "graft-browser-host";
 
-/// Where `graft-browser-host` is, if it was built. It is looked up next to
-/// Graft's own executable, or taken from `GRAFT_BROWSER_HOST`.
+/// Where `graft-browser-host` is, if it was built. A plain `cargo build` puts
+/// it next to `graft`; when Graft runs from a copy installed elsewhere, it is
+/// found in the directory Graft was built in. `GRAFT_BROWSER_HOST` overrides
+/// both.
 fn host_executable() -> Option<&'static Path> {
     static HOST: OnceLock<Option<PathBuf>> = OnceLock::new();
     HOST.get_or_init(|| {
@@ -40,11 +42,15 @@ fn host_executable() -> Option<&'static Path> {
             let path = PathBuf::from(path);
             return path.is_file().then_some(path);
         }
-        let path = std::env::current_exe()
-            .ok()?
-            .parent()?
-            .join(HOST_EXECUTABLE_NAME);
-        path.is_file().then_some(path)
+        let next_to_graft = std::env::current_exe()
+            .ok()
+            .and_then(|graft| Some(graft.parent()?.join(HOST_EXECUTABLE_NAME)));
+        let in_build_directory = option_env!("GRAFT_BUILD_PROFILE_DIR")
+            .map(|directory| Path::new(directory).join(HOST_EXECUTABLE_NAME));
+        next_to_graft
+            .into_iter()
+            .chain(in_build_directory)
+            .find(|path| path.is_file())
     })
     .as_deref()
 }
@@ -189,8 +195,8 @@ impl BrowserView {
     fn start_host(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         let executable = host_executable().with_context(|| {
             format!(
-                "{HOST_EXECUTABLE_NAME} isn't built; run `cargo build -p browser_view \
-                 --features cef --bin {HOST_EXECUTABLE_NAME}` with Graft's profile"
+                "{HOST_EXECUTABLE_NAME} isn't built; a plain `cargo build` (without `-p`) \
+                 builds it next to `graft`"
             )
         })?;
         let frame_file = FrameFile::create()?;

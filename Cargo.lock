@@ -2477,15 +2477,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "browser_host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "browser_view",
+ "cef",
+ "cef-dll-sys",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "browser_view"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "cef",
- "cef-dll-sys",
  "gpui",
  "image",
- "libc",
  "log",
  "serde",
  "serde_json",

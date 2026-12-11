@@ -1,0 +1,26 @@
+[package]
+name = "browser_host"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+# `graft-browser-host` embeds Chromium (CEF) and renders pages for Graft's
+# browser tabs. It is its own executable so Graft never links CEF, and it is a
+# default workspace member so a plain `cargo build` builds it next to `graft`.
+[[bin]]
+name = "graft-browser-host"
+path = "src/graft_browser_host.rs"
+
+[dependencies]
+anyhow.workspace = true
+browser_view.workspace = true
+cef = { version = "158.1.0", default-features = false }
+# Only a direct dependency so the build script can learn where the CEF
+# distribution was unpacked (cargo passes it as DEP_CEF_DLL_WRAPPER_CEF_DIR).
+cef-dll-sys = "158.1.0"
+libc.workspace = true
+serde_json.workspace = true

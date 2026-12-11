@@ -23,6 +23,7 @@ members = [
     "crates/bedrock",
     "crates/benchmarks",
     "crates/breadcrumbs",
+    "crates/browser_host",
     "crates/browser_view",
     "crates/buffer_diff",
     "crates/call",
@@ -259,7 +260,11 @@ members = [
     "tooling/perf",
     "tooling/xtask",
 ]
-default-members = ["crates/zed"]
+default-members = [
+    "crates/zed",
+    # Graft's browser tabs run pages in this helper; see crates/browser_view.
+    "crates/browser_host",
+]
 
 [workspace.package]
 publish = false
