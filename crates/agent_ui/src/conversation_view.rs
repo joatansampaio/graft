@@ -332,9 +332,21 @@ impl Conversation {
 
         let subscription = cx.subscribe(&thread, {
             let session_id = session_id.clone();
-            move |this, _thread, event, cx| {
+            move |this, thread, event, cx| {
                 match event {
                     AcpThreadEvent::NoticesUpdated => return,
+                    // The root view draws mod slots from subagents' tool calls too, and only hears
+                    // about this thread through the conversation.
+                    AcpThreadEvent::NewEntry | AcpThreadEvent::EntryUpdated(_) => {
+                        let thread = thread.read(cx);
+                        let index = match event {
+                            AcpThreadEvent::EntryUpdated(index) => *index,
+                            _ => thread.entries().len().saturating_sub(1),
+                        };
+                        if mod_slots::entry_changes_mod_slots(thread, index) {
+                            cx.notify();
+                        }
+                    }
                     AcpThreadEvent::ToolAuthorizationRequested(id) => {
                         this.add_permission_request(&session_id, id);
                         cx.notify();
@@ -363,13 +375,11 @@ impl Conversation {
                             }
                         }
                     }
-                    AcpThreadEvent::NewEntry
-                    | AcpThreadEvent::ActivityConfirmedIdle
+                    AcpThreadEvent::ActivityConfirmedIdle
                     | AcpThreadEvent::StatusChanged
                     | AcpThreadEvent::SubmissionUpdated(_)
                     | AcpThreadEvent::TitleUpdated
                     | AcpThreadEvent::TokenUsageUpdated(_)
-                    | AcpThreadEvent::EntryUpdated(_)
                     | AcpThreadEvent::EntriesRemoved(_)
                     | AcpThreadEvent::Retry(_)
                     | AcpThreadEvent::SubagentSpawned(_)

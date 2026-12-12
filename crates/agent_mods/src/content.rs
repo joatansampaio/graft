@@ -1,0 +1,1000 @@
+use anyhow::{Result, bail, ensure};
+use collections::{BTreeSet, HashSet};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::str::FromStr as _;
+use ui::IconName;
+
+const MAX_NODES: usize = 400;
+const MAX_DEPTH: usize = 4;
+const MAX_LABEL_CHARS: usize = 300;
+const MAX_TEXT_CHARS: usize = 4000;
+const MAX_PROMPT_CHARS: usize = 8000;
+const MAX_ID_CHARS: usize = 100;
+
+/// What a mod shows in one slot.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SlotContent {
+    /// Heading shown first, such as a ticket's name. In the side panel it heads the mod's page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Short text next to the title, such as a count or a state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    /// An http(s) URL that the title opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Icon before the title: a Graft icon name in snake_case, such as `debug`, `check`, `book`,
+    /// `sparkle`, `warning`, `list_todo`, `git_branch` or `blocks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Buttons for the whole slot: at the end of the band, or in the side panel's header.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Action>,
+    /// The components to show, in order.
+    #[serde(default)]
+    pub items: Vec<SlotItem>,
+}
+
+/// One building block of a slot. The band lays blocks out in a row and shows bigger ones
+/// (tabs, lists, cards, tables, checklists) compactly, often as a dropdown; the side panel stacks
+/// them and shows them in full.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SlotItem {
+    /// Plain text. Line breaks are kept.
+    Text {
+        text: String,
+        #[serde(default)]
+        tone: Tone,
+        #[serde(default)]
+        style: TextStyle,
+    },
+    /// A section heading.
+    Heading { text: String },
+    /// A labelled value, such as `Owner: Ana`.
+    Field(FieldData),
+    /// A short colored status label.
+    Pill(PillData),
+    /// A number with a label, such as `Open: 12`, drawn large in the side panel.
+    Stat {
+        label: String,
+        value: String,
+        #[serde(default)]
+        tone: Tone,
+        /// Small text under the value, such as `+3 this week`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+    },
+    /// A link that opens an http(s) URL.
+    Link {
+        label: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+    },
+    /// A button. See `Action`.
+    Button(Action),
+    /// A progress bar. `value` goes from 0 to 1.
+    Progress {
+        value: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default)]
+        tone: Tone,
+    },
+    /// A thin separator.
+    Divider,
+    /// Items kept together under an optional title. With `collapsible`, the user can fold it.
+    Group {
+        /// Keeps the folded state stable while the content is updated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// `column` stacks the items, `row` puts them side by side. The band always uses a row.
+        #[serde(default)]
+        layout: Layout,
+        #[serde(default)]
+        collapsible: bool,
+        /// Whether a collapsible group starts folded.
+        #[serde(default)]
+        collapsed: bool,
+        items: Vec<SlotItem>,
+    },
+    /// Tabs that the user switches between instantly, without asking the agent. Tabs can't
+    /// contain tabs.
+    Tabs {
+        /// Keeps the selected tab stable while the content is updated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        tabs: Vec<Tab>,
+        /// The tab selected at first, counting from 0.
+        #[serde(default)]
+        selected: usize,
+    },
+    /// A button that opens a dropdown menu. Each entry opens a URL or sends a prompt.
+    Menu {
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+        entries: Vec<MenuEntry>,
+    },
+    /// Rows such as issues or files. In the band it's a dropdown labelled with `title`.
+    List {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        rows: Vec<ListRow>,
+        /// Shown when there are no rows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        empty_text: Option<String>,
+    },
+    /// A small table. Every row needs as many cells as there are columns.
+    Table {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    /// A read-only checklist, such as release steps.
+    Checklist {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        items: Vec<ChecklistItem>,
+    },
+    /// Cards for pieces of work, such as one card per review. Each card shows its own status,
+    /// progress and actions; the block's `actions` apply to all cards (or the selected ones).
+    /// Update single cards with update_mod_cards instead of resending the slot, including from
+    /// subagents working on one card each.
+    Cards(CardsBlock),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Tone {
+    #[default]
+    Neutral,
+    Muted,
+    Accent,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextStyle {
+    #[default]
+    Normal,
+    Bold,
+    Italic,
+    Small,
+    Mono,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Layout {
+    #[default]
+    Column,
+    Row,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionStyle {
+    /// A bordered button.
+    #[default]
+    Default,
+    /// A filled, accent-colored button for the main action.
+    Primary,
+    /// A borderless button.
+    Subtle,
+    /// A red button for destructive actions.
+    Danger,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FieldData {
+    pub label: String,
+    pub value: String,
+    #[serde(default)]
+    pub tone: Tone,
+    /// An http(s) URL the value opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PillData {
+    pub label: String,
+    #[serde(default)]
+    pub tone: Tone,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+}
+
+/// Something the user can click. Give exactly one of `prompt` or `url`.
+///
+/// A prompt is sent as the user's next message (or added to their draft when they're typing).
+/// Prompts can use placeholders that Graft fills in when clicked: on a card's action
+/// `{{card.id}}`, `{{card.title}}`, `{{card.status}}` and `{{card.url}}`; on a list row's action
+/// `{{row.id}}`, `{{row.title}}` and `{{row.url}}`; on a cards block's action `{{cards}}` (a line
+/// per card), `{{selected}}` (a line per selected card, or every card when none is selected),
+/// `{{selected_ids}}` (comma-separated), `{{count}}` and `{{selected_count}}`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Action {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub style: ActionStyle,
+    /// Shown when the pointer rests on the button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Tab {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// A short count or note next to the label, such as `3`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    pub items: Vec<SlotItem>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuEntryKind {
+    /// A clickable entry; give it a `prompt` or a `url`.
+    #[default]
+    Entry,
+    /// A non-clickable section title.
+    Header,
+    /// A line between entries.
+    Separator,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MenuEntry {
+    #[serde(default)]
+    pub kind: MenuEntryKind,
+    #[serde(default)]
+    pub label: String,
+    /// Secondary text on the right, such as a status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub tone: Tone,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ListRow {
+    /// Used by `{{row.id}}` in prompts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pills: Vec<PillData>,
+    /// What clicking the row opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// What clicking the row sends, when it has no `url`. Can use `{{row.*}}` placeholders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Small buttons at the end of the row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Action>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ChecklistItem {
+    pub label: String,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CardsBlock {
+    /// Names the block for update_mod_cards. Unique within the slot.
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Lets the user tick cards, so the block's actions apply to the ticked ones only.
+    #[serde(default)]
+    pub selectable: bool,
+    /// Actions for all cards (or the selected ones), such as "Approve all" or "Retry failed".
+    /// Use the `{{cards}}`, `{{selected}}` and `{{selected_ids}}` placeholders in their prompts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Action>,
+    #[serde(default)]
+    pub cards: Vec<Card>,
+    /// Shown when there are no cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_text: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CardStatus {
+    pub label: String,
+    #[serde(default)]
+    pub tone: Tone,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Card {
+    /// Unique within the block; update_mod_cards finds the card by it.
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// An http(s) URL the title opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<CardStatus>,
+    /// From 0 to 1. Leave it out when there's no measurable progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f32>,
+    /// A few lines about the current state, such as the last thing done or a finding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<FieldData>,
+    /// Actions for this card only. Use `{{card.*}}` placeholders in their prompts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Action>,
+}
+
+/// Changes to one card. Fields left out keep their current value. A new card without a `title`
+/// uses its id as the title.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CardPatch {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<CardStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<FieldData>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<Vec<Action>>,
+}
+
+impl CardPatch {
+    pub fn apply(&self, card: &mut Card) {
+        if let Some(title) = &self.title {
+            card.title = title.clone();
+        }
+        if let Some(subtitle) = &self.subtitle {
+            card.subtitle = Some(subtitle.clone());
+        }
+        if let Some(icon) = &self.icon {
+            card.icon = Some(icon.clone());
+        }
+        if let Some(url) = &self.url {
+            card.url = Some(url.clone());
+        }
+        if let Some(status) = &self.status {
+            card.status = Some(status.clone());
+        }
+        if let Some(progress) = self.progress {
+            card.progress = Some(progress);
+        }
+        if let Some(body) = &self.body {
+            card.body = Some(body.clone());
+        }
+        if let Some(fields) = &self.fields {
+            card.fields = fields.clone();
+        }
+        if let Some(actions) = &self.actions {
+            card.actions = actions.clone();
+        }
+    }
+
+    pub fn to_card(&self) -> Card {
+        let mut card = Card {
+            id: self.id.clone(),
+            title: self.id.clone(),
+            ..Card::default()
+        };
+        self.apply(&mut card);
+        card
+    }
+}
+
+impl SlotContent {
+    pub fn validate(&self) -> Result<()> {
+        let mut validator = Validator::default();
+        validator.optional_text("title", self.title.as_deref(), MAX_LABEL_CHARS)?;
+        validator.optional_text("subtitle", self.subtitle.as_deref(), MAX_LABEL_CHARS)?;
+        validator.optional_url(self.url.as_deref())?;
+        validator.optional_icon(self.icon.as_deref())?;
+        for action in &self.actions {
+            validator.action(action)?;
+        }
+        validator.items(&self.items, 0, false)
+    }
+
+    /// Visits every cards block, including those inside groups and tabs.
+    pub fn cards_blocks_mut(&mut self) -> Vec<&mut CardsBlock> {
+        fn collect<'a>(items: &'a mut [SlotItem], blocks: &mut Vec<&'a mut CardsBlock>) {
+            for item in items {
+                match item {
+                    SlotItem::Cards(block) => blocks.push(block),
+                    SlotItem::Group { items, .. } => collect(items, blocks),
+                    SlotItem::Tabs { tabs, .. } => {
+                        for tab in tabs {
+                            collect(&mut tab.items, blocks);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut blocks = Vec::new();
+        collect(&mut self.items, &mut blocks);
+        blocks
+    }
+
+    /// Applies card changes to the block named `cards_id`, adding the block at the end when the
+    /// slot doesn't have it yet.
+    pub fn apply_card_changes(&mut self, cards_id: &str, upsert: &[CardPatch], remove: &[String]) {
+        let exists = self
+            .cards_blocks_mut()
+            .iter()
+            .any(|block| block.id == cards_id);
+        if !exists {
+            self.items.push(SlotItem::Cards(CardsBlock {
+                id: cards_id.to_string(),
+                ..CardsBlock::default()
+            }));
+        }
+        let Some(block) = self
+            .cards_blocks_mut()
+            .into_iter()
+            .find(|block| block.id == cards_id)
+        else {
+            return;
+        };
+        block.cards.retain(|card| !remove.contains(&card.id));
+        for patch in upsert {
+            match block.cards.iter_mut().find(|card| card.id == patch.id) {
+                Some(card) => patch.apply(card),
+                None => block.cards.push(patch.to_card()),
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Validator {
+    nodes: usize,
+    cards_ids: HashSet<String>,
+}
+
+impl Validator {
+    fn count(&mut self) -> Result<()> {
+        self.nodes += 1;
+        ensure!(
+            self.nodes <= MAX_NODES,
+            "a slot can hold at most {MAX_NODES} items, rows, cards and entries in all"
+        );
+        Ok(())
+    }
+
+    fn items(&mut self, items: &[SlotItem], depth: usize, in_tabs: bool) -> Result<()> {
+        ensure!(
+            depth < MAX_DEPTH,
+            "items are nested too deeply; at most {MAX_DEPTH} levels of groups and tabs"
+        );
+        for item in items {
+            self.item(item, depth, in_tabs)?;
+        }
+        Ok(())
+    }
+
+    fn item(&mut self, item: &SlotItem, depth: usize, in_tabs: bool) -> Result<()> {
+        self.count()?;
+        match item {
+            SlotItem::Text { text, .. } => text_limit("text", text, MAX_TEXT_CHARS)?,
+            SlotItem::Heading { text } => text_limit("heading", text, MAX_LABEL_CHARS)?,
+            SlotItem::Field(field) => self.field(field)?,
+            SlotItem::Pill(pill) => self.pill(pill)?,
+            SlotItem::Stat {
+                label,
+                value,
+                detail,
+                icon,
+                ..
+            } => {
+                text_limit("stat label", label, MAX_LABEL_CHARS)?;
+                text_limit("stat value", value, MAX_LABEL_CHARS)?;
+                self.optional_text("stat detail", detail.as_deref(), MAX_LABEL_CHARS)?;
+                self.optional_icon(icon.as_deref())?;
+            }
+            SlotItem::Link { label, url, icon } => {
+                text_limit("link label", label, MAX_LABEL_CHARS)?;
+                validate_url(url)?;
+                self.optional_icon(icon.as_deref())?;
+            }
+            SlotItem::Button(action) => self.action(action)?,
+            SlotItem::Progress { value, label, .. } => {
+                validate_fraction(*value)?;
+                self.optional_text("progress label", label.as_deref(), MAX_LABEL_CHARS)?;
+            }
+            SlotItem::Divider => {}
+            SlotItem::Group {
+                id, title, items, ..
+            } => {
+                self.optional_id(id.as_deref())?;
+                self.optional_text("group title", title.as_deref(), MAX_LABEL_CHARS)?;
+                self.items(items, depth + 1, in_tabs)?;
+            }
+            SlotItem::Tabs { id, tabs, selected } => {
+                ensure!(!in_tabs, "tabs can't contain tabs");
+                ensure!(!tabs.is_empty(), "tabs need at least one tab");
+                ensure!(
+                    *selected < tabs.len(),
+                    "tabs' selected index {selected} is out of range"
+                );
+                self.optional_id(id.as_deref())?;
+                for tab in tabs {
+                    self.count()?;
+                    text_limit("tab label", &tab.label, MAX_LABEL_CHARS)?;
+                    self.optional_text("tab badge", tab.badge.as_deref(), MAX_LABEL_CHARS)?;
+                    self.optional_icon(tab.icon.as_deref())?;
+                    self.items(&tab.items, depth + 1, true)?;
+                }
+            }
+            SlotItem::Menu {
+                label,
+                icon,
+                entries,
+            } => {
+                text_limit("menu label", label, MAX_LABEL_CHARS)?;
+                self.optional_icon(icon.as_deref())?;
+                ensure!(!entries.is_empty(), "a menu needs at least one entry");
+                for entry in entries {
+                    self.count()?;
+                    self.menu_entry(entry)?;
+                }
+            }
+            SlotItem::List {
+                title,
+                rows,
+                empty_text,
+            } => {
+                self.optional_text("list title", title.as_deref(), MAX_LABEL_CHARS)?;
+                self.optional_text("list empty text", empty_text.as_deref(), MAX_LABEL_CHARS)?;
+                for row in rows {
+                    self.count()?;
+                    self.list_row(row)?;
+                }
+            }
+            SlotItem::Table {
+                title,
+                columns,
+                rows,
+            } => {
+                self.optional_text("table title", title.as_deref(), MAX_LABEL_CHARS)?;
+                ensure!(!columns.is_empty(), "a table needs at least one column");
+                for column in columns {
+                    text_limit("table column", column, MAX_LABEL_CHARS)?;
+                }
+                for row in rows {
+                    self.count()?;
+                    ensure!(
+                        row.len() == columns.len(),
+                        "a table row has {} cells but the table has {} columns",
+                        row.len(),
+                        columns.len()
+                    );
+                    for cell in row {
+                        text_limit("table cell", cell, MAX_LABEL_CHARS)?;
+                    }
+                }
+            }
+            SlotItem::Checklist { title, items } => {
+                self.optional_text("checklist title", title.as_deref(), MAX_LABEL_CHARS)?;
+                for item in items {
+                    self.count()?;
+                    text_limit("checklist item", &item.label, MAX_LABEL_CHARS)?;
+                    self.optional_text(
+                        "checklist detail",
+                        item.detail.as_deref(),
+                        MAX_LABEL_CHARS,
+                    )?;
+                }
+            }
+            SlotItem::Cards(block) => self.cards_block(block)?,
+        }
+        Ok(())
+    }
+
+    fn field(&mut self, field: &FieldData) -> Result<()> {
+        text_limit("field label", &field.label, MAX_LABEL_CHARS)?;
+        text_limit("field value", &field.value, MAX_TEXT_CHARS)?;
+        self.optional_url(field.url.as_deref())?;
+        self.optional_icon(field.icon.as_deref())
+    }
+
+    fn pill(&mut self, pill: &PillData) -> Result<()> {
+        text_limit("pill label", &pill.label, MAX_LABEL_CHARS)?;
+        self.optional_icon(pill.icon.as_deref())
+    }
+
+    fn action(&mut self, action: &Action) -> Result<()> {
+        text_limit("action label", &action.label, MAX_LABEL_CHARS)?;
+        self.optional_icon(action.icon.as_deref())?;
+        self.optional_text("action tooltip", action.tooltip.as_deref(), MAX_LABEL_CHARS)?;
+        validate_target(
+            &format!("action {:?}", action.label),
+            action.prompt.as_deref(),
+            action.url.as_deref(),
+        )
+    }
+
+    fn menu_entry(&mut self, entry: &MenuEntry) -> Result<()> {
+        self.optional_icon(entry.icon.as_deref())?;
+        self.optional_text(
+            "menu entry detail",
+            entry.detail.as_deref(),
+            MAX_LABEL_CHARS,
+        )?;
+        match entry.kind {
+            MenuEntryKind::Separator => Ok(()),
+            MenuEntryKind::Header => text_limit("menu header", &entry.label, MAX_LABEL_CHARS),
+            MenuEntryKind::Entry => {
+                ensure!(!entry.label.trim().is_empty(), "a menu entry needs a label");
+                text_limit("menu entry label", &entry.label, MAX_LABEL_CHARS)?;
+                validate_target(
+                    &format!("menu entry {:?}", entry.label),
+                    entry.prompt.as_deref(),
+                    entry.url.as_deref(),
+                )
+            }
+        }
+    }
+
+    fn list_row(&mut self, row: &ListRow) -> Result<()> {
+        self.optional_id(row.id.as_deref())?;
+        text_limit("row title", &row.title, MAX_LABEL_CHARS)?;
+        self.optional_text("row subtitle", row.subtitle.as_deref(), MAX_LABEL_CHARS)?;
+        self.optional_icon(row.icon.as_deref())?;
+        self.optional_url(row.url.as_deref())?;
+        self.optional_text("row prompt", row.prompt.as_deref(), MAX_PROMPT_CHARS)?;
+        for pill in &row.pills {
+            self.pill(pill)?;
+        }
+        for action in &row.actions {
+            self.action(action)?;
+        }
+        Ok(())
+    }
+
+    fn cards_block(&mut self, block: &CardsBlock) -> Result<()> {
+        validate_id(&block.id)?;
+        ensure!(
+            self.cards_ids.insert(block.id.clone()),
+            "two cards blocks use the id {:?}",
+            block.id
+        );
+        self.optional_text("cards title", block.title.as_deref(), MAX_LABEL_CHARS)?;
+        self.optional_text(
+            "cards empty text",
+            block.empty_text.as_deref(),
+            MAX_LABEL_CHARS,
+        )?;
+        for action in &block.actions {
+            self.action(action)?;
+        }
+        let mut card_ids = HashSet::default();
+        for card in &block.cards {
+            self.count()?;
+            ensure!(
+                card_ids.insert(card.id.as_str()),
+                "two cards in {:?} use the id {:?}",
+                block.id,
+                card.id
+            );
+            self.card(card)?;
+        }
+        Ok(())
+    }
+
+    fn card(&mut self, card: &Card) -> Result<()> {
+        validate_id(&card.id)?;
+        text_limit("card title", &card.title, MAX_LABEL_CHARS)?;
+        self.optional_text("card subtitle", card.subtitle.as_deref(), MAX_LABEL_CHARS)?;
+        self.optional_icon(card.icon.as_deref())?;
+        self.optional_url(card.url.as_deref())?;
+        if let Some(status) = &card.status {
+            text_limit("card status", &status.label, MAX_LABEL_CHARS)?;
+        }
+        if let Some(progress) = card.progress {
+            validate_fraction(progress)?;
+        }
+        self.optional_text("card body", card.body.as_deref(), MAX_TEXT_CHARS)?;
+        for field in &card.fields {
+            self.field(field)?;
+        }
+        for action in &card.actions {
+            self.action(action)?;
+        }
+        Ok(())
+    }
+
+    fn optional_text(&self, what: &str, text: Option<&str>, max_chars: usize) -> Result<()> {
+        match text {
+            Some(text) => text_limit(what, text, max_chars),
+            None => Ok(()),
+        }
+    }
+
+    fn optional_url(&self, url: Option<&str>) -> Result<()> {
+        match url {
+            Some(url) => validate_url(url),
+            None => Ok(()),
+        }
+    }
+
+    fn optional_icon(&self, icon: Option<&str>) -> Result<()> {
+        match icon {
+            Some(icon) => parse_icon(icon).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    fn optional_id(&self, id: Option<&str>) -> Result<()> {
+        match id {
+            Some(id) => validate_id(id),
+            None => Ok(()),
+        }
+    }
+}
+
+impl CardPatch {
+    pub fn validate(&self) -> Result<()> {
+        let validator = Validator::default();
+        validate_id(&self.id)?;
+        validator.optional_text("card title", self.title.as_deref(), MAX_LABEL_CHARS)?;
+        validator.optional_text("card subtitle", self.subtitle.as_deref(), MAX_LABEL_CHARS)?;
+        validator.optional_icon(self.icon.as_deref())?;
+        validator.optional_url(self.url.as_deref())?;
+        if let Some(status) = &self.status {
+            text_limit("card status", &status.label, MAX_LABEL_CHARS)?;
+        }
+        if let Some(progress) = self.progress {
+            validate_fraction(progress)?;
+        }
+        validator.optional_text("card body", self.body.as_deref(), MAX_TEXT_CHARS)?;
+        let mut validator = validator;
+        for field in self.fields.iter().flatten() {
+            validator.field(field)?;
+        }
+        for action in self.actions.iter().flatten() {
+            validator.action(action)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_target(what: &str, prompt: Option<&str>, url: Option<&str>) -> Result<()> {
+    match (prompt, url) {
+        (Some(prompt), None) => {
+            ensure!(!prompt.trim().is_empty(), "{what} has an empty prompt");
+            text_limit("prompt", prompt, MAX_PROMPT_CHARS)
+        }
+        (None, Some(url)) => validate_url(url),
+        (Some(_), Some(_)) => bail!("{what} has both a prompt and a url; give one"),
+        (None, None) => bail!("{what} needs a prompt or a url"),
+    }
+}
+
+fn text_limit(what: &str, text: &str, max_chars: usize) -> Result<()> {
+    let chars = text.chars().count();
+    ensure!(
+        chars <= max_chars,
+        "{what} is {chars} characters long; the limit is {max_chars}"
+    );
+    Ok(())
+}
+
+fn validate_url(url: &str) -> Result<()> {
+    ensure!(
+        url.starts_with("https://") || url.starts_with("http://"),
+        "only http and https URLs are allowed, got {url:?}"
+    );
+    Ok(())
+}
+
+fn validate_fraction(value: f32) -> Result<()> {
+    ensure!(
+        value.is_finite() && (0.0..=1.0).contains(&value),
+        "progress must be between 0 and 1, got {value}"
+    );
+    Ok(())
+}
+
+fn validate_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.trim().is_empty() && id.chars().count() <= MAX_ID_CHARS,
+        "ids must be 1 to {MAX_ID_CHARS} characters, got {id:?}"
+    );
+    Ok(())
+}
+
+pub fn parse_icon(name: &str) -> Result<IconName> {
+    IconName::from_str(name).map_err(|_| anyhow::anyhow!("unknown icon {name:?}"))
+}
+
+fn card_line(card: &Card) -> String {
+    match &card.status {
+        Some(status) => format!("- {} ({}): {}", card.title, card.id, status.label),
+        None => format!("- {} ({})", card.title, card.id),
+    }
+}
+
+/// Replaces `{{name}}` placeholders in one pass, so values that contain placeholder-like text
+/// (a card titled `{{count}}`, say) aren't expanded again. Unknown placeholders stay as they are.
+fn fill_placeholders(template: &str, value_for: impl Fn(&str) -> Option<String>) -> String {
+    let mut filled = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        filled.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        match after_open.find("}}") {
+            Some(end) => {
+                let name = &after_open[..end];
+                match value_for(name) {
+                    Some(value) => filled.push_str(&value),
+                    None => {
+                        filled.push_str("{{");
+                        filled.push_str(name);
+                        filled.push_str("}}");
+                    }
+                }
+                rest = &after_open[end + 2..];
+            }
+            None => {
+                filled.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    filled.push_str(rest);
+    filled
+}
+
+/// Fills a card action's prompt.
+pub fn expand_card_prompt(prompt: &str, card: &Card) -> String {
+    fill_placeholders(prompt, |name| match name {
+        "card.id" => Some(card.id.clone()),
+        "card.title" => Some(card.title.clone()),
+        "card.status" => Some(
+            card.status
+                .as_ref()
+                .map(|status| status.label.clone())
+                .unwrap_or_default(),
+        ),
+        "card.url" => Some(card.url.clone().unwrap_or_default()),
+        _ => None,
+    })
+}
+
+/// Fills a list row's prompt.
+pub fn expand_row_prompt(prompt: &str, row: &ListRow) -> String {
+    fill_placeholders(prompt, |name| match name {
+        "row.id" => Some(row.id.clone().unwrap_or_else(|| row.title.clone())),
+        "row.title" => Some(row.title.clone()),
+        "row.url" => Some(row.url.clone().unwrap_or_default()),
+        _ => None,
+    })
+}
+
+/// Fills a cards block action's prompt. When no existing card is selected, `{{selected}}` means
+/// every card.
+pub fn expand_cards_prompt(
+    prompt: &str,
+    block: &CardsBlock,
+    selected: &BTreeSet<String>,
+) -> String {
+    let mut chosen = block
+        .cards
+        .iter()
+        .filter(|card| selected.contains(&card.id))
+        .collect::<Vec<_>>();
+    if chosen.is_empty() {
+        chosen = block.cards.iter().collect();
+    }
+    fill_placeholders(prompt, |name| match name {
+        "cards" => Some(
+            block
+                .cards
+                .iter()
+                .map(card_line)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        "selected" => Some(
+            chosen
+                .iter()
+                .map(|card| card_line(card))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        "selected_ids" => Some(
+            chosen
+                .iter()
+                .map(|card| card.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        "count" => Some(block.cards.len().to_string()),
+        "selected_count" => Some(chosen.len().to_string()),
+        _ => None,
+    })
+}
+
+/// How far the block's work is, from 0 to 1, for its overall bar: a card counts with its own
+/// progress, or as finished when its status is a success, or as not started. `None` when no card
+/// reports progress or success, so a block of plain cards gets no bar.
+pub fn cards_progress(block: &CardsBlock) -> Option<f32> {
+    let is_done = |card: &Card| {
+        card.status
+            .as_ref()
+            .is_some_and(|status| status.tone == Tone::Success)
+    };
+    if !block
+        .cards
+        .iter()
+        .any(|card| card.progress.is_some() || is_done(card))
+    {
+        return None;
+    }
+    let total = block
+        .cards
+        .iter()
+        .map(|card| {
+            card.progress
+                .unwrap_or(if is_done(card) { 1.0 } else { 0.0 })
+                .clamp(0.0, 1.0)
+        })
+        .sum::<f32>();
+    Some(total / block.cards.len() as f32)
+}

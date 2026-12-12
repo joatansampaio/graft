@@ -1,44 +1,68 @@
 ---
 title: Agent Mods - Graft
-description: Add small pieces of UI around an agent conversation that the agent fills from your connectors.
+description: Put live UI around an agent conversation that the agent fills from your tools, including a side panel with cards that subagents update.
 ---
 
 # Mods {#mods}
 
-Mods put small pieces of UI around an agent conversation: a band above the message box, or a panel beside the conversation. The agent fills them. A mod is a JSON file that tells the agent what to show and when, so the agent can pull the data from any connector it has, such as Notion, GitHub or Linear.
+Mods put live UI around an agent conversation, and the agent fills it. There are two places for it:
 
-For example, an issue-tracker mod can tell the agent: when a message links an issue, fetch it and show its title, status and owner in a band above the message box.
+- **The band**, a slim strip above the message box, for the few facts that matter on every turn.
+- **The side panel**, a collapsible column on the right of the conversation, for lists, tabs, dashboards and cards that track work in progress.
+
+A mod is a JSON file that tells the agent what to show and when, so the agent can pull the data from any tool it has, such as Notion, GitHub or Linear. The UI is interactive: dropdowns, tabs and folding groups respond instantly, and buttons, menu entries and list rows can send prompts back to the agent.
 
 Graft doesn't ship any mods. Ask the agent to make one for you, or write the file yourself.
+
+## Asking the agent for a mod {#asking-the-agent}
+
+Describe what you want to see and where the data comes from. For example:
+
+> Make me a Graft mod: a side panel with my open issues and the reviews waiting on me, in two tabs, and a band with the issue I link in my message.
+
+> Make me a Graft mod for reviews: when I ask you to review several changes, give each one a card in the side panel, have a subagent review each change and update its card as it goes, and add "Approve selected" and "Summarize" buttons for all cards.
+
+The agent reads the full component reference from the `mod_guide` tool, writes the instructions, and saves the mod with the `save_mod` tool. Graft checks it, saves it to your mods folder and loads it right away. If a mod with that id already exists, the agent has to ask you before replacing it.
+
+The mod applies to conversations you start after it's saved, not to the one where you asked for it. To change a mod later, ask the agent in any conversation.
 
 ## How it works {#how-it-works}
 
 1. When a conversation starts, Graft gives the agent an MCP server named `graft_mods`. It runs the Graft binary in its `--mods-mcp` mode.
-2. That server sends the agent the instructions from every mod that's turned on, and offers two tools: `set_mod_slot` to fill a slot, and `save_mod` to create or change a mod.
-3. When a mod's instructions apply, the agent calls `set_mod_slot` with the mod's id, a slot (`band` or `panel`) and the content to show.
-4. Graft draws the content from that tool call. It belongs to that conversation only, and it comes back when you reopen the conversation, as long as the agent replays its history.
-
-Each call replaces what that mod showed in that slot. A call with `content: null` clears the slot.
+2. That server sends the agent the instructions from every mod that's turned on, and offers four tools:
+   - `set_mod_slot` fills a slot, or clears it.
+   - `update_mod_cards` adds, changes or removes single cards.
+   - `mod_guide` returns the full component reference for agents.
+   - `save_mod` creates or changes a mod.
+3. Graft draws each slot from those tool calls, including calls made by the agent's subagents. The content belongs to that conversation only, and it comes back when you reopen the conversation, as long as the agent replays its history.
 
 Mods work with external agents that support stdio MCP servers, such as Claude Code. They don't work in remote projects yet, because the agent there can't start your local Graft binary.
 
+## The side panel {#side-panel}
+
+The side panel appears on the right of the conversation once a mod puts something in it.
+
+- **Collapse it** with the button at the right of its header. It shrinks to a strip of icons, one per mod; click an icon to open that mod's page, or the top button to expand the panel again.
+- **Switch between mods** from the header. With up to three mods, each has a button; with more, the header shows a dropdown.
+- Each mod gets one page. Its title, actions and content come from the mod.
+
+The panel remembers which mod you picked, what you folded, which tabs you chose and which cards you ticked for the conversation while Graft is running. Agent updates keep those choices as long as the mod keeps its ids stable.
+
+## Cards and subagents {#cards}
+
+Cards are for pieces of work: one per review, per failing test, per migration step. Each card shows a status, progress, a few lines about what's happening, fields and its own buttons. The cards block on top shows how many are done, an overall progress bar, and buttons that apply to every card.
+
+When a block is selectable, tick cards to choose which ones the block's buttons apply to. With nothing ticked, they apply to all cards. A button like "Approve selected" sends the agent a prompt listing the chosen cards.
+
+Cards update in place. The agent creates them, then starts a subagent per card and tells each one which card it owns. Each subagent calls `update_mod_cards` as it works, so you watch every card move while the main agent continues.
+
 ## Turning mods on and off {#turning-mods-on-and-off}
 
-Click the blocks icon at the bottom left of the message box to open the **Mods** menu. It lists every installed mod.
+Click the blocks icon at the bottom left of the message box to open the **Mods** menu. It lists every installed mod and the slots it uses.
 
 - Clear a mod's check mark to hide it. Graft stops drawing it right away, and new conversations don't get its instructions.
-- **Open Mods Folder** opens the folder where your own mods live.
+- **Open Mods Folder** opens the folder where mods live.
 - **Reload Mods** reads that folder again. Graft also reloads on its own whenever a file in the folder changes. Conversations that are already open keep the instructions they started with.
-
-## Asking the agent for a mod {#asking-the-agent}
-
-Describe what you want to see and where it comes from. For example:
-
-> Make me a Graft mod: when I link an issue from our tracker, show its status, owner and spec in the band.
-
-The agent knows the mod format from the `save_mod` tool. It writes the instructions, and Graft checks and saves the mod to your mods folder, then loads it. If a mod with that id already exists, the agent has to ask you before replacing it.
-
-The mod takes effect in conversations you start after it's saved, not in the one where you asked for it. To change a mod later, ask the agent in any conversation.
 
 ## Writing a mod {#writing-a-mod}
 
@@ -50,78 +74,68 @@ A mod is a `*.json` file in your mods folder:
 
 ```json
 {
-  "id": "release-checklist",
-  "name": "Release Checklist",
-  "description": "Tracks the release checklist while you work on a release branch.",
-  "version": "0.1.0",
-  "author": "You",
-  "slots": ["panel"],
-  "instructions": "When the current branch starts with release/, read RELEASING.md and show its checklist in the panel: a progress item for how many steps are done, a group of fields for each check, and a button that asks you to do the next step. Update the panel whenever you finish a step."
+  "id": "review-board",
+  "name": "Review Board",
+  "description": "Tracks code reviews done by subagents as cards in the side panel.",
+  "icon": "sparkle",
+  "slots": ["panel", "band"],
+  "instructions": "When I ask you to review several changes, create one card per change in the panel's `reviews` cards block (selectable, with 'Approve selected' and 'Summarize' actions), then start a subagent per card and have each update its own card with update_mod_cards. Show a band with a cards summary while reviews run, and clear it when they're done."
 }
 ```
 
-| Field          | Required | Description                                                                                                                    |
-| -------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `id`           | Yes      | Lowercase letters, digits, `-` and `_`. Each mod needs its own id; Graft skips a file that reuses one and logs an error.       |
-| `name`         | Yes      | Shown in the **Mods** menu, in the panel's header, and when you hover a band.                                                                       |
-| `description`  | No       | What the mod is for.                                                                                                           |
-| `version`      | No       | Free-form.                                                                                                                     |
-| `author`       | No       | Free-form.                                                                                                                     |
-| `slots`        | Yes      | The slots the mod may fill: `band`, `panel` or both. The server rejects calls for other slots.                                 |
-| `instructions` | Yes      | Tells the agent when to fill the slots, where the data comes from and how to lay it out. Write it as you'd brief a colleague. |
+| Field          | Required | Description                                                                                                                               |
+| -------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`           | Yes      | Lowercase letters, digits, `-` and `_`. Each mod needs its own id; Graft skips a file that reuses one and logs an error.                  |
+| `name`         | Yes      | Shown in the **Mods** menu, in the side panel's picker, and when you hover a band.                                                        |
+| `description`  | No       | What the mod is for.                                                                                                                      |
+| `icon`         | No       | The mod's icon in the side panel's picker: a Graft icon name in snake_case, such as `sparkle`, `list_todo` or `debug`.                     |
+| `version`      | No       | Free-form.                                                                                                                                |
+| `author`       | No       | Free-form.                                                                                                                                |
+| `slots`        | Yes      | The slots the mod may fill: `band`, `panel` or both. The server rejects calls for other slots.                                            |
+| `instructions` | Yes      | Tells the agent when to fill the slots, where the data comes from, which components to show, and when to update or clear them.           |
 
-Good instructions name the trigger ("when a message links …"), the data source ("fetch it with the Notion tools"), the exact items to show, which tone each value gets, and when to update or clear the slot.
+Good instructions name the trigger ("when a message links …"), the data source with exact tool and property names, the components to show with their tones, ids and buttons, when to update cards (and whether subagents should), and when to clear the slot.
 
+## Components {#components}
 
-## Slot content {#slot-content}
+Slot content has an optional header (`title`, `subtitle`, `url`, `icon`, and `actions` shown at the end of the band or in the panel's header) and a list of items:
 
-The content of a slot has a heading and a list of items:
-
-```json
-{
-  "title": "PRJ-482 Retry failed exports",
-  "url": "https://example.com/issues/PRJ-482",
-  "icon": "debug",
-  "items": [
-    { "type": "pill", "label": "In Progress", "tone": "warning" },
-    { "type": "field", "label": "Owner", "value": "Ana Ribeiro" },
-    { "type": "field", "label": "Spec", "value": "Export retries", "url": "https://example.com/specs/export-retries" }
-  ]
-}
-```
-
-- `title`: optional heading. With a `url`, clicking it opens the link.
-- `icon`: optional Graft icon name in snake_case, such as `debug`, `check`, `book`, `sparkle` or `warning`.
-- `items`: the components below, in order. A slot holds at most 40 items, counting the items inside groups.
-
-| Type       | Fields                                    | Notes                                                                                                                                         |
-| ---------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `text`     | `text`, `tone`                            | Plain text.                                                                                                                                   |
-| `field`    | `label`, `value`, `tone`, `url`           | Shown as `Label: value`. With a `url`, the value is a link.                                                                                   |
-| `pill`     | `label`, `tone`                           | A short colored status label.                                                                                                                 |
-| `link`     | `label`, `url`                            | Opens the URL in your browser.                                                                                                                |
-| `button`   | `label`, `prompt`                         | Sends `prompt` as your next message. If you're writing a message, the prompt is added to it instead and nothing is sent.                     |
-| `progress` | `value`, `label`                          | `value` goes from 0 to 1. Without a label, Graft shows the percentage.                                                                        |
-| `divider`  |                                           | A vertical line in the band, a horizontal one in the panel.                                                                                   |
-| `group`    | `title`, `items`                          | Keeps items together: inline in the band, stacked under the title in the panel. Groups can't contain groups.                                  |
+| Type        | What it shows                                                                                                                                                |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `text`      | Plain text in a `tone` and a `style`: `normal`, `bold`, `italic`, `small` or `mono`.                                                                          |
+| `heading`   | A section heading.                                                                                                                                           |
+| `field`     | `Label: value`, optionally a link, with an icon.                                                                                                              |
+| `pill`      | A short colored status label.                                                                                                                                |
+| `stat`      | A number with a label, large in the panel. Put a few in a row group for a dashboard.                                                                          |
+| `link`      | Opens a URL in your browser.                                                                                                                                 |
+| `button`    | Sends a prompt as your next message, or opens a URL. Styles: `default`, `primary`, `subtle`, `danger`.                                                       |
+| `progress`  | A progress bar from 0 to 1.                                                                                                                                  |
+| `divider`   | A separator.                                                                                                                                                 |
+| `group`     | Items in a `column` or a `row`, optionally titled and foldable.                                                                                              |
+| `tabs`      | Tabs you switch between instantly. Each tab has a label, an optional icon and badge, and its own items.                                                       |
+| `menu`      | A button that opens a dropdown of entries, headers and separators. Each entry opens a URL or sends a prompt, with optional detail text on the right.          |
+| `list`      | Rows with a title, subtitle, icon and pills. Rows open a URL or send a prompt when clicked, and can have their own buttons. In the band, a list is a dropdown. |
+| `table`     | Columns and rows of text. In the band, a dropdown.                                                                                                            |
+| `checklist` | Done and open items with a count. In the band, a dropdown with the count.                                                                                    |
+| `cards`     | Cards for pieces of work, with per-card and overall buttons. In the band, a dropdown with the done count.                                                     |
 
 `tone` is one of `neutral` (the default), `muted`, `accent`, `success`, `warning` and `error`.
 
-Links only accept `http` and `https` URLs. Text is limited to 400 characters per value and button prompts to 4,000. The server rejects content that breaks these rules and tells the agent why, so the agent can fix it and try again.
+Prompts on buttons can use placeholders that Graft fills in when you click: `{{card.title}}`, `{{card.id}}`, `{{card.status}}` and `{{card.url}}` on a card's buttons; `{{row.id}}`, `{{row.title}}` and `{{row.url}}` on a list row; `{{cards}}`, `{{selected}}`, `{{selected_ids}}`, `{{count}}` and `{{selected_count}}` on a cards block's buttons.
 
-## Slots {#slots}
+Links only accept `http` and `https` URLs. A slot holds at most 400 items, rows, cards and entries, nested at most four levels deep. The server rejects content that breaks the rules and tells the agent why, so the agent can fix it and try again.
 
-- **Band**: a strip above the message box. Hover it to see which mod it belongs to. Use it for a few facts that matter on every turn, such as the ticket you're working on and its status. Bands from several mods stack.
-- **Panel**: a column beside the conversation, 280 pixels wide. Use it for longer content such as checklists. It appears once the conversation has messages, and panels from several mods stack.
+The complete reference with a JSON example for every component is the guide that agents read through the `mod_guide` tool. Its source is `crates/agent_mods/guide.md`.
 
 ## Previewing components {#previewing-components}
 
-The **Mod Slot** entry in the component preview (`workspace: open component preview` in the command palette, in the Agent group) shows the band and the panel with sample content: an issue, a code review and a release checklist. The samples come from `mock_issue`, `mock_code_review` and `mock_release_checklist` in the `agent_mods` crate. Use them as a starting point for your own layouts.
+The **Mod Slot** entry in the component preview (`workspace: open component preview` in the command palette, in the Agent group) shows the band and the side panel with sample content: an issue, a code review, tabs with lists and a menu, a review board with cards, and a release checklist. The samples come from the `mock_*` functions in the `agent_mods` crate's `slot_view.rs`.
 
 ## Extending Graft's mod support {#extending}
 
 The pieces live in the `agent_mods` crate:
 
-- `SlotItem` and `Tone` define the components, and `SlotContent::validate` sets the rules. To add a component, add a variant with doc comments (they become the tool schema the agent reads), validate it, and draw it in `SlotView::render_item`.
-- `SlotName` lists the slots. To add one, add a variant and draw it from `ThreadView` in `agent_ui`'s `conversation_view/mod_slots.rs`.
-- `mcp_server.rs` is the stdio MCP server with the `set_mod_slot` and `save_mod` tools. Its general instructions describe the slots and components to the agent, so update them when you add either. `ModManifest`'s doc comments become the `save_mod` schema, so they're what the agent knows about the mod format.
+- `content.rs` defines the components and their rules. Their doc comments become the tool schemas agents read. To add a component, add a variant, validate it in `Validator`, draw it in `SlotView` for both the band and the panel, and document it in `guide.md` with an example (a test checks every example in the guide).
+- `slot_view.rs` draws slots and keeps what you select in a `ModUiState`. Clicks come out as `ModEvent`s.
+- `mcp_server.rs` is the stdio MCP server with the four tools.
+- In `agent_ui`, `conversation_view/mod_slots.rs` reads the tool calls of the conversation and its subagents, and draws the band, the side panel and the Mods menu.

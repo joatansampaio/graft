@@ -1,6 +1,7 @@
 use crate::{
-    InstalledMod, MCP_SERVER_NAME, ModManifest, SAVE_MOD_TOOL_NAME, SET_SLOT_TOOL_NAME,
-    SaveModInput, SetSlotInput, load_mods,
+    GUIDE_TOOL_NAME, InstalledMod, MCP_SERVER_NAME, ModManifest, SAVE_MOD_TOOL_NAME,
+    SET_SLOT_TOOL_NAME, SaveModInput, SetSlotInput, SlotName, UPDATE_CARDS_TOOL_NAME,
+    UpdateCardsInput, load_mods,
 };
 use anyhow::{Context as _, Result, bail};
 use collections::HashSet;
@@ -12,6 +13,9 @@ use std::path::{Path, PathBuf};
 pub const MCP_SERVER_FLAG: &str = "--mods-mcp";
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// The full reference that `mod_guide` returns: every component, with examples and patterns.
+pub const MOD_GUIDE: &str = include_str!("../guide.md");
 
 /// Runs the mods MCP server and exits when the process was started with [`MCP_SERVER_FLAG`].
 /// Must run before Graft parses its own arguments.
@@ -113,7 +117,12 @@ impl Server {
         let result = match method {
             "initialize" => self.initialize(&params),
             "ping" => json!({}),
-            "tools/list" => json!({ "tools": [set_slot_tool(), save_mod_tool()] }),
+            "tools/list" => json!({ "tools": [
+                set_slot_tool(),
+                update_cards_tool(),
+                save_mod_tool(),
+                guide_tool(),
+            ] }),
             "tools/call" => self.call_tool(&params),
             "resources/list" => json!({ "resources": [] }),
             "prompts/list" => json!({ "prompts": [] }),
@@ -146,15 +155,22 @@ impl Server {
 
     fn instructions(&self) -> String {
         let mut instructions = String::from(
-            "Graft, the editor the user is chatting in, has mods: small pieces of UI around this \
-             conversation that you fill with the set_mod_slot tool. The `band` slot is a strip \
-             above the message box; the `panel` slot is a column beside the conversation. Each \
-             call replaces what the mod showed in that slot; pass content null to clear it. \
-             Content is a title, an optional url and icon, and items of these types: text, \
-             field, pill, link, button (sends its prompt as the user's next message), progress \
-             (0 to 1), divider and group. Tones: neutral, muted, accent, success, warning, \
-             error. Don't mention the tool calls to the user; the UI speaks for itself.\n\n\
-             To create or change a mod for the user, use save_mod.\n\n",
+            "Graft, the editor the user is chatting in, has mods: UI around this conversation \
+             that you fill. The `band` slot is a strip above the message box for a few facts \
+             that matter on every turn; the `panel` slot is a collapsible side panel on the \
+             right for richer content. Components: text, heading, field, pill, stat, link, \
+             button, progress, divider, group (foldable), tabs (switch instantly), menu \
+             (dropdown), list, table, checklist and cards (pieces of work with status, \
+             progress and their own actions, plus actions for all of them).\n\n\
+             Tools: set_mod_slot replaces a slot's content (content null clears it). \
+             update_mod_cards adds, changes or removes single cards without resending the \
+             slot; subagents can call it too, so give each one the mod_id, slot, cards_id and \
+             the id of the card it owns, and tell it to update that card as it works. \
+             mod_guide returns the full component reference with examples: read it before you \
+             build anything beyond a few fields. save_mod creates or changes a mod when the \
+             user asks for one. Buttons, menu entries and list rows can send prompts back to \
+             you, with placeholders such as {{card.title}} or {{selected}} that Graft fills in. \
+             Don't narrate the tool calls; the UI speaks for itself.\n\n",
         );
         instructions.push_str(&format!(
             "Mods are JSON files in {}. Installed mods:\n",
@@ -176,7 +192,8 @@ impl Server {
             ));
         }
         if !any {
-            instructions.push_str("\nNone are turned on. Don't call set_mod_slot.\n");
+            instructions
+                .push_str("\nNone are turned on. Don't call set_mod_slot or update_mod_cards.\n");
         }
         instructions
     }
@@ -186,7 +203,9 @@ impl Server {
         let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
         let result = match name {
             SET_SLOT_TOOL_NAME => self.check_set_slot(arguments),
+            UPDATE_CARDS_TOOL_NAME => self.check_update_cards(arguments),
             SAVE_MOD_TOOL_NAME => self.save_mod(arguments),
+            GUIDE_TOOL_NAME => Ok(MOD_GUIDE.to_string()),
             _ => return tool_result(true, &format!("unknown tool {name:?}")),
         };
         match result {
@@ -207,31 +226,36 @@ impl Server {
         ))
     }
 
-    // The slot is drawn by Graft from this call's input in the conversation, so the server only
-    // has to make sure that input is something Graft will draw.
-    fn check_set_slot(&self, arguments: Value) -> Result<String> {
-        let input = serde_json::from_value::<SetSlotInput>(arguments)
-            .context("the arguments don't match the tool's input schema")?;
+    fn usable_mod(&self, mod_id: &str, slot: SlotName) -> Result<&InstalledMod> {
         let Some(installed) = self
             .mods
             .iter()
-            .find(|installed| installed.manifest.id == input.mod_id)
+            .find(|installed| installed.manifest.id == mod_id)
         else {
-            bail!("no mod with id {:?} is installed", input.mod_id);
+            bail!("no mod with id {mod_id:?} is installed");
         };
-        if self.hidden.contains(&input.mod_id) {
+        if self.hidden.contains(mod_id) {
             bail!(
                 "the user turned the {} mod off; leave it alone",
                 installed.manifest.name
             );
         }
-        if !installed.manifest.slots.contains(&input.slot) {
+        if !installed.manifest.slots.contains(&slot) {
             bail!(
                 "the {} mod doesn't use the {} slot",
                 installed.manifest.name,
-                input.slot.label()
+                slot.label()
             );
         }
+        Ok(installed)
+    }
+
+    // Slots are drawn by Graft from these calls' input in the conversation, so the server only
+    // has to make sure that input is something Graft will draw.
+    fn check_set_slot(&self, arguments: Value) -> Result<String> {
+        let input = serde_json::from_value::<SetSlotInput>(arguments)
+            .context("the arguments don't match the tool's input schema")?;
+        let installed = self.usable_mod(&input.mod_id, input.slot)?;
         match &input.content {
             Some(content) => {
                 content.validate()?;
@@ -248,6 +272,20 @@ impl Server {
             )),
         }
     }
+
+    fn check_update_cards(&self, arguments: Value) -> Result<String> {
+        let input = serde_json::from_value::<UpdateCardsInput>(arguments)
+            .context("the arguments don't match the tool's input schema")?;
+        let installed = self.usable_mod(&input.mod_id, input.slot)?;
+        input.validate()?;
+        Ok(format!(
+            "Updated {} card(s) and removed {} in {}'s {} slot.",
+            input.upsert.len(),
+            input.remove.len(),
+            installed.manifest.name,
+            input.slot.label()
+        ))
+    }
 }
 
 fn set_slot_tool() -> Value {
@@ -258,12 +296,39 @@ fn set_slot_tool() -> Value {
     )
 }
 
-fn save_mod_tool() -> Value {
+fn update_cards_tool() -> Value {
     tool_definition(
+        UPDATE_CARDS_TOOL_NAME,
+        schemars::schema_for!(UpdateCardsInput),
+        "Add, change or remove cards in a mod's cards block.",
+    )
+}
+
+/// Takes no input; returns the guide.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct GuideInput {}
+
+fn guide_tool() -> Value {
+    let mut tool = tool_definition(GUIDE_TOOL_NAME, schemars::schema_for!(GuideInput), "");
+    tool["description"] = json!(
+        "The full reference for Graft mods: every component with JSON examples, prompt \
+         placeholders, how cards and subagents work together, layout advice for the band and \
+         the side panel, and how to write a mod. Read it before building rich content or a mod."
+    );
+    tool["annotations"]["readOnlyHint"] = json!(true);
+    tool
+}
+
+fn save_mod_tool() -> Value {
+    let mut tool = tool_definition(
         SAVE_MOD_TOOL_NAME,
         schemars::schema_for!(SaveModInput),
         "Create or change one of the user's Graft mods.",
-    )
+    );
+    // With `replace`, it overwrites a mod file.
+    tool["annotations"]["destructiveHint"] = json!(true);
+    tool["annotations"]["idempotentHint"] = json!(false);
+    tool
 }
 
 fn tool_definition(name: &str, schema: schemars::Schema, fallback_description: &str) -> Value {
@@ -285,6 +350,14 @@ fn tool_definition(name: &str, schema: schemars::Schema, fallback_description: &
     })
 }
 
+/// The id of the mod loaded from `path`, if any.
+fn existing_mods_at(mods_dir: &Path, path: &Path) -> Option<String> {
+    let (mods, _) = load_mods(mods_dir);
+    mods.into_iter()
+        .find(|installed| installed.path == path)
+        .map(|installed| installed.manifest.id)
+}
+
 /// Writes `<id>.json`, or replaces the file that already holds that id.
 fn save_mod_file(mods_dir: &Path, input: SaveModInput) -> Result<(ModManifest, PathBuf)> {
     let text = serde_json::to_string_pretty(&input.manifest).context("serializing the mod")?;
@@ -292,8 +365,9 @@ fn save_mod_file(mods_dir: &Path, input: SaveModInput) -> Result<(ModManifest, P
 
     let (existing_mods, _) = load_mods(mods_dir);
     let existing = existing_mods
-        .into_iter()
-        .find(|installed| installed.manifest.id == manifest.id);
+        .iter()
+        .find(|installed| installed.manifest.id == manifest.id)
+        .cloned();
     let path = match existing {
         Some(existing) if !input.replace => bail!(
             "a mod with id {:?} already exists ({}); ask the user before replacing it, then \
@@ -304,6 +378,13 @@ fn save_mod_file(mods_dir: &Path, input: SaveModInput) -> Result<(ModManifest, P
         Some(existing) => existing.path,
         None => {
             let path = mods_dir.join(format!("{}.json", manifest.id));
+            if let Some(other) = existing_mods_at(mods_dir, &path) {
+                bail!(
+                    "{} holds the {:?} mod, so this mod can't use that file; pick another id",
+                    path.display(),
+                    other
+                );
+            }
             if path.exists() && !input.replace {
                 bail!(
                     "{} exists but isn't a valid mod; ask the user before replacing it, then \
@@ -352,6 +433,7 @@ mod tests {
             id: "tickets".into(),
             name: "Tickets".into(),
             description: String::new(),
+            icon: None,
             version: None,
             author: None,
             slots: vec![SlotName::Band],
@@ -425,8 +507,33 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
         );
         assert_eq!(response["result"]["tools"][0]["name"], SET_SLOT_TOOL_NAME);
-        assert_eq!(response["result"]["tools"][1]["name"], SAVE_MOD_TOOL_NAME);
-        assert!(response["result"]["tools"][1]["inputSchema"].is_object());
+        let names = response["result"]["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            names,
+            [
+                SET_SLOT_TOOL_NAME,
+                UPDATE_CARDS_TOOL_NAME,
+                SAVE_MOD_TOOL_NAME,
+                GUIDE_TOOL_NAME
+            ]
+        );
+        for tool in response["result"]["tools"].as_array().into_iter().flatten() {
+            assert!(tool["inputSchema"].is_object(), "{tool}");
+            assert!(
+                tool["description"]
+                    .as_str()
+                    .is_some_and(|description| !description.is_empty()),
+                "{tool}"
+            );
+        }
         assert!(response["result"]["tools"][0]["inputSchema"].is_object());
     }
 
@@ -496,6 +603,23 @@ mod tests {
         let (is_error, text) = save("Issues 2", true);
         assert!(!is_error, "{text}");
 
+        std::fs::write(
+            dir.join("other.json"),
+            r#"{"id": "different", "name": "Other", "slots": ["band"], "instructions": "x"}"#,
+        )
+        .expect("write other mod");
+        std::fs::rename(dir.join("other.json"), dir.join("taken.json")).expect("rename mod");
+        let taken = call(
+            &server,
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                   "params": {"name": SAVE_MOD_TOOL_NAME, "arguments": {
+                       "mod": {"id": "taken", "name": "Taken", "slots": ["band"],
+                               "instructions": "x"},
+                       "replace": true}}}),
+        );
+        assert_eq!(taken["result"]["isError"], true, "{taken}");
+        std::fs::remove_file(dir.join("taken.json")).expect("remove other mod");
+
         let (mods, errors) = load_mods(&dir);
         let invalid = call(
             &server,
@@ -515,5 +639,80 @@ mod tests {
         assert_eq!(mods[0].path, dir.join("issues.json"));
         assert_eq!(invalid["result"]["isError"], true);
         assert_eq!(files, 1);
+    }
+
+    #[test]
+    fn checks_card_updates_and_serves_the_guide() {
+        let server = test_server(&[]);
+        let call_tool = |name: &str, arguments: Value| {
+            let response = call(
+                &server,
+                json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                       "params": {"name": name, "arguments": arguments}}),
+            );
+            (
+                response["result"]["isError"].as_bool().unwrap_or(true),
+                response["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        };
+
+        let (is_error, text) = call_tool(
+            UPDATE_CARDS_TOOL_NAME,
+            json!({"mod_id": "tickets", "slot": "band", "cards_id": "work",
+                   "upsert": [{"id": "a", "title": "A", "progress": 0.5}]}),
+        );
+        assert!(!is_error, "{text}");
+
+        let (is_error, _) = call_tool(
+            UPDATE_CARDS_TOOL_NAME,
+            json!({"mod_id": "tickets", "slot": "band", "cards_id": "work",
+                   "upsert": [{"id": "a", "progress": 2.0}]}),
+        );
+        assert!(is_error);
+
+        let (is_error, _) = call_tool(
+            UPDATE_CARDS_TOOL_NAME,
+            json!({"mod_id": "tickets", "slot": "band", "cards_id": "work"}),
+        );
+        assert!(is_error);
+
+        let (is_error, guide) = call_tool(GUIDE_TOOL_NAME, json!({}));
+        assert!(!is_error);
+        assert!(guide.contains("update_mod_cards"));
+    }
+
+    #[test]
+    fn guide_examples_are_valid_content() {
+        let mut checked = 0;
+        for block in MOD_GUIDE.split("```json").skip(1) {
+            let Some((example, _)) = block.split_once("```") else {
+                continue;
+            };
+            let value: Value = serde_json::from_str(example)
+                .unwrap_or_else(|error| panic!("guide example isn't JSON: {error}\n{example}"));
+            if let Some(content) = value.get("content") {
+                let content: crate::SlotContent = serde_json::from_value(content.clone())
+                    .unwrap_or_else(|error| panic!("bad guide content: {error}\n{example}"));
+                content
+                    .validate()
+                    .unwrap_or_else(|error| panic!("invalid guide content: {error}\n{example}"));
+                checked += 1;
+            } else if value.get("upsert").is_some() {
+                let input: UpdateCardsInput = serde_json::from_value(value)
+                    .unwrap_or_else(|error| panic!("bad guide card update: {error}\n{example}"));
+                input.validate().unwrap_or_else(|error| {
+                    panic!("invalid guide card update: {error}\n{example}")
+                });
+                checked += 1;
+            } else if let Some(manifest) = value.get("mod") {
+                ModManifest::parse(&manifest.to_string())
+                    .unwrap_or_else(|error| panic!("invalid guide mod: {error}\n{example}"));
+                checked += 1;
+            }
+        }
+        assert!(checked >= 5, "only {checked} guide examples were checked");
     }
 }
