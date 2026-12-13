@@ -1,9 +1,13 @@
 use super::{Conversation, ThreadView};
 use acp_thread::{AcpThread, AgentThreadEntry, ToolCallStatus};
 use agent_client_protocol::v2::schema as acp_v2;
-use agent_mods::{AgentMods, ModEvent, ModSlots, SlotContent, SlotName, SlotView};
-use collections::HashSet;
-use gpui::{AnyElement, App, Context, Entity, SharedString, Window, px};
+use agent_mods::{
+    AgentMods, CommandOutput, CommandRun, DEFAULT_COMMAND_TIMEOUT_SECONDS, ModEvent, ModSlots,
+    SlotContent, SlotItem, SlotName, SlotView, TextStyle, Tone,
+};
+use collections::{HashMap, HashSet};
+use gpui::{AnyElement, App, Context, Entity, SharedString, Task, Window, px};
+use std::{path::PathBuf, time::Duration};
 use ui::{
     Button, ButtonStyle, ContextMenu, Icon, IconButton, IconName, IconPosition, IconSize, Label,
     LabelSize, PopoverMenu, TintColor, Tooltip, prelude::*,
@@ -14,6 +18,30 @@ const PANEL_WIDTH: f32 = 340.;
 const COLLAPSED_PANEL_WIDTH: f32 = 36.;
 /// With more mods than this in the side panel, its picker becomes a dropdown.
 const MAX_PICKER_BUTTONS: usize = 3;
+
+type SlotKey = (String, SlotName);
+
+/// Mod commands that buttons ran in this conversation, and what they left behind.
+#[derive(Default)]
+pub(crate) struct ModCommands {
+    /// A command's change to a slot, shown until the agent changes that slot again.
+    results: HashMap<SlotKey, CommandResult>,
+    status: HashMap<SlotKey, CommandStatus>,
+    /// Dropping a task stops its command, so a new run of a slot's command replaces the old one.
+    tasks: HashMap<SlotKey, Task<()>>,
+    startup_commands_started: HashSet<String>,
+}
+
+struct CommandResult {
+    content: Option<SlotContent>,
+    agent_generation: usize,
+}
+
+enum CommandStatus {
+    Running(String),
+    Message(String),
+    Failed(String),
+}
 
 struct PanelPage {
     mod_id: String,
@@ -74,13 +102,15 @@ fn collect_slot_updates(
 }
 
 impl ThreadView {
-    /// Slot content is read back from the agent's (and its subagents') completed mod tool calls,
+    /// Starts from the mods' startup content. Slot content is read back from the agent's (and its subagents') completed mod tool calls,
     /// so it belongs to this conversation and comes back whenever the agent replays it.
     pub(crate) fn mod_slots(&self, cx: &App) -> ModSlots {
-        let mut slots = ModSlots::default();
         if self.is_subagent() {
-            return slots;
+            return ModSlots::default();
         }
+        let mut slots = AgentMods::try_global(cx)
+            .map(|mods| ModSlots::with_startup(mods.visible_manifests()))
+            .unwrap_or_default();
         let mut visited = HashSet::default();
         collect_slot_updates(
             &self.thread,
@@ -89,13 +119,230 @@ impl ThreadView {
             &mut visited,
             cx,
         );
+        for ((mod_id, slot), result) in &self.mod_commands.results {
+            if slots.generation(mod_id, *slot) == result.agent_generation {
+                slots.replace(mod_id, *slot, result.content.clone());
+            }
+        }
         slots
     }
 
-    fn handle_mod_event(&mut self, event: ModEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// Shows what a slot's command is doing above the slot's own items.
+    fn with_command_status(
+        &self,
+        mod_id: &str,
+        slot: SlotName,
+        mut content: SlotContent,
+    ) -> SlotContent {
+        let status = match self.mod_commands.status.get(&(mod_id.to_string(), slot)) {
+            Some(CommandStatus::Running(label)) => (label.clone(), Tone::Muted),
+            Some(CommandStatus::Message(message)) => (message.clone(), Tone::Accent),
+            Some(CommandStatus::Failed(error)) => (error.clone(), Tone::Error),
+            None => return content,
+        };
+        content.items.insert(
+            0,
+            SlotItem::Text {
+                text: status.0,
+                tone: status.1,
+                style: TextStyle::Small,
+            },
+        );
+        content
+    }
+
+    /// Runs each visible mod's startup command once per conversation view, so its slots fill
+    /// with live data as soon as the conversation opens.
+    pub(crate) fn run_mod_startup_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_subagent() {
+            return;
+        }
+        let Some(mods) = AgentMods::try_global(cx) else {
+            return;
+        };
+        let startup_commands = mods
+            .visible_manifests()
+            .filter(|manifest| {
+                !self
+                    .mod_commands
+                    .startup_commands_started
+                    .contains(&manifest.id)
+            })
+            .filter_map(|manifest| Some((manifest.id.clone(), manifest.startup.command.clone()?)))
+            .collect::<Vec<_>>();
+        for (mod_id, command) in startup_commands {
+            self.mod_commands
+                .startup_commands_started
+                .insert(mod_id.clone());
+            self.run_mod_command(&mod_id, None, &command, None, window, cx);
+        }
+    }
+
+    fn project_dir(&self, cx: &App) -> Option<PathBuf> {
+        let project = self.project.upgrade()?;
+        let project = project.read(cx);
+        let worktree = project.visible_worktrees(cx).next()?;
+        Some(worktree.read(cx).abs_path().to_path_buf())
+    }
+
+    fn run_mod_command(
+        &mut self,
+        mod_id: &str,
+        clicked_slot: Option<SlotName>,
+        name: &str,
+        input: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mods) = AgentMods::try_global(cx) else {
+            return;
+        };
+        let Some(installed) = mods.find(mod_id).filter(|_| mods.is_visible(mod_id)) else {
+            return;
+        };
+        let manifest = &installed.manifest;
+        let Some(command) = manifest.commands.get(name).cloned() else {
+            if let Some(slot) = clicked_slot {
+                self.mod_commands.status.insert(
+                    (mod_id.to_string(), slot),
+                    CommandStatus::Failed(format!("The mod has no command named {name:?}.")),
+                );
+                cx.notify();
+            }
+            return;
+        };
+        let Some(slot) = manifest.command_slot(name, clicked_slot) else {
+            log::error!("mod {mod_id}'s command {name} doesn't say which slot it changes");
+            return;
+        };
+        let key = (mod_id.to_string(), slot);
+        let slots = self.mod_slots(cx);
+        let run = CommandRun {
+            mods_dir: agent_mods::mods_dir(),
+            mod_id: mod_id.to_string(),
+            slot,
+            command: command.clone(),
+            input,
+            project_dir: self.project_dir(cx),
+            content: slots.get(mod_id, slot).cloned(),
+        };
+        let running_label = command
+            .running_label
+            .clone()
+            .unwrap_or_else(|| format!("Running {name}…"));
+        self.mod_commands
+            .status
+            .insert(key.clone(), CommandStatus::Running(running_label));
+
+        let timeout = cx.background_executor().timer(Duration::from_secs(
+            command
+                .timeout_seconds
+                .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECONDS),
+        ));
+        let task = cx.spawn_in(window, {
+            let key = key.clone();
+            async move |this, cx| {
+                let stdout = cx
+                    .background_spawn(async move { run.run(timeout).await })
+                    .await;
+                this.update_in(cx, |this, window, cx| {
+                    this.finish_mod_command(key, stdout, window, cx)
+                })
+                .log_err();
+            }
+        });
+        self.mod_commands.tasks.insert(key, task);
+        cx.notify();
+    }
+
+    fn finish_mod_command(
+        &mut self,
+        key: SlotKey,
+        stdout: anyhow::Result<Vec<u8>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mod_commands.tasks.remove(&key);
+        let output = stdout.and_then(|stdout| {
+            let mods = AgentMods::try_global(cx)
+                .ok_or_else(|| anyhow::anyhow!("mods aren't available"))?;
+            let installed = mods
+                .find(&key.0)
+                .ok_or_else(|| anyhow::anyhow!("the mod was removed while its command ran"))?;
+            CommandOutput::parse(&stdout, &installed.manifest)
+        });
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => {
+                log::error!("mod {} command failed: {error:#}", key.0);
+                self.mod_commands
+                    .status
+                    .insert(key, CommandStatus::Failed(format!("{error:#}")));
+                cx.notify();
+                return;
+            }
+        };
+
+        let slots = self.mod_slots(cx);
+        let (mod_id, slot) = (&key.0, key.1);
+        let mut content = slots.get(mod_id, slot).cloned();
+        let mut changed = false;
+        if output.clear {
+            content = None;
+            changed = true;
+        }
+        if let Some(new_content) = output.content {
+            content = Some(new_content);
+            changed = true;
+        }
+        if let Some(cards) = output.cards {
+            content
+                .get_or_insert_with(SlotContent::default)
+                .apply_card_changes(&cards.cards_id, &cards.upsert, &cards.remove);
+            changed = true;
+        }
+        if changed {
+            self.mod_commands.results.insert(
+                key.clone(),
+                CommandResult {
+                    content,
+                    agent_generation: slots.generation(mod_id, slot),
+                },
+            );
+        }
+        match output.message {
+            Some(message) => {
+                self.mod_commands
+                    .status
+                    .insert(key, CommandStatus::Message(message));
+            }
+            None => {
+                self.mod_commands.status.remove(&key);
+            }
+        }
+        if let Some(url) = output.url {
+            cx.open_url(&url);
+        }
+        if let Some(prompt) = output.prompt {
+            self.send_mod_prompt(&prompt, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn handle_mod_event(
+        &mut self,
+        mod_id: &str,
+        slot: SlotName,
+        event: ModEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             ModEvent::Prompt(prompt) => self.send_mod_prompt(&prompt, window, cx),
             ModEvent::OpenUrl(url) => cx.open_url(&url),
+            ModEvent::RunCommand { command, input } => {
+                self.run_mod_command(mod_id, Some(slot), &command, input, window, cx)
+            }
             event => {
                 self.mod_ui.apply(&event);
                 cx.notify();
@@ -112,6 +359,8 @@ impl ThreadView {
         cx: &Context<Self>,
     ) -> SlotView {
         let this = cx.entity().downgrade();
+        let content = self.with_command_status(mod_id, slot, content);
+        let event_mod_id = mod_id.to_string();
         SlotView::new(
             format!("mod:{mod_id}:{}", slot.label()),
             mod_name,
@@ -120,8 +369,10 @@ impl ThreadView {
         )
         .state(self.mod_ui.clone())
         .on_event(move |event, window, cx| {
-            this.update(cx, |this, cx| this.handle_mod_event(event, window, cx))
-                .log_err();
+            this.update(cx, |this, cx| {
+                this.handle_mod_event(&event_mod_id, slot, event, window, cx)
+            })
+            .log_err();
         })
     }
 

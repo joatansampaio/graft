@@ -40,7 +40,7 @@ Mods work with external agents that support stdio MCP servers, such as Claude Co
 
 ## The side panel {#side-panel}
 
-The side panel appears on the right of the conversation once a mod puts something in it.
+The side panel appears on the right of the conversation once a mod puts something in it, or as soon as the conversation opens if a mod has [startup content](#startup-content) for it.
 
 - **Collapse it** with the button at the right of its header. It shrinks to a strip of icons, one per mod; click an icon to open that mod's page, or the top button to expand the panel again.
 - **Switch between mods** from the header. With up to three mods, each has a button; with more, the header shows a dropdown.
@@ -93,8 +93,79 @@ A mod is a `*.json` file in your mods folder:
 | `author`       | No       | Free-form.                                                                                                                                |
 | `slots`        | Yes      | The slots the mod may fill: `band`, `panel` or both. The server rejects calls for other slots.                                            |
 | `instructions` | Yes      | Tells the agent when to fill the slots, where the data comes from, which components to show, and when to update or clear them.           |
+| `startup`      | No       | Content shown in every conversation as soon as it opens, before the agent does anything: `{"band": …, "panel": …, "command": …}`. See [Startup content](#startup-content). |
+| `commands`     | No       | Programs the mod's buttons run directly, without the agent. See [Commands](#commands).                                                   |
 
 Good instructions name the trigger ("when a message links …"), the data source with exact tool and property names, the components to show with their tones, ids and buttons, when to update cards (and whether subagents should), and when to clear the slot.
+
+### Startup content {#startup-content}
+
+By default a mod shows nothing until the agent fills a slot, which happens after you send a message. To have a mod always there, give it `startup` content: Graft shows it in every conversation the moment it opens, including new ones, and the side panel opens with it.
+
+```json
+{
+  "id": "my-work",
+  "name": "My Work",
+  "icon": "list_todo",
+  "slots": ["panel"],
+  "instructions": "When I ask to show my work, replace the panel with my open issues as a list.",
+  "startup": {
+    "panel": {
+      "title": "My work",
+      "actions": [{ "label": "Load", "prompt": "Show my work", "icon": "rotate_cw", "style": "primary" }],
+      "items": [{ "type": "text", "text": "Load your open issues and reviews.", "tone": "muted" }]
+    }
+  }
+}
+```
+
+Startup content stays until the agent replaces it, updates its cards or clears the slot. To fill it with live data as soon as a conversation opens, add `"command"` to `startup` with the name of one of the mod's [commands](#commands). Graft never sends the agent a prompt on its own.
+
+### Commands {#commands}
+
+A button that sends a prompt starts an agent turn. For anything a button can do on its own, such as reloading data from an API, changing a record or running a script, give the mod `commands`, and point buttons and menu entries at them with `"command"` instead of `"prompt"`. Graft runs them directly, without the agent.
+
+```json
+{
+  "id": "build-status",
+  "name": "Build Status",
+  "slots": ["panel"],
+  "instructions": "The panel fills itself. When I ask about a failing build, read the panel and investigate.",
+  "commands": {
+    "refresh": { "run": ["python3", "build-status/refresh.py"], "running_label": "Loading builds…" },
+    "rerun": { "run": ["python3", "build-status/rerun.py"] }
+  },
+  "startup": {
+    "command": "refresh",
+    "panel": {
+      "title": "Builds",
+      "actions": [{ "label": "Refresh", "command": "refresh", "icon": "rotate_cw" }],
+      "items": [{ "type": "text", "text": "Loading…", "tone": "muted" }]
+    }
+  }
+}
+```
+
+| Field             | Description                                                                                                                         |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `run`             | The program and its arguments. It runs in the mods folder, so keep a mod's scripts in a folder next to it. A leading `~/` is your home folder. |
+| `slot`            | The slot its output changes. Defaults to the slot of the clicked button, or the mod's only slot.                                    |
+| `running_label`   | Shown at the top of the slot while the command runs.                                                                                |
+| `timeout_seconds` | 1 to 600; the default is 60. Graft stops the command after that.                                                                    |
+
+A button can pass text to its command with `"input"`, which takes the same placeholders as prompts, for example `{"label": "Resolve", "command": "resolve", "input": "{{card.id}}"}`. The command gets these environment variables: `GRAFT_MOD_ID`, `GRAFT_SLOT`, `GRAFT_INPUT`, `GRAFT_PROJECT_DIR` and `GRAFT_CONTENT` (the slot's current content as JSON).
+
+The command prints nothing, or one JSON object with any of:
+
+- `content`: new content for the slot, in the same format the agent uses. `"clear": true` clears it instead.
+- `cards`: `{"cards_id": …, "upsert": […], "remove": […]}` to change cards in place.
+- `message`: a short note shown at the top of the slot.
+- `url`: a link to open in your browser.
+- `prompt`: a message to send to the agent, for work only the agent can do.
+
+If the command fails, its error output shows at the top of the slot. A command's change stays until the agent changes that slot again.
+
+Commands run as you, with your permissions, like any script you run yourself. Only install mods whose commands you trust, and keep API tokens out of mod files, for example in an environment variable or a file the script reads. The agent can write a mod's scripts for you; ask for "commands" when you describe the mod.
 
 ## Components {#components}
 
@@ -108,12 +179,12 @@ Slot content has an optional header (`title`, `subtitle`, `url`, `icon`, and `ac
 | `pill`      | A short colored status label.                                                                                                                                |
 | `stat`      | A number with a label, large in the panel. Put a few in a row group for a dashboard.                                                                          |
 | `link`      | Opens a URL in your browser.                                                                                                                                 |
-| `button`    | Sends a prompt as your next message, or opens a URL. Styles: `default`, `primary`, `subtle`, `danger`.                                                       |
+| `button`    | Sends a prompt as your next message, opens a URL, or runs one of the mod's [commands](#commands). Styles: `default`, `primary`, `subtle`, `danger`.                                                       |
 | `progress`  | A progress bar from 0 to 1.                                                                                                                                  |
 | `divider`   | A separator.                                                                                                                                                 |
 | `group`     | Items in a `column` or a `row`, optionally titled and foldable.                                                                                              |
 | `tabs`      | Tabs you switch between instantly. Each tab has a label, an optional icon and badge, and its own items.                                                       |
-| `menu`      | A button that opens a dropdown of entries, headers and separators. Each entry opens a URL or sends a prompt, with optional detail text on the right.          |
+| `menu`      | A button that opens a dropdown of entries, headers and separators. Each entry opens a URL, sends a prompt or runs a command, with optional detail text on the right.          |
 | `list`      | Rows with a title, subtitle, icon and pills. Rows open a URL or send a prompt when clicked, and can have their own buttons. In the band, a list is a dropdown. |
 | `table`     | Columns and rows of text. In the band, a dropdown.                                                                                                            |
 | `checklist` | Done and open items with a count. In the band, a dropdown with the count.                                                                                    |

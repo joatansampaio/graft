@@ -19,10 +19,27 @@ use ui::{
 pub enum ModEvent {
     Prompt(String),
     OpenUrl(String),
-    SelectTab { key: String, index: usize },
-    SetCollapsed { key: String, collapsed: bool },
-    ToggleCard { key: String, card_id: String },
-    SetSelectedCards { key: String, card_ids: Vec<String> },
+    /// Runs one of the mod's commands, with the button's input (placeholders filled in).
+    RunCommand {
+        command: String,
+        input: Option<String>,
+    },
+    SelectTab {
+        key: String,
+        index: usize,
+    },
+    SetCollapsed {
+        key: String,
+        collapsed: bool,
+    },
+    ToggleCard {
+        key: String,
+        card_id: String,
+    },
+    SetSelectedCards {
+        key: String,
+        card_ids: Vec<String>,
+    },
 }
 
 /// How the user has arranged a conversation's slots: selected tabs, folded groups, ticked cards,
@@ -40,7 +57,7 @@ pub struct ModUiState {
 impl ModUiState {
     pub fn apply(&mut self, event: &ModEvent) {
         match event {
-            ModEvent::Prompt(_) | ModEvent::OpenUrl(_) => {}
+            ModEvent::Prompt(_) | ModEvent::OpenUrl(_) | ModEvent::RunCommand { .. } => {}
             ModEvent::SelectTab { key, index } => {
                 self.selected_tabs.insert(key.clone(), *index);
             }
@@ -169,6 +186,17 @@ impl SlotView {
         }
     }
 
+    fn command_event(
+        command: Option<&String>,
+        input: Option<&String>,
+        expand: &dyn Fn(&str) -> String,
+    ) -> Option<ModEvent> {
+        command.map(|command| ModEvent::RunCommand {
+            command: command.clone(),
+            input: input.map(|input| expand(input)),
+        })
+    }
+
     fn render_heading(&self) -> Option<AnyElement> {
         let title = self.content.title.clone()?;
         let icon = icon_for(self.content.icon.as_deref());
@@ -210,15 +238,25 @@ impl SlotView {
         )
     }
 
-    fn render_action(&self, action: &Action, path: &str, prompt: Option<String>) -> AnyElement {
+    fn render_action(
+        &self,
+        action: &Action,
+        path: &str,
+        expand: &dyn Fn(&str) -> String,
+    ) -> AnyElement {
         let style = match action.style {
             ActionStyle::Default => ButtonStyle::Outlined,
             ActionStyle::Primary => ButtonStyle::Tinted(TintColor::Accent),
             ActionStyle::Subtle => ButtonStyle::Subtle,
             ActionStyle::Danger => ButtonStyle::Tinted(TintColor::Error),
         };
-        let event =
-            Self::target_event(prompt.or_else(|| action.prompt.clone()), action.url.clone());
+        let event = Self::command_event(action.command.as_ref(), action.input.as_ref(), expand)
+            .or_else(|| {
+                Self::target_event(
+                    action.prompt.as_deref().map(|prompt| expand(prompt)),
+                    action.url.clone(),
+                )
+            });
         Button::new(self.element_id(path), action.label.clone())
             .style(style)
             .label_size(LabelSize::Small)
@@ -242,7 +280,7 @@ impl SlotView {
                 .gap_1()
                 .flex_wrap()
                 .children(actions.iter().enumerate().map(|(index, action)| {
-                    self.render_action(action, &format!("{path}-action-{index}"), None)
+                    self.render_action(action, &format!("{path}-action-{index}"), &no_placeholders)
                 }))
                 .into_any_element(),
         )
@@ -292,7 +330,7 @@ impl SlotView {
                     .on_click(self.handler(ModEvent::OpenUrl(url.clone())))
                     .into_any_element()
             }
-            SlotItem::Button(action) => self.render_action(action, path, None),
+            SlotItem::Button(action) => self.render_action(action, path, &no_placeholders),
             SlotItem::Progress { value, label, .. } => {
                 self.render_progress(*value, label, path, cx)
             }
@@ -662,7 +700,12 @@ impl SlotView {
                 detail: entry.detail.clone(),
                 tone: entry.tone,
                 icon: icon_for(entry.icon.as_deref()),
-                event: Self::target_event(entry.prompt.clone(), entry.url.clone()),
+                event: Self::command_event(
+                    entry.command.as_ref(),
+                    entry.input.as_ref(),
+                    &no_placeholders,
+                )
+                .or_else(|| Self::target_event(entry.prompt.clone(), entry.url.clone())),
             })
             .collect();
         self.render_dropdown(path, label.to_string(), icon_for(icon), entries)
@@ -769,14 +812,10 @@ impl SlotView {
                             .iter()
                             .enumerate()
                             .map(|(action_index, action)| {
-                                let prompt = action
-                                    .prompt
-                                    .as_ref()
-                                    .map(|prompt| expand_row_prompt(prompt, row));
                                 self.render_action(
                                     action,
                                     &format!("{row_path}-action-{action_index}"),
-                                    prompt,
+                                    &|text| expand_row_prompt(text, row),
                                 )
                             }),
                     )
@@ -949,11 +988,9 @@ impl SlotView {
             .iter()
             .enumerate()
             .map(|(index, action)| {
-                let prompt = action
-                    .prompt
-                    .as_ref()
-                    .map(|prompt| expand_cards_prompt(prompt, block, &selected));
-                self.render_action(action, &format!("{path}-action-{index}"), prompt)
+                self.render_action(action, &format!("{path}-action-{index}"), &|text| {
+                    expand_cards_prompt(text, block, &selected)
+                })
             })
             .collect::<Vec<_>>();
 
@@ -1177,11 +1214,9 @@ impl SlotView {
             .when(!card.actions.is_empty(), |this| {
                 this.child(h_flex().gap_1().flex_wrap().children(
                     card.actions.iter().enumerate().map(|(index, action)| {
-                        let prompt = action
-                            .prompt
-                            .as_ref()
-                            .map(|prompt| expand_card_prompt(prompt, card));
-                        self.render_action(action, &format!("{path}-action-{index}"), prompt)
+                        self.render_action(action, &format!("{path}-action-{index}"), &|text| {
+                            expand_card_prompt(text, card)
+                        })
                     }),
                 ))
             })
@@ -1613,4 +1648,8 @@ impl Component for ModSlotPreview {
             ))
             .into_any_element()
     }
+}
+
+fn no_placeholders(text: &str) -> String {
+    text.to_string()
 }

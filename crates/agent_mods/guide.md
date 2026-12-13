@@ -24,6 +24,9 @@ the server instructions; follow each mod's instructions.
 - `save_mod`: creates or changes a mod (see "Writing a mod").
 - `mod_guide`: this guide.
 
+A mod's buttons can also run its **commands**: programs, usually scripts saved next to the mod,
+that work without you. Prefer them for anything a button does often, such as refreshing data.
+
 Graft checks everything you send. If a call fails, its error says what to fix; fix it and call
 again. Don't narrate these calls to the user.
 
@@ -103,7 +106,15 @@ Buttons, slot actions, card actions and list row actions share one shape:
 {"label": "Approve", "prompt": "Approve PRJ-482.", "icon": "check", "style": "primary", "tooltip": "Marks it approved"}
 ```
 
-Give exactly one of `prompt` or `url`. A prompt is sent as the user's next message, so it comes
+Give exactly one of `prompt`, `url` or `command`. A `command` runs one of the mod's own commands
+directly, without a message to you (see "Commands"); `input` passes text to it and can use the
+same placeholders as prompts:
+
+```json
+{"label": "Resolve", "command": "resolve", "input": "{{card.id}}", "icon": "check"}
+```
+
+A prompt is sent as the user's next message, so it comes
 back to you as a request; write it as the user would ("Retry the review of R-45."). If the user is
 typing, the prompt is added to their draft instead. Styles: `default`, `primary` (the main
 action), `subtle` (borderless), `danger` (destructive).
@@ -345,6 +356,108 @@ When the user asks for a mod, call `save_mod` with a manifest:
   them), exactly which components to show with which tones, ids and actions, when to update
   (and whether to hand cards to subagents), and when to clear. Look up real names before you
   write them (for example, fetch the database schema first) so future agents don't guess.
+
+### Startup content
+
+A mod can show something the moment a conversation opens, before any agent acts, with
+`startup`. Use it when the user wants the mod always there, for example a side panel that opens
+with every conversation. It's static, so give it buttons that ask the agent for live data:
+
+```json
+{
+  "mod": {
+    "id": "my-work",
+    "name": "My Work",
+    "icon": "list_todo",
+    "slots": ["panel"],
+    "instructions": "When the user asks to show their work, replace the panel with their open issues from the tracker as a list.",
+    "startup": {
+      "panel": {
+        "title": "My work",
+        "actions": [{"label": "Load", "prompt": "Show my work", "icon": "rotate_cw", "style": "primary"}],
+        "items": [
+          {"type": "text", "text": "Load your open issues and reviews.", "tone": "muted"},
+          {"type": "menu", "label": "Open", "icon": "link", "entries": [
+            {"label": "Issue tracker", "url": "https://tracker.example.com/mine"},
+            {"label": "Reviews", "url": "https://reviews.example.com/mine"}
+          ]}
+        ]
+      }
+    }
+  },
+  "replace": false
+}
+```
+
+- `startup.band` and `startup.panel` take the same content as `set_mod_slot`, and only for slots
+  the mod declares.
+- It shows in every conversation until the agent replaces it with `set_mod_slot`, patches its
+  cards with `update_mod_cards`, or clears the slot. Future agents see it in their instructions.
+- For live data as soon as a conversation opens, add `startup.command` (see "Commands"). Graft
+  never sends you a prompt on its own.
+
+### Commands
+
+A button that sends a prompt starts a turn for you, which is slow and fills the chat. For
+anything a button can do on its own, such as reloading data from an API, changing a record or
+running a script, give the mod `commands` and point buttons at them with `command`. Graft runs
+them directly; you aren't involved.
+
+```json
+{
+  "mod": {
+    "id": "build-status",
+    "name": "Build Status",
+    "icon": "rotate_cw",
+    "slots": ["panel"],
+    "instructions": "The panel fills itself from the refresh command. When the user asks about a failing build, read the panel's content and investigate.",
+    "commands": {
+      "refresh": {"run": ["python3", "build-status/refresh.py"], "running_label": "Loading builds…", "timeout_seconds": 30},
+      "rerun": {"run": ["python3", "build-status/rerun.py"]}
+    },
+    "startup": {
+      "command": "refresh",
+      "panel": {
+        "title": "Builds",
+        "actions": [{"label": "Refresh", "command": "refresh", "icon": "rotate_cw"}],
+        "items": [{"type": "text", "text": "Loading…", "tone": "muted"}]
+      }
+    }
+  },
+  "replace": false
+}
+```
+
+- `run`: the program and its arguments. It runs in the mods folder (given in the server
+  instructions), so keep a mod's scripts in a folder named after it there and refer to them by
+  relative path; a leading `~/` is the home folder. Write the scripts with your file tools before
+  you call `save_mod`, and test them by running them.
+- `slot`: the slot its output changes. Defaults to the slot of the clicked button, or the mod's
+  only slot; required for `startup.command` when the mod has both slots.
+- `running_label`: shown at the top of the slot while it runs. `timeout_seconds`: 1 to 600,
+  default 60.
+- `startup.command`: runs every time a conversation opens, so the slot shows live data without
+  anyone asking. Keep it quick.
+
+Graft passes the command `GRAFT_MOD_ID`, `GRAFT_SLOT`, `GRAFT_INPUT` (the button's `input`),
+`GRAFT_PROJECT_DIR` (the project's folder) and `GRAFT_CONTENT` (the slot's current content as
+JSON) as environment variables. The command prints nothing, or one JSON object:
+
+```json
+{"content": {"title": "Builds", "items": [{"type": "pill", "label": "main: passing", "tone": "success"}]}, "message": "Updated just now"}
+```
+
+- `content`: replaces the slot (the same format as `set_mod_slot`), `clear: true` clears it.
+- `cards`: `{"cards_id": …, "upsert": […], "remove": […]}` changes cards in place.
+- `message`: a short note shown at the top of the slot.
+- `url`: opened in the browser. `prompt`: sent to you as the user's next message, for work only
+  you can do.
+
+A non-zero exit shows the command's error output in the slot. A command's change stays until you
+change that slot again with `set_mod_slot` or `update_mod_cards`. Commands run with the user's
+own permissions, so scripts need their own credentials, such as an API token the user keeps in an
+environment variable or a file outside the mod; never write secrets into the mod or its scripts.
+Buttons may only name commands the mod declares.
 
 `save_mod` won't overwrite an existing mod unless you pass `replace: true`; ask the user first.
 The mod applies to conversations started after it's saved, not this one; tell the user to start

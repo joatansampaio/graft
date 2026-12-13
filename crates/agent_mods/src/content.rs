@@ -218,10 +218,12 @@ pub struct PillData {
     pub icon: Option<String>,
 }
 
-/// Something the user can click. Give exactly one of `prompt` or `url`.
+/// Something the user can click. Give exactly one of `prompt`, `url` or `command`.
 ///
-/// A prompt is sent as the user's next message (or added to their draft when they're typing).
-/// Prompts can use placeholders that Graft fills in when clicked: on a card's action
+/// A prompt is sent as the user's next message (or added to their draft when they're typing). A
+/// command runs one of the mod's own commands (declared in its manifest) without involving the
+/// agent, with `input` passed to it; its output can redraw the slot. Prompts and inputs can use
+/// placeholders that Graft fills in when clicked: on a card's action
 /// `{{card.id}}`, `{{card.title}}`, `{{card.status}}` and `{{card.url}}`; on a list row's action
 /// `{{row.id}}`, `{{row.title}}` and `{{row.url}}`; on a cards block's action `{{cards}}` (a line
 /// per card), `{{selected}}` (a line per selected card, or every card when none is selected),
@@ -233,6 +235,12 @@ pub struct Action {
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// The name of a command in the mod's manifest `commands`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Passed to the command in the `GRAFT_INPUT` environment variable. Only with `command`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     #[serde(default)]
@@ -256,7 +264,7 @@ pub struct Tab {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MenuEntryKind {
-    /// A clickable entry; give it a `prompt` or a `url`.
+    /// A clickable entry; give it a `prompt`, a `url` or a `command`.
     #[default]
     Entry,
     /// A non-clickable section title.
@@ -282,6 +290,12 @@ pub struct MenuEntry {
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// The name of a command in the mod's manifest `commands`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Passed to the command in the `GRAFT_INPUT` environment variable. Only with `command`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -439,6 +453,12 @@ impl CardPatch {
 
 impl SlotContent {
     pub fn validate(&self) -> Result<()> {
+        self.validated_commands().map(|_| ())
+    }
+
+    /// Validates the content and returns the names of the mod commands its buttons run, which
+    /// the mod has to declare.
+    pub fn validated_commands(&self) -> Result<BTreeSet<String>> {
         let mut validator = Validator::default();
         validator.optional_text("title", self.title.as_deref(), MAX_LABEL_CHARS)?;
         validator.optional_text("subtitle", self.subtitle.as_deref(), MAX_LABEL_CHARS)?;
@@ -447,7 +467,8 @@ impl SlotContent {
         for action in &self.actions {
             validator.action(action)?;
         }
-        validator.items(&self.items, 0, false)
+        validator.items(&self.items, 0, false)?;
+        Ok(validator.commands)
     }
 
     /// Visits every cards block, including those inside groups and tabs.
@@ -505,6 +526,7 @@ impl SlotContent {
 struct Validator {
     nodes: usize,
     cards_ids: HashSet<String>,
+    commands: BTreeSet<String>,
 }
 
 impl Validator {
@@ -659,17 +681,23 @@ impl Validator {
     }
 
     fn action(&mut self, action: &Action) -> Result<()> {
+        self.commands.extend(action.command.clone());
         text_limit("action label", &action.label, MAX_LABEL_CHARS)?;
         self.optional_icon(action.icon.as_deref())?;
         self.optional_text("action tooltip", action.tooltip.as_deref(), MAX_LABEL_CHARS)?;
         validate_target(
             &format!("action {:?}", action.label),
-            action.prompt.as_deref(),
-            action.url.as_deref(),
+            Target {
+                prompt: action.prompt.as_deref(),
+                url: action.url.as_deref(),
+                command: action.command.as_deref(),
+                input: action.input.as_deref(),
+            },
         )
     }
 
     fn menu_entry(&mut self, entry: &MenuEntry) -> Result<()> {
+        self.commands.extend(entry.command.clone());
         self.optional_icon(entry.icon.as_deref())?;
         self.optional_text(
             "menu entry detail",
@@ -684,8 +712,12 @@ impl Validator {
                 text_limit("menu entry label", &entry.label, MAX_LABEL_CHARS)?;
                 validate_target(
                     &format!("menu entry {:?}", entry.label),
-                    entry.prompt.as_deref(),
-                    entry.url.as_deref(),
+                    Target {
+                        prompt: entry.prompt.as_deref(),
+                        url: entry.url.as_deref(),
+                        command: entry.command.as_deref(),
+                        input: entry.input.as_deref(),
+                    },
                 )
             }
         }
@@ -790,6 +822,11 @@ impl Validator {
 
 impl CardPatch {
     pub fn validate(&self) -> Result<()> {
+        self.validated_commands().map(|_| ())
+    }
+
+    /// Validates the patch and returns the names of the mod commands its card's buttons run.
+    pub fn validated_commands(&self) -> Result<BTreeSet<String>> {
         let validator = Validator::default();
         validate_id(&self.id)?;
         validator.optional_text("card title", self.title.as_deref(), MAX_LABEL_CHARS)?;
@@ -810,20 +847,47 @@ impl CardPatch {
         for action in self.actions.iter().flatten() {
             validator.action(action)?;
         }
-        Ok(())
+        Ok(validator.commands)
     }
 }
 
-fn validate_target(what: &str, prompt: Option<&str>, url: Option<&str>) -> Result<()> {
-    match (prompt, url) {
-        (Some(prompt), None) => {
+struct Target<'a> {
+    prompt: Option<&'a str>,
+    url: Option<&'a str>,
+    command: Option<&'a str>,
+    input: Option<&'a str>,
+}
+
+fn validate_target(what: &str, target: Target) -> Result<()> {
+    if let Some(input) = target.input {
+        ensure!(
+            target.command.is_some(),
+            "{what} has an input but no command; input is only for commands"
+        );
+        text_limit("command input", input, MAX_PROMPT_CHARS)?;
+    }
+    match (target.prompt, target.url, target.command) {
+        (Some(prompt), None, None) => {
             ensure!(!prompt.trim().is_empty(), "{what} has an empty prompt");
             text_limit("prompt", prompt, MAX_PROMPT_CHARS)
         }
-        (None, Some(url)) => validate_url(url),
-        (Some(_), Some(_)) => bail!("{what} has both a prompt and a url; give one"),
-        (None, None) => bail!("{what} needs a prompt or a url"),
+        (None, Some(url), None) => validate_url(url),
+        (None, None, Some(command)) => validate_command_name(command),
+        (None, None, None) => bail!("{what} needs a prompt, a url or a command"),
+        _ => bail!("{what} has more than one of prompt, url and command; give one"),
     }
+}
+
+pub fn validate_command_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= MAX_ID_CHARS
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'),
+        "command name {name:?} must be lowercase letters, digits, '-' or '_'"
+    );
+    Ok(())
 }
 
 fn text_limit(what: &str, text: &str, max_chars: usize) -> Result<()> {
@@ -835,7 +899,7 @@ fn text_limit(what: &str, text: &str, max_chars: usize) -> Result<()> {
     Ok(())
 }
 
-fn validate_url(url: &str) -> Result<()> {
+pub fn validate_url(url: &str) -> Result<()> {
     ensure!(
         url.starts_with("https://") || url.starts_with("http://"),
         "only http and https URLs are allowed, got {url:?}"

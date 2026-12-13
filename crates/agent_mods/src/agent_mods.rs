@@ -1,7 +1,9 @@
+mod commands;
 mod content;
 mod mcp_server;
 mod slot_view;
 
+pub use commands::*;
 pub use content::*;
 pub use mcp_server::{MCP_SERVER_FLAG, run_mcp_server_if_invoked};
 pub use slot_view::{
@@ -10,7 +12,7 @@ pub use slot_view::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use collections::HashSet;
+use collections::{BTreeMap, HashSet};
 use db::kvp::KeyValueStore;
 use fs::Fs;
 use futures::StreamExt as _;
@@ -158,10 +160,62 @@ pub fn slot_update_from_tool_call(
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModSlots {
     entries: Vec<(String, SlotName, SlotContent)>,
+    /// How many agent changes each slot has had, so a command's result can step aside once the
+    /// agent changes that slot again.
+    generations: Vec<(String, SlotName, usize)>,
 }
 
 impl ModSlots {
+    /// The startup content of these mods, which a conversation's own slot changes are then
+    /// applied on top of.
+    pub fn with_startup<'a>(manifests: impl IntoIterator<Item = &'a ModManifest>) -> Self {
+        let mut slots = Self::default();
+        for manifest in manifests {
+            for slot in [SlotName::Band, SlotName::Panel] {
+                if let Some(content) = manifest.startup.get(slot) {
+                    slots
+                        .entries
+                        .push((manifest.id.clone(), slot, content.clone()));
+                }
+            }
+        }
+        slots
+    }
+
     pub fn apply(&mut self, update: SlotUpdate) {
+        let (mod_id, slot) = match &update {
+            SlotUpdate::Set { mod_id, slot, .. } => (mod_id, *slot),
+            SlotUpdate::Cards(input) => (&input.mod_id, input.slot),
+        };
+        match self
+            .generations
+            .iter_mut()
+            .find(|(entry_mod_id, entry_slot, _)| entry_mod_id == mod_id && *entry_slot == slot)
+        {
+            Some((_, _, generation)) => *generation += 1,
+            None => self.generations.push((mod_id.clone(), slot, 1)),
+        }
+        self.apply_unchanged_generation(update);
+    }
+
+    pub fn generation(&self, mod_id: &str, slot: SlotName) -> usize {
+        self.generations
+            .iter()
+            .find(|(entry_mod_id, entry_slot, _)| entry_mod_id == mod_id && *entry_slot == slot)
+            .map_or(0, |(_, _, generation)| *generation)
+    }
+
+    /// Replaces a slot's content without counting it as an agent change, for a mod command's
+    /// result.
+    pub fn replace(&mut self, mod_id: &str, slot: SlotName, content: Option<SlotContent>) {
+        self.apply_unchanged_generation(SlotUpdate::Set {
+            mod_id: mod_id.to_string(),
+            slot,
+            content,
+        });
+    }
+
+    fn apply_unchanged_generation(&mut self, update: SlotUpdate) {
         match update {
             SlotUpdate::Set {
                 mod_id,
@@ -251,6 +305,72 @@ pub struct ModManifest {
     /// buttons and prompts to offer, when to update cards (and whether to hand cards to
     /// subagents), and when to clear the slot. Write it as a brief to a colleague.
     pub instructions: String,
+    /// What the mod shows as soon as a conversation opens, before the agent does anything. Use it
+    /// for a mod that should always be there, such as a side panel with a "Load my work" button
+    /// or links the user always wants at hand. The agent replaces it with set_mod_slot, patches its
+    /// cards with update_mod_cards, or hides it by clearing the slot.
+    #[serde(default, skip_serializing_if = "ModStartup::is_empty")]
+    pub startup: ModStartup,
+    /// Programs the mod's buttons can run without involving the agent, by name. Use them for
+    /// anything a button should do directly: fetch fresh data from an API and redraw the slot,
+    /// change a record, run a script. Buttons and menu entries run one with `command`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub commands: BTreeMap<String, ModCommand>,
+}
+
+/// A program that a mod's buttons run directly. Graft runs it in the mods folder with these
+/// environment variables: `GRAFT_MOD_ID`, `GRAFT_SLOT`, `GRAFT_INPUT` (the button's `input`, with
+/// placeholders filled in), `GRAFT_PROJECT_DIR` (the project's first folder, when there is one)
+/// and `GRAFT_CONTENT` (the slot's current content as JSON). Its standard output is empty or a
+/// JSON object that says what to do next; see `CommandOutput`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ModCommand {
+    /// The program and its arguments, such as `["python3", "my-mod/refresh.py"]`. Relative paths
+    /// in arguments resolve against the mods folder, and a leading `~/` is the home folder.
+    pub run: Vec<String>,
+    /// The slot that the command's output changes. Defaults to the slot of the button that ran
+    /// it, or the mod's only slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<SlotName>,
+    /// Shown in the slot while the command runs, such as "Refreshing…".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_label: Option<String>,
+    /// How long it may run before Graft stops it. Defaults to 60 seconds; at most 600.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+}
+
+pub const DEFAULT_COMMAND_TIMEOUT_SECONDS: u64 = 60;
+const MAX_COMMAND_TIMEOUT_SECONDS: u64 = 600;
+
+/// Content a mod shows in every conversation until the agent changes it. It's static: buttons in
+/// it send prompts that ask the agent for live data.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ModStartup {
+    /// Shown in the band. Only for mods that declare the band slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub band: Option<SlotContent>,
+    /// Shown in the side panel, so the panel opens with every conversation. Only for mods that
+    /// declare the panel slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel: Option<SlotContent>,
+    /// A command from the mod's `commands` that runs whenever a conversation opens, so the slot
+    /// fills with live data without asking the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+impl ModStartup {
+    pub fn is_empty(&self) -> bool {
+        self.band.is_none() && self.panel.is_none() && self.command.is_none()
+    }
+
+    pub fn get(&self, slot: SlotName) -> Option<&SlotContent> {
+        match slot {
+            SlotName::Band => self.band.as_ref(),
+            SlotName::Panel => self.panel.as_ref(),
+        }
+    }
 }
 
 /// Create or change one of the user's Graft mods. Use it when the user asks for a mod, or for
@@ -302,7 +422,83 @@ impl ModManifest {
         if let Some(icon) = &manifest.icon {
             parse_icon(icon)?;
         }
+        for (name, command) in &manifest.commands {
+            validate_command_name(name)?;
+            ensure!(
+                command
+                    .run
+                    .first()
+                    .is_some_and(|program| !program.trim().is_empty()),
+                "mod {}'s command {name} has nothing to run",
+                manifest.id
+            );
+            if let Some(slot) = command.slot {
+                ensure!(
+                    manifest.slots.contains(&slot),
+                    "mod {}'s command {name} changes the {} but the mod doesn't declare that slot",
+                    manifest.id,
+                    slot.label()
+                );
+            }
+            ensure!(
+                command
+                    .timeout_seconds
+                    .is_none_or(|seconds| (1..=MAX_COMMAND_TIMEOUT_SECONDS).contains(&seconds)),
+                "mod {}'s command {name} needs a timeout from 1 to {MAX_COMMAND_TIMEOUT_SECONDS} seconds",
+                manifest.id
+            );
+        }
+        for slot in [SlotName::Band, SlotName::Panel] {
+            if let Some(content) = manifest.startup.get(slot) {
+                ensure!(
+                    manifest.slots.contains(&slot),
+                    "mod {} has startup content for the {} but doesn't declare that slot",
+                    manifest.id,
+                    slot.label()
+                );
+                let commands = content.validated_commands().with_context(|| {
+                    format!(
+                        "mod {}'s startup content for the {}",
+                        manifest.id,
+                        slot.label()
+                    )
+                })?;
+                manifest.check_commands(&commands)?;
+            }
+        }
+        if let Some(command) = &manifest.startup.command {
+            manifest.check_commands([command])?;
+            ensure!(
+                manifest.command_slot(command, None).is_some(),
+                "mod {}'s startup command {command} needs a `slot`, since the mod has several",
+                manifest.id
+            );
+        }
         Ok(manifest)
+    }
+
+    /// Fails when content refers to commands the mod doesn't declare.
+    pub fn check_commands<'a>(&self, names: impl IntoIterator<Item = &'a String>) -> Result<()> {
+        for name in names {
+            ensure!(
+                self.commands.contains_key(name),
+                "mod {} has no command {name:?}; declare it in the mod's `commands` (with save_mod) first",
+                self.id
+            );
+        }
+        Ok(())
+    }
+
+    /// The slot a command changes when it's run from `clicked_slot` (or on startup).
+    pub fn command_slot(&self, name: &str, clicked_slot: Option<SlotName>) -> Option<SlotName> {
+        let command = self.commands.get(name)?;
+        command
+            .slot
+            .or(clicked_slot)
+            .or_else(|| match self.slots.as_slice() {
+                [slot] => Some(*slot),
+                _ => None,
+            })
     }
 }
 
@@ -429,6 +625,13 @@ impl AgentMods {
 
     pub fn is_hidden(&self, mod_id: &str) -> bool {
         self.hidden.contains(mod_id)
+    }
+
+    pub fn visible_manifests(&self) -> impl Iterator<Item = &ModManifest> {
+        self.mods
+            .iter()
+            .map(|installed| &installed.manifest)
+            .filter(|manifest| !self.hidden.contains(&manifest.id))
     }
 
     pub fn is_visible(&self, mod_id: &str) -> bool {
@@ -800,5 +1003,79 @@ mod tests {
         assert_eq!(mods[0].path, dir.join("a.json"));
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert_eq!(load_mods(&dir.join("missing")), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn startup_content_is_checked_and_shown_until_the_agent_changes_it() {
+        let manifest = ModManifest::parse(
+            &json!({
+                "id": "work",
+                "name": "Work",
+                "slots": ["panel"],
+                "instructions": "Load my work when I click the button.",
+                "startup": {
+                    "panel": {
+                        "title": "My work",
+                        "items": [
+                            {"type": "button", "label": "Load my work", "prompt": "Show my work"},
+                            {"type": "cards", "id": "jobs", "cards": [{"id": "one", "title": "One"}]}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("startup content is valid");
+
+        let undeclared_slot = json!({
+            "id": "work",
+            "name": "Work",
+            "slots": ["panel"],
+            "instructions": "Do it.",
+            "startup": {"band": {"title": "Work"}}
+        });
+        assert!(ModManifest::parse(&undeclared_slot.to_string()).is_err());
+        let invalid_content = json!({
+            "id": "work",
+            "name": "Work",
+            "slots": ["panel"],
+            "instructions": "Do it.",
+            "startup": {"panel": {"items": [{"type": "link", "label": "Bad", "url": "file:///etc"}]}}
+        });
+        assert!(ModManifest::parse(&invalid_content.to_string()).is_err());
+
+        let mut slots = ModSlots::with_startup([&manifest]);
+        assert_eq!(
+            slots
+                .get("work", SlotName::Panel)
+                .and_then(|content| content.title.as_deref()),
+            Some("My work")
+        );
+        assert!(slots.get("work", SlotName::Band).is_none());
+
+        slots.apply(SlotUpdate::Cards(UpdateCardsInput {
+            mod_id: "work".into(),
+            slot: SlotName::Panel,
+            cards_id: "jobs".into(),
+            upsert: vec![CardPatch {
+                id: "one".into(),
+                progress: Some(1.0),
+                ..CardPatch::default()
+            }],
+            remove: Vec::new(),
+        }));
+        let mut panel = slots
+            .get("work", SlotName::Panel)
+            .cloned()
+            .expect("patching keeps the startup content");
+        assert_eq!(panel.title.as_deref(), Some("My work"));
+        assert_eq!(panel.cards_blocks_mut()[0].cards[0].progress, Some(1.0));
+
+        slots.apply(SlotUpdate::Set {
+            mod_id: "work".into(),
+            slot: SlotName::Panel,
+            content: None,
+        });
+        assert!(slots.is_empty());
     }
 }

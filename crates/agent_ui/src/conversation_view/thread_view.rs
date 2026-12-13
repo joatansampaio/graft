@@ -737,6 +737,7 @@ pub struct ThreadView {
     pub thread: Entity<AcpThread>,
     pub(crate) conversation: Entity<super::Conversation>,
     pub(crate) mod_ui: agent_mods::ModUiState,
+    pub(crate) mod_commands: super::mod_slots::ModCommands,
     pub server_view: WeakEntity<ConversationView>,
     pub agent_icon: IconName,
     pub agent_icon_from_external_svg: Option<SharedString>,
@@ -1359,6 +1360,7 @@ impl ThreadView {
             queue_expanded: true,
             editor_expanded: false,
             mod_ui: agent_mods::ModUiState::default(),
+            mod_commands: Default::default(),
             should_be_following: false,
             editing_message: None,
             message_queue: MessageQueue::default(),
@@ -14576,22 +14578,11 @@ impl Render for ThreadView {
                     this.into_any()
                 }
             });
+        self.run_mod_startup_commands(window, cx);
         let mod_slots = self.mod_slots(cx);
-        let conversation = match has_messages
-            .then(|| self.render_mod_panel(&mod_slots, cx))
-            .flatten()
-        {
-            Some(mod_panel) => h_flex()
-                .flex_1()
-                .size_full()
-                .min_h_0()
-                .child(v_flex().flex_1().min_w_0().h_full().child(conversation))
-                .child(mod_panel)
-                .into_any_element(),
-            None => conversation,
-        };
+        let mod_panel = self.render_mod_panel(&mod_slots, cx);
 
-        v_flex()
+        let thread = v_flex()
             .key_context("AcpThread")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &menu::Cancel, _, cx| {
@@ -14942,7 +14933,18 @@ impl Render for ThreadView {
             .children(self.render_token_limit_callout(cx))
             .children(self.render_request_elicitations(cx))
             .children(self.render_mod_bands(&mod_slots, cx))
-            .child(self.render_message_editor(window, cx))
+            .child(self.render_message_editor(window, cx));
+
+        // The side panel spans the whole height, so it also sits beside the message editor of a
+        // conversation that hasn't started yet, where a mod's startup content shows.
+        match mod_panel {
+            Some(mod_panel) => h_flex()
+                .size_full()
+                .child(thread.flex_1().min_w_0())
+                .child(mod_panel)
+                .into_any_element(),
+            None => thread.into_any_element(),
+        }
     }
 }
 

@@ -170,7 +170,12 @@ impl Server {
              build anything beyond a few fields. save_mod creates or changes a mod when the \
              user asks for one. Buttons, menu entries and list rows can send prompts back to \
              you, with placeholders such as {{card.title}} or {{selected}} that Graft fills in. \
-             Don't narrate the tool calls; the UI speaks for itself.\n\n",
+             A mod can have startup content: Graft shows it in every conversation until you \
+             replace it, patch its cards or clear the slot. A mod can also declare commands: \
+             programs (usually scripts next to the mod) that its buttons run directly, without \
+             a message to you, and whose output can redraw the slot. Prefer a command for \
+             anything a button does often, such as refreshing data from an API. Don't narrate the tool calls; the UI \
+             speaks for itself.\n\n",
         );
         instructions.push_str(&format!(
             "Mods are JSON files in {}. Installed mods:\n",
@@ -190,6 +195,27 @@ impl Server {
                 "\n## {} (mod_id `{}`, slots: {})\n{}\n",
                 manifest.name, manifest.id, slots, manifest.instructions
             ));
+            if !manifest.commands.is_empty() {
+                let names = manifest
+                    .commands
+                    .keys()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                instructions.push_str(&format!(
+                    "Its buttons can run these commands directly, with `command` instead of `prompt`: {names}.\n"
+                ));
+            }
+            for slot in [SlotName::Band, SlotName::Panel] {
+                if let Some(content) = manifest.startup.get(slot)
+                    && let Ok(json) = serde_json::to_string(content)
+                {
+                    instructions.push_str(&format!(
+                        "Until you change it, the {} shows this startup content: {json}\n",
+                        slot.label()
+                    ));
+                }
+            }
         }
         if !any {
             instructions
@@ -258,7 +284,9 @@ impl Server {
         let installed = self.usable_mod(&input.mod_id, input.slot)?;
         match &input.content {
             Some(content) => {
-                content.validate()?;
+                installed
+                    .manifest
+                    .check_commands(&content.validated_commands()?)?;
                 Ok(format!(
                     "Showing {} content in the {} slot.",
                     installed.manifest.name,
@@ -278,6 +306,11 @@ impl Server {
             .context("the arguments don't match the tool's input schema")?;
         let installed = self.usable_mod(&input.mod_id, input.slot)?;
         input.validate()?;
+        for patch in &input.upsert {
+            installed
+                .manifest
+                .check_commands(&patch.validated_commands()?)?;
+        }
         Ok(format!(
             "Updated {} card(s) and removed {} in {}'s {} slot.",
             input.upsert.len(),
@@ -438,6 +471,8 @@ mod tests {
             author: None,
             slots: vec![SlotName::Band],
             instructions: "Show the ticket.".into(),
+            startup: Default::default(),
+            commands: Default::default(),
         };
         Server::new(
             PathBuf::from("/mods"),
