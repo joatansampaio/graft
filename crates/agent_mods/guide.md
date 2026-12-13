@@ -185,8 +185,9 @@ survives your updates. Tabs can't contain tabs.
 
 ### Menu
 
-A button that opens a dropdown. Entries open a `url` or send a `prompt`; `detail` shows on the
-right in the entry's `tone`. `kind` can be `entry` (default), `header` or `separator`.
+A button that opens a dropdown. Each entry opens a `url`, sends a `prompt`, or runs one of the
+mod's commands with `command` (and optional `input`); `detail` shows on the right in the entry's
+`tone`. `kind` can be `entry` (default), `header` or `separator`.
 
 ```json
 {
@@ -208,9 +209,14 @@ right in the entry's `tone`. `kind` can be `entry` (default), `header` or `separ
 
 ### List
 
-Rows with a title, subtitle, icon and pills. A row opens its `url`, or sends its `prompt`, when
-clicked, and can have small `actions` at the end. In the band a list is a dropdown labelled with
-its `title`. `empty_text` shows when there are no rows.
+Rows with a title, subtitle, icon and pills. When clicked, a row opens its `url`, sends its
+`prompt`, or, with a `menu`, opens a dropdown of entries (the same entries as a Menu, so each can
+open a url, send a prompt or run a command). A row can also have small `actions` at the end. In
+the band a list is a dropdown labelled with its `title`, where each row's menu lists under the
+row. `empty_text` shows when there are no rows. Row prompts, menu entries and actions can use
+`{{row.id}}`, `{{row.title}}` and `{{row.url}}`.
+
+Prefer a `menu` when a row has several things to do; it keeps the row clean:
 
 ```json
 {
@@ -222,7 +228,15 @@ its `title`. `empty_text` shows when there are no rows.
         {"id": "import::retries", "title": "import::retries", "subtitle": "assertion failed at line 88", "icon": "warning",
          "pills": [{"label": "flaky", "tone": "muted"}],
          "prompt": "Investigate why {{row.id}} fails.",
-         "actions": [{"label": "Rerun", "style": "subtle", "prompt": "Rerun {{row.id}}."}]}
+         "actions": [{"label": "Rerun", "style": "subtle", "prompt": "Rerun {{row.id}}."}]},
+        {"id": "PRJ-482", "title": "PRJ-482", "subtitle": "Retry failed exports",
+         "pills": [{"label": "In review", "tone": "warning"}],
+         "menu": [
+           {"label": "Open in browser", "icon": "arrow_up_right", "url": "https://example.com/issues/PRJ-482"},
+           {"label": "Work on this", "icon": "sparkle", "prompt": "Let's work on {{row.id}}."},
+           {"kind": "separator"},
+           {"label": "Resolve", "icon": "check", "command": "resolve", "input": "{{row.id}}"}
+         ]}
       ]}
     ]
   }

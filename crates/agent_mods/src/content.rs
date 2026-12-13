@@ -316,6 +316,11 @@ pub struct ListRow {
     /// What clicking the row sends, when it has no `url`. Can use `{{row.*}}` placeholders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// A dropdown that clicking the row opens instead, such as "Open in browser", "Work on this"
+    /// and "Resolve". Its entries can use `{{row.*}}` placeholders in prompts and inputs. Don't
+    /// combine it with `url` or `prompt`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub menu: Vec<MenuEntry>,
     /// Small buttons at the end of the row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Action>,
@@ -730,6 +735,15 @@ impl Validator {
         self.optional_icon(row.icon.as_deref())?;
         self.optional_url(row.url.as_deref())?;
         self.optional_text("row prompt", row.prompt.as_deref(), MAX_PROMPT_CHARS)?;
+        ensure!(
+            row.menu.is_empty() || (row.url.is_none() && row.prompt.is_none()),
+            "row {:?} has a menu and a url or prompt; clicking it can only do one, so put them in the menu",
+            row.title
+        );
+        for entry in &row.menu {
+            self.count()?;
+            self.menu_entry(entry)?;
+        }
         for pill in &row.pills {
             self.pill(pill)?;
         }

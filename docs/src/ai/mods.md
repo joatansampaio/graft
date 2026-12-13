@@ -185,7 +185,7 @@ Slot content has an optional header (`title`, `subtitle`, `url`, `icon`, and `ac
 | `group`     | Items in a `column` or a `row`, optionally titled and foldable.                                                                                              |
 | `tabs`      | Tabs you switch between instantly. Each tab has a label, an optional icon and badge, and its own items.                                                       |
 | `menu`      | A button that opens a dropdown of entries, headers and separators. Each entry opens a URL, sends a prompt or runs a command, with optional detail text on the right.          |
-| `list`      | Rows with a title, subtitle, icon and pills. Rows open a URL or send a prompt when clicked, and can have their own buttons. In the band, a list is a dropdown. |
+| `list`      | Rows with a title, subtitle, icon and pills. Clicking a row opens a URL, sends a prompt, or opens the row's own `menu` (such as Open in browser, Work on this, Resolve). Rows can also have their own buttons. In the band, a list is a dropdown. |
 | `table`     | Columns and rows of text. In the band, a dropdown.                                                                                                            |
 | `checklist` | Done and open items with a count. In the band, a dropdown with the count.                                                                                    |
 | `cards`     | Cards for pieces of work, with per-card and overall buttons. In the band, a dropdown with the done count.                                                     |

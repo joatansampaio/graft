@@ -1078,4 +1078,32 @@ mod tests {
         });
         assert!(slots.is_empty());
     }
+
+    #[test]
+    fn row_menus_are_checked() {
+        let content = |row: serde_json::Value| {
+            serde_json::from_value::<SlotContent>(json!({
+                "items": [{"type": "list", "rows": [row]}]
+            }))
+            .expect("content parses")
+        };
+        let commands = content(json!({
+            "id": "KR-1",
+            "title": "KR-1",
+            "menu": [
+                {"label": "Open", "url": "https://example.com/KR-1"},
+                {"label": "Resolve", "command": "resolve", "input": "{{row.id}}"}
+            ]
+        }))
+        .validated_commands()
+        .expect("a row menu is valid");
+        assert_eq!(commands.into_iter().collect::<Vec<_>>(), ["resolve"]);
+
+        let clicks_twice = content(json!({
+            "title": "KR-1",
+            "url": "https://example.com/KR-1",
+            "menu": [{"label": "Open", "url": "https://example.com/KR-1"}]
+        }));
+        assert!(clicks_twice.validate().is_err());
+    }
 }

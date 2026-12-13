@@ -8,9 +8,9 @@ use component::{Component, ComponentScope, example_group_with_title, single_exam
 use gpui::{AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, SharedString, Window, px};
 use std::rc::Rc;
 use ui::{
-    Button, ButtonStyle, Checkbox, Chip, Color, ContextMenu, ContextMenuItem, Disclosure, Divider,
-    Icon, IconName, IconSize, Label, LabelSize, PopoverMenu, ProgressBar, TintColor, ToggleState,
-    Tooltip, prelude::*,
+    Button, ButtonLike, ButtonStyle, Checkbox, Chip, Color, ContextMenu, ContextMenuItem,
+    Disclosure, Divider, Icon, IconName, IconSize, Label, LabelSize, PopoverMenu, ProgressBar,
+    TintColor, ToggleState, Tooltip, prelude::*,
 };
 
 /// Something the user did in a slot. Graft handles `Prompt` and `OpenUrl`; the rest only change
@@ -656,33 +656,37 @@ impl SlotView {
             )
             .anchor(anchor)
             .menu(move |window, cx| {
-                let entries = entries.clone();
-                let on_event = on_event.clone();
-                Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                    for entry in entries.iter() {
-                        menu = match entry.kind {
-                            MenuEntryKind::Header => menu.header(entry.label.clone()),
-                            MenuEntryKind::Separator => menu.separator(),
-                            MenuEntryKind::Entry => {
-                                let render_entry = entry.clone();
-                                let event = entry.event.clone();
-                                let on_event = on_event.clone();
-                                menu.item(ContextMenuItem::custom_entry(
-                                    move |_, _| render_entry.render(),
-                                    move |window, cx| {
-                                        if let (Some(on_event), Some(event)) = (&on_event, &event) {
-                                            on_event(event.clone(), window, cx);
-                                        }
-                                    },
-                                    None,
-                                ))
-                            }
-                        };
-                    }
-                    menu
-                }))
+                Some(build_context_menu(
+                    entries.clone(),
+                    on_event.clone(),
+                    window,
+                    cx,
+                ))
             })
             .into_any_element()
+    }
+
+    fn dropdown_entries(
+        entries: &[MenuEntry],
+        expand: &dyn Fn(&str) -> String,
+    ) -> Vec<DropdownEntry> {
+        entries
+            .iter()
+            .map(|entry| DropdownEntry {
+                kind: entry.kind,
+                label: entry.label.clone(),
+                detail: entry.detail.clone(),
+                tone: entry.tone,
+                icon: icon_for(entry.icon.as_deref()),
+                event: Self::command_event(entry.command.as_ref(), entry.input.as_ref(), expand)
+                    .or_else(|| {
+                        Self::target_event(
+                            entry.prompt.as_deref().map(|prompt| expand(prompt)),
+                            entry.url.clone(),
+                        )
+                    }),
+            })
+            .collect()
     }
 
     fn render_menu(
@@ -692,22 +696,7 @@ impl SlotView {
         entries: &[MenuEntry],
         path: &str,
     ) -> AnyElement {
-        let entries = entries
-            .iter()
-            .map(|entry| DropdownEntry {
-                kind: entry.kind,
-                label: entry.label.clone(),
-                detail: entry.detail.clone(),
-                tone: entry.tone,
-                icon: icon_for(entry.icon.as_deref()),
-                event: Self::command_event(
-                    entry.command.as_ref(),
-                    entry.input.as_ref(),
-                    &no_placeholders,
-                )
-                .or_else(|| Self::target_event(entry.prompt.clone(), entry.url.clone())),
-            })
-            .collect();
+        let entries = Self::dropdown_entries(entries, &no_placeholders);
         self.render_dropdown(path, label.to_string(), icon_for(icon), entries)
     }
 
@@ -733,21 +722,38 @@ impl SlotView {
                 Some(title) => format!("{title} ({})", rows.len()),
                 None => format!("{} items", rows.len()),
             };
-            let mut entries = rows
-                .iter()
-                .map(|row| DropdownEntry {
-                    kind: MenuEntryKind::Entry,
-                    label: row.title.clone(),
-                    detail: row
-                        .pills
-                        .first()
-                        .map(|pill| pill.label.clone())
-                        .or_else(|| row.subtitle.clone()),
-                    tone: row.pills.first().map(|pill| pill.tone).unwrap_or_default(),
-                    icon: icon_for(row.icon.as_deref()),
-                    event: Self::row_event(row),
-                })
-                .collect::<Vec<_>>();
+            let mut entries = Vec::new();
+            for row in rows {
+                let detail = row
+                    .pills
+                    .first()
+                    .map(|pill| pill.label.clone())
+                    .or_else(|| row.subtitle.clone());
+                if row.menu.is_empty() {
+                    entries.push(DropdownEntry {
+                        kind: MenuEntryKind::Entry,
+                        label: row.title.clone(),
+                        detail,
+                        tone: row.pills.first().map(|pill| pill.tone).unwrap_or_default(),
+                        icon: icon_for(row.icon.as_deref()),
+                        event: Self::row_event(row),
+                    });
+                } else {
+                    // A dropdown can't open another, so a row's menu lists under its title.
+                    let title = match detail {
+                        Some(detail) => format!("{} · {detail}", row.title),
+                        None => row.title.clone(),
+                    };
+                    entries.push(DropdownEntry {
+                        kind: MenuEntryKind::Header,
+                        label: title,
+                        ..DropdownEntry::default()
+                    });
+                    entries.extend(Self::dropdown_entries(&row.menu, &|text| {
+                        expand_row_prompt(text, row)
+                    }));
+                }
+            }
             if entries.is_empty() {
                 entries.push(DropdownEntry {
                     kind: MenuEntryKind::Header,
@@ -777,36 +783,47 @@ impl SlotView {
             })
             .children(rows.iter().enumerate().map(|(index, row)| {
                 let row_path = format!("{path}-row-{index}");
-                let event = Self::row_event(row);
+                let row_body = |row_body: Div| {
+                    row_body
+                        .when_some(icon_for(row.icon.as_deref()), |this, icon| {
+                            this.child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+                        })
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Label::new(row.title.clone()).size(LabelSize::Small))
+                                .when_some(row.subtitle.clone(), |this, subtitle| {
+                                    this.child(
+                                        Label::new(subtitle)
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted),
+                                    )
+                                }),
+                        )
+                        .children(row.pills.iter().map(|pill| render_pill(pill, cx)))
+                };
+                let row_element = if row.menu.is_empty() {
+                    let event = Self::row_event(row);
+                    row_body(h_flex().gap_1p5().flex_1().min_w_0())
+                        .id(self.element_id(&format!("{row_path}-body")))
+                        .px_1()
+                        .py_0p5()
+                        .rounded_sm()
+                        .when_some(event, |this, event| {
+                            this.cursor_pointer()
+                                .hover(move |style| style.bg(hover))
+                                .on_click(self.handler(event))
+                        })
+                        .into_any_element()
+                } else {
+                    self.render_row_menu(row, &row_path, row_body(h_flex().gap_1p5().w_full()))
+                };
                 h_flex()
                     .id(self.element_id(&row_path))
                     .w_full()
-                    .gap_1p5()
-                    .px_1()
-                    .py_0p5()
-                    .rounded_sm()
-                    .when_some(event, |this, event| {
-                        this.cursor_pointer()
-                            .hover(move |style| style.bg(hover))
-                            .on_click(self.handler(event))
-                    })
-                    .when_some(icon_for(row.icon.as_deref()), |this, icon| {
-                        this.child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
-                    })
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Label::new(row.title.clone()).size(LabelSize::Small))
-                            .when_some(row.subtitle.clone(), |this, subtitle| {
-                                this.child(
-                                    Label::new(subtitle)
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
-                                )
-                            }),
-                    )
-                    .children(row.pills.iter().map(|pill| render_pill(pill, cx)))
+                    .gap_1()
+                    .child(row_element)
                     .children(
                         row.actions
                             .iter()
@@ -821,6 +838,38 @@ impl SlotView {
                     )
                     .into_any_element()
             }))
+            .into_any_element()
+    }
+
+    /// A row that opens its menu when clicked.
+    fn render_row_menu(&self, row: &ListRow, path: &str, body: Div) -> AnyElement {
+        let entries = Rc::new(Self::dropdown_entries(&row.menu, &|text| {
+            expand_row_prompt(text, row)
+        }));
+        let on_event = self.on_event.clone();
+        div()
+            .flex_1()
+            .min_w_0()
+            .child(
+                PopoverMenu::new(self.element_id(&format!("{path}-menu")))
+                    .full_width(true)
+                    .trigger(
+                        ButtonLike::new(self.element_id(&format!("{path}-trigger")))
+                            .style(ButtonStyle::Subtle)
+                            .full_width()
+                            .auto_height()
+                            .child(div().w_full().text_left().px_1().py_0p5().child(body)),
+                    )
+                    .anchor(gpui::Anchor::TopLeft)
+                    .menu(move |window, cx| {
+                        Some(build_context_menu(
+                            entries.clone(),
+                            on_event.clone(),
+                            window,
+                            cx,
+                        ))
+                    }),
+            )
             .into_any_element()
     }
 
@@ -1442,7 +1491,15 @@ pub fn mock_work_items() -> SlotContent {
                     {"type": "list", "title": "Waiting on me", "rows": [
                         {"id": "R-38", "title": "R-38 Export retries",
                          "pills": [{"label": "Unresolved", "tone": "error"}],
-                         "url": "https://example.com/reviews/38"},
+                         "menu": [
+                             {"label": "Open in browser", "icon": "arrow_up_right",
+                              "url": "https://example.com/reviews/38"},
+                             {"label": "Work on this", "icon": "sparkle",
+                              "prompt": "Let's work on {{row.id}}."},
+                             {"kind": "separator"},
+                             {"label": "Resolve", "icon": "check", "command": "resolve",
+                              "input": "{{row.id}}"}
+                         ]},
                         {"id": "R-41", "title": "R-41 Import map cleanup",
                          "pills": [{"label": "Resolved", "tone": "success"}],
                          "url": "https://example.com/reviews/41"}
@@ -1652,4 +1709,35 @@ impl Component for ModSlotPreview {
 
 fn no_placeholders(text: &str) -> String {
     text.to_string()
+}
+
+fn build_context_menu(
+    entries: Rc<Vec<DropdownEntry>>,
+    on_event: Option<OnEvent>,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::Entity<ContextMenu> {
+    ContextMenu::build(window, cx, move |mut menu, _, _| {
+        for entry in entries.iter() {
+            menu = match entry.kind {
+                MenuEntryKind::Header => menu.header(entry.label.clone()),
+                MenuEntryKind::Separator => menu.separator(),
+                MenuEntryKind::Entry => {
+                    let render_entry = entry.clone();
+                    let event = entry.event.clone();
+                    let on_event = on_event.clone();
+                    menu.item(ContextMenuItem::custom_entry(
+                        move |_, _| render_entry.render(),
+                        move |window, cx| {
+                            if let (Some(on_event), Some(event)) = (&on_event, &event) {
+                                on_event(event.clone(), window, cx);
+                            }
+                        },
+                        None,
+                    ))
+                }
+            };
+        }
+        menu
+    })
 }
