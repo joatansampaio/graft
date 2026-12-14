@@ -145,6 +145,13 @@ has "Project diff toolbar has the single file toggle" crates/git_ui/src/project_
 has "Diff style controls render the extra toggle" crates/editor/src/split.rs '\.children\(extra_control\)'
 has "Project diff can show a single file" crates/git_ui/src/diff_multibuffer.rs 'fn set_file_filter'
 has "Docs describe the single file diff" docs/src/git.md '^### Single File Mode$'
+has "Mods can ask questions and read inputs and selects" crates/agent_mods/src/content.rs 'Question\(QuestionData\)'
+has "Mod answers reach a busy agent through its queue" crates/agent_ui/src/conversation_view/mod_slots.rs 'fn deliver_mod_message'
+has "Project-scoped mods share slots across conversations" crates/agent_mods/src/project_slots.rs 'pub struct ProjectModSlots'
+has "Mod prompts can go to a run's conversation" crates/agent_ui/src/conversation_view/mod_slots.rs 'fn route_mod_prompt'
+has "Mod actions can open files and the diff, and confirm first" crates/agent_mods/src/content.rs 'pub confirm: Option<String>'
+has "Mod commands can refresh on their own" crates/agent_mods/src/agent_mods.rs 'pub refresh_seconds'
+has "Mods that need the user reveal the side panel" crates/agent_ui/src/conversation_view/mod_slots.rs 'fn reveal_mod_attention'
 
 if [[ -z "$since" ]] && git rev-parse -q --verify HEAD^2 >/dev/null; then
     since=$(git rev-parse HEAD^1)
@@ -167,7 +174,9 @@ if $run_tests; then
     section "Tests"
     if cargo test -p agent_servers --lib v2_new_session_sends_client_system_prompt_only_when_supported &&
         cargo test -p agent_ui --lib -- test_image_paths_in_text test_html_paths_in_text test_image_tool_call_output_is_visible_until_collapsed test_runs_of_tool_calls_fold_into_one_line &&
-        cargo test -p git_ui --lib test_single_file_mode_; then
+        cargo test -p git_ui --lib test_single_file_mode_ &&
+        cargo test -p agent_mods --lib &&
+        cargo test -p agent_ui --lib -- test_mod_ test_project_scoped_mod_slots_are_shared_between_conversations; then
         pass "Graft feature tests pass"
     else
         fail "Graft feature tests"
