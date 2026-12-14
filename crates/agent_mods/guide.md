@@ -178,6 +178,39 @@ can use it on its own buttons.
  "prompt": "You coordinate run kr-{{selected_ids}}. Address these reviews:\n{{selected}}"}
 ```
 
+### Steps
+
+The stages of a process, with the current one highlighted. States: `pending` (default),
+`current`, `done`, `error`, `skipped`; `detail` shows on hover. In the band it's a dropdown
+labelled with the current step.
+
+```json
+{
+  "mod_id": "my-mod",
+  "slot": "panel",
+  "content": {
+    "items": [
+      {"type": "steps", "steps": [
+        {"label": "Pick", "state": "done"},
+        {"label": "Analyze", "state": "done"},
+        {"label": "Decide", "state": "current", "detail": "1 question"},
+        {"label": "Fix"},
+        {"label": "Commit"},
+        {"label": "Re-review"}
+      ]}
+    ]
+  }
+}
+```
+
+### Needing the user
+
+When a slot needs the user, set the content's `attention` to a few words (`Ready to commit`).
+Unanswered questions count on their own. Graft then badges the mod in the side panel, switches
+the panel to it, and sends a system notification when Graft isn't focused. Use it only for things
+the user has to do, never for progress, and clear it once they've acted, so a badge always means
+"something needs you".
+
 ### Group
 
 Keeps items together. `layout` is `column` (default) or `row` (the band always uses a row). With
@@ -465,6 +498,10 @@ finish with status Done (success) or Blocked (error) and your findings in fields
 share your MCP servers, and Graft reads their calls too, so the user watches every card move
 while you keep working. When they're done, update the cards yourself if a subagent couldn't.
 
+Cards can carry a `group` (cards with the same group are drawn together under it, such as the
+area or files they touch) and `pills` (small labels next to the title, such as
+`shares Ledger.cs` or `same as KR-713 #2`), so overlaps are visible at a glance.
+
 Good card practice: keep `body` to one or two lines of the latest state; put counts in `fields`;
 give failed cards a "Retry" action and finished ones a "Show findings" action; give the block
 the actions the user will want on many cards at once.
@@ -605,6 +642,9 @@ them directly; you aren't involved.
   you call `save_mod`, and test them by running them.
 - `slot`: the slot its output changes. Defaults to the slot of the clicked button, or the mod's
   only slot; required for `startup.command` when the mod has both slots.
+- `refresh_seconds`: runs the command again that many seconds (15 to 86400) after each run,
+  with the same input, while the conversation is on screen. Use it for data that changes on its
+  own, such as a list of reviews.
 - `running_label`: shown at the top of the slot while it runs. `timeout_seconds`: 1 to 600,
   default 60.
 - `startup.command`: runs every time a conversation opens, so the slot shows live data without

@@ -226,6 +226,7 @@ mod tests {
                 slot: None,
                 running_label: None,
                 timeout_seconds: None,
+                refresh_seconds: None,
             },
             input: Some("KR-1".into()),
             project_dir: None,

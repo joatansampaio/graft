@@ -1,4 +1,5 @@
 use super::{Conversation, ThreadView};
+use crate::system_notifications::NotificationTag;
 use crate::{
     Agent, AgentInitialContent, AgentThreadSource,
     agent_panel::{AgentPanel, CreateThreadOptions},
@@ -36,6 +37,14 @@ pub(crate) struct ModCommands {
     /// Dropping a task stops its command, so a new run of a slot's command replaces the old one.
     tasks: HashMap<SlotKey, Task<()>>,
     startup_commands_started: HashSet<String>,
+    /// The command each slot last ran, and its input, for refreshing.
+    last_runs: HashMap<SlotKey, (String, Option<String>)>,
+    refresh_timers: HashMap<SlotKey, Task<()>>,
+    /// Refreshes whose time came; they run the next time the conversation is drawn, so hidden
+    /// conversations don't keep calling APIs.
+    due_refreshes: HashMap<SlotKey, (String, Option<String>)>,
+    /// What each mod's side panel page said needs the user, to notice when that changes.
+    attention_seen: HashMap<String, String>,
 }
 
 struct CommandResult {
@@ -47,6 +56,13 @@ enum CommandStatus {
     Running(String),
     Message(String),
     Failed(String),
+}
+
+fn attention_badge(attention: String) -> AnyElement {
+    ui::Chip::new(attention)
+        .label_size(LabelSize::XSmall)
+        .label_color(Color::Warning)
+        .into_any_element()
 }
 
 /// How long a message for another conversation waits for it to open before it's dropped.
@@ -161,6 +177,7 @@ struct PanelPage {
     name: SharedString,
     icon: IconName,
     content: SlotContent,
+    attention: Option<String>,
 }
 
 /// Whether the entry at `index` is a finished mod-slot tool call, so views that draw slots from
@@ -322,7 +339,11 @@ impl ThreadView {
             self.mod_commands
                 .startup_commands_started
                 .insert(mod_id.clone());
-            self.run_mod_command(&mod_id, None, &command, None, window, cx);
+            self.run_mod_command(&mod_id, None, &command, None, false, window, cx);
+        }
+        let due = std::mem::take(&mut self.mod_commands.due_refreshes);
+        for ((mod_id, slot), (command, input)) in due {
+            self.run_mod_command(&mod_id, Some(slot), &command, input, true, window, cx);
         }
     }
 
@@ -333,12 +354,15 @@ impl ThreadView {
         Some(worktree.read(cx).abs_path().to_path_buf())
     }
 
+    /// Runs a mod command. A `quiet` run (a refresh) doesn't show the command's running label.
+    #[allow(clippy::too_many_arguments)]
     fn run_mod_command(
         &mut self,
         mod_id: &str,
         clicked_slot: Option<SlotName>,
         name: &str,
         input: Option<String>,
+        quiet: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -364,6 +388,10 @@ impl ThreadView {
             return;
         };
         let key = (mod_id.to_string(), slot);
+        self.mod_commands
+            .last_runs
+            .insert(key.clone(), (name.to_string(), input.clone()));
+        self.mod_commands.refresh_timers.remove(&key);
         let slots = self.mod_slots(cx);
         let run = CommandRun {
             mods_dir: agent_mods::mods_dir(),
@@ -374,13 +402,15 @@ impl ThreadView {
             project_dir: self.project_dir(cx),
             content: slots.get(mod_id, slot).cloned(),
         };
-        let running_label = command
-            .running_label
-            .clone()
-            .unwrap_or_else(|| format!("Running {name}…"));
-        self.mod_commands
-            .status
-            .insert(key.clone(), CommandStatus::Running(running_label));
+        if !quiet {
+            let running_label = command
+                .running_label
+                .clone()
+                .unwrap_or_else(|| format!("Running {name}…"));
+            self.mod_commands
+                .status
+                .insert(key.clone(), CommandStatus::Running(running_label));
+        }
 
         let timeout = cx.background_executor().timer(Duration::from_secs(
             command
@@ -411,6 +441,7 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) {
         self.mod_commands.tasks.remove(&key);
+        self.schedule_mod_refresh(&key, cx);
         let output = stdout.and_then(|stdout| {
             let mods = AgentMods::try_global(cx)
                 .ok_or_else(|| anyhow::anyhow!("mods aren't available"))?;
@@ -490,6 +521,113 @@ impl ThreadView {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn note_mod_command_run(
+        &mut self,
+        mod_id: &str,
+        slot: SlotName,
+        command: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (mod_id.to_string(), slot);
+        self.mod_commands
+            .last_runs
+            .insert(key.clone(), (command.to_string(), None));
+        self.schedule_mod_refresh(&key, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn due_mod_refreshes(&self) -> Vec<(String, SlotName, String)> {
+        self.mod_commands
+            .due_refreshes
+            .iter()
+            .map(|((mod_id, slot), (command, _))| (mod_id.clone(), *slot, command.clone()))
+            .collect()
+    }
+
+    fn schedule_mod_refresh(&mut self, key: &SlotKey, cx: &mut Context<Self>) {
+        let Some((name, input)) = self.mod_commands.last_runs.get(key).cloned() else {
+            return;
+        };
+        let Some(seconds) = AgentMods::try_global(cx)
+            .and_then(|mods| mods.find(&key.0))
+            .and_then(|installed| installed.manifest.commands.get(&name))
+            .and_then(|command| command.refresh_seconds)
+        else {
+            return;
+        };
+        let timer = cx.background_executor().timer(Duration::from_secs(seconds));
+        let task = cx.spawn({
+            let key = key.clone();
+            async move |this, cx| {
+                timer.await;
+                this.update(cx, |this, cx| {
+                    this.mod_commands.due_refreshes.insert(key, (name, input));
+                    cx.notify();
+                })
+                .log_err();
+            }
+        });
+        self.mod_commands.refresh_timers.insert(key.clone(), task);
+    }
+
+    /// When a mod's side panel page starts saying it needs the user, shows that page and, if
+    /// Graft isn't focused, sends a system notification.
+    pub(crate) fn reveal_mod_attention(
+        &mut self,
+        slots: &ModSlots,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_subagent() {
+            return;
+        }
+        let Some(mods) = AgentMods::try_global(cx) else {
+            return;
+        };
+        let current = slots
+            .in_slot(SlotName::Panel)
+            .filter(|(mod_id, _)| mods.is_visible(mod_id))
+            .filter_map(|(mod_id, content)| {
+                let attention =
+                    agent_mods::slot_attention(content, &self.mod_ui, mod_id, SlotName::Panel)?;
+                Some((mod_id.to_string(), attention))
+            })
+            .collect::<HashMap<_, _>>();
+        let mut newly = current
+            .iter()
+            .filter(|(mod_id, attention)| {
+                self.mod_commands.attention_seen.get(*mod_id) != Some(*attention)
+            })
+            .map(|(mod_id, attention)| (mod_id.clone(), attention.clone()))
+            .collect::<Vec<_>>();
+        newly.sort();
+        self.mod_commands.attention_seen = current;
+        let Some((mod_id, attention)) = newly.into_iter().next() else {
+            return;
+        };
+        self.mod_ui.panel_mod = Some(mod_id.clone());
+        self.mod_ui.panel_collapsed = false;
+        if window.is_window_active() {
+            return;
+        }
+        let name = mods
+            .find(&mod_id)
+            .map(|installed| installed.manifest.name.clone())
+            .unwrap_or_default();
+        let tag = NotificationTag::new(format!(
+            "mod-attention:{}:{mod_id}",
+            self.root_thread_id.to_key_string()
+        ));
+        let handle = window.window_handle();
+        crate::system_notifications::show(cx, tag, name.into(), attention.into(), move |cx| {
+            cx.activate(true);
+            handle
+                .update(cx, |_, window, _| window.activate_window())
+                .log_err();
+        });
+    }
+
     fn handle_mod_event(
         &mut self,
         mod_id: &str,
@@ -506,7 +644,7 @@ impl ThreadView {
                 window.dispatch_action(Box::new(zed_actions::git::ViewUncommittedChanges), cx)
             }
             ModEvent::RunCommand { command, input } => {
-                self.run_mod_command(mod_id, Some(slot), &command, input, window, cx)
+                self.run_mod_command(mod_id, Some(slot), &command, input, false, window, cx)
             }
             ModEvent::Route {
                 prompt,
@@ -550,7 +688,7 @@ impl ThreadView {
         let content = self.with_command_status(mod_id, slot, content);
         let event_mod_id = mod_id.to_string();
         SlotView::new(
-            format!("mod:{mod_id}:{}", slot.label()),
+            agent_mods::slot_view_key(mod_id, slot),
             mod_name,
             slot,
             content,
@@ -620,6 +758,12 @@ impl ThreadView {
                     name: installed.manifest.name.clone().into(),
                     icon,
                     content: content.clone(),
+                    attention: agent_mods::slot_attention(
+                        content,
+                        &self.mod_ui,
+                        mod_id,
+                        SlotName::Panel,
+                    ),
                 })
             })
             .collect()
@@ -677,8 +821,14 @@ impl ThreadView {
                         let mod_id = page.mod_id.clone();
                         IconButton::new(("mod-panel-page", index), page.icon)
                             .icon_size(IconSize::Small)
+                            .when(page.attention.is_some(), |button| {
+                                button.icon_color(Color::Warning)
+                            })
                             .toggle_state(index == selected_index)
-                            .tooltip(Tooltip::text(page.name.clone()))
+                            .tooltip(Tooltip::text(match &page.attention {
+                                Some(attention) => format!("{} · {attention}", page.name),
+                                None => page.name.to_string(),
+                            }))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_mod_panel(Some(mod_id.clone()), false, cx);
                             }))
@@ -759,6 +909,7 @@ impl ThreadView {
                         .color(Color::Muted)
                         .truncate(),
                 )
+                .children(page.attention.clone().map(attention_badge))
                 .into_any_element();
         }
 
@@ -768,15 +919,29 @@ impl ThreadView {
                 .min_w_0()
                 .children(pages.iter().enumerate().map(|(index, page)| {
                     let mod_id = page.mod_id.clone();
-                    Button::new(("mod-panel-pick", index), page.name.clone())
-                        .style(ButtonStyle::Subtle)
-                        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                        .toggle_state(index == selected_index)
-                        .label_size(LabelSize::Small)
-                        .start_icon(Icon::new(page.icon).size(IconSize::XSmall))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_mod_panel(Some(mod_id.clone()), false, cx);
-                        }))
+                    h_flex()
+                        .gap_0p5()
+                        .child(
+                            Button::new(("mod-panel-pick", index), page.name.clone())
+                                .style(ButtonStyle::Subtle)
+                                .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                                .toggle_state(index == selected_index)
+                                .label_size(LabelSize::Small)
+                                .start_icon(Icon::new(page.icon).size(IconSize::XSmall))
+                                .when_some(page.attention.clone(), |button, attention| {
+                                    button.tooltip(Tooltip::text(attention))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_mod_panel(Some(mod_id.clone()), false, cx);
+                                })),
+                        )
+                        .when(page.attention.is_some(), |this| {
+                            this.child(
+                                Icon::new(IconName::Circle)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Warning),
+                            )
+                        })
                 }))
                 .into_any_element();
         }
@@ -784,7 +949,13 @@ impl ThreadView {
         let selected = &pages[selected_index.min(pages.len() - 1)];
         let entries = pages
             .iter()
-            .map(|page| (page.mod_id.clone(), page.name.clone()))
+            .map(|page| {
+                let name = match &page.attention {
+                    Some(attention) => SharedString::from(format!("{} · {attention}", page.name)),
+                    None => page.name.clone(),
+                };
+                (page.mod_id.clone(), name)
+            })
             .collect::<Vec<_>>();
         let selected_id = selected.mod_id.clone();
         let this = cx.entity().downgrade();

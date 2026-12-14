@@ -7690,6 +7690,110 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_mod_attention_reveals_the_panel_and_notifies_once(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let manifest = |value: serde_json::Value| {
+                agent_mods::ModManifest::parse(&value.to_string()).expect("valid mod")
+            };
+            agent_mods::AgentMods::set_for_tests(
+                vec![
+                    manifest(serde_json::json!({
+                        "id": "board", "name": "Board", "slots": ["panel"],
+                        "instructions": "x", "startup": {"panel": {"title": "Board"}}
+                    })),
+                    manifest(serde_json::json!({
+                        "id": "runs", "name": "Runs", "slots": ["panel"],
+                        "instructions": "x",
+                        "startup": {"panel": {"title": "Run", "items": [
+                            {"type": "question", "id": "q1", "text": "Sort by GP?",
+                             "options": [{"label": "Won't fix", "recommended": true}]}
+                        ]}}
+                    })),
+                ],
+                cx,
+            );
+        });
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        thread_view.update(cx, |view, cx| {
+            view.mod_ui.panel_mod = Some("board".into());
+            view.mod_ui.panel_collapsed = true;
+            cx.notify();
+        });
+        cx.deactivate_window();
+
+        let reveal = |cx: &mut VisualTestContext| {
+            thread_view.update_in(cx, |view, window, cx| {
+                let slots = view.mod_slots(cx);
+                view.reveal_mod_attention(&slots, window, cx);
+            });
+        };
+        reveal(cx);
+        thread_view.read_with(cx, |view, _| {
+            assert_eq!(view.mod_ui.panel_mod.as_deref(), Some("runs"));
+            assert!(!view.mod_ui.panel_collapsed);
+        });
+        let notifications = cx.delivered_system_notifications();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].body.as_ref(), "1 question");
+
+        thread_view.update(cx, |view, _| {
+            view.mod_ui.panel_mod = Some("board".into());
+        });
+        reveal(cx);
+        thread_view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.mod_ui.panel_mod.as_deref(),
+                Some("board"),
+                "the same attention doesn't pull the panel again"
+            );
+        });
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+    }
+
+    #[gpui::test]
+    async fn test_mod_commands_with_refresh_come_due_after_their_interval(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let manifest = agent_mods::ModManifest::parse(
+                &serde_json::json!({
+                    "id": "reviews", "name": "Reviews", "slots": ["panel"],
+                    "instructions": "x",
+                    "commands": {"refresh": {"run": ["true"], "refresh_seconds": 60}}
+                })
+                .to_string(),
+            )
+            .expect("valid mod");
+            agent_mods::AgentMods::set_for_tests(vec![manifest], cx);
+        });
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        thread_view.update(cx, |view, cx| {
+            view.note_mod_command_run("reviews", agent_mods::SlotName::Panel, "refresh", cx);
+        });
+
+        cx.executor().advance_clock(Duration::from_secs(59));
+        cx.run_until_parked();
+        thread_view.read_with(cx, |view, _| assert!(view.due_mod_refreshes().is_empty()));
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        thread_view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.due_mod_refreshes(),
+                [(
+                    "reviews".to_string(),
+                    agent_mods::SlotName::Panel,
+                    "refresh".to_string()
+                )]
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_queue_resumes_after_stop_and_new_message(cx: &mut TestAppContext) {
         init_test(cx);
 

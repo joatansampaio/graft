@@ -10,7 +10,8 @@ pub use mcp_server::{MCP_SERVER_FLAG, run_mcp_server_if_invoked};
 pub use project_slots::*;
 pub use slot_view::{
     ModEvent, ModInputs, ModUiState, SlotView, mock_code_review, mock_decision_inbox, mock_issue,
-    mock_release_checklist, mock_review_board, mock_work_items,
+    mock_release_checklist, mock_review_board, mock_work_items, pending_questions, slot_attention,
+    slot_view_key,
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -375,10 +376,16 @@ pub struct ModCommand {
     /// How long it may run before Graft stops it. Defaults to 60 seconds; at most 600.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
+    /// Runs the command again this many seconds after each run, with the same input, while the
+    /// conversation is on screen, so its data doesn't go stale. From 15 to 86400.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_seconds: Option<u64>,
 }
 
 pub const DEFAULT_COMMAND_TIMEOUT_SECONDS: u64 = 60;
 const MAX_COMMAND_TIMEOUT_SECONDS: u64 = 600;
+const MIN_REFRESH_SECONDS: u64 = 15;
+const MAX_REFRESH_SECONDS: u64 = 86_400;
 
 /// Content a mod shows in every conversation until the agent changes it. It's static: buttons in
 /// it send prompts that ask the agent for live data.
@@ -482,6 +489,15 @@ impl ModManifest {
                     .timeout_seconds
                     .is_none_or(|seconds| (1..=MAX_COMMAND_TIMEOUT_SECONDS).contains(&seconds)),
                 "mod {}'s command {name} needs a timeout from 1 to {MAX_COMMAND_TIMEOUT_SECONDS} seconds",
+                manifest.id
+            );
+            ensure!(
+                command
+                    .refresh_seconds
+                    .is_none_or(
+                        |seconds| (MIN_REFRESH_SECONDS..=MAX_REFRESH_SECONDS).contains(&seconds)
+                    ),
+                "mod {}'s command {name} can refresh every {MIN_REFRESH_SECONDS} to {MAX_REFRESH_SECONDS} seconds",
                 manifest.id
             );
         }
@@ -1313,6 +1329,99 @@ mod tests {
         ]}))
         .expect("content parses");
         assert!(question.validate().is_err());
+    }
+
+    #[test]
+    fn steps_card_groups_refreshes_and_attention() {
+        let content = |items: serde_json::Value| {
+            serde_json::from_value::<SlotContent>(json!({ "items": items }))
+                .expect("content parses")
+        };
+        content(json!([{"type": "steps", "steps": [
+            {"label": "Pick", "state": "done"},
+            {"label": "Analyze", "state": "current", "detail": "2 of 3 reviews"},
+            {"label": "Decide"}
+        ]}]))
+        .validate()
+        .expect("steps are valid");
+        assert!(
+            content(json!([{"type": "steps", "steps": []}]))
+                .validate()
+                .is_err()
+        );
+
+        let mut card = Card::default();
+        CardPatch {
+            id: "KR-716".into(),
+            group: Some("Commissions".into()),
+            pills: Some(vec![PillData {
+                label: "shares Ledger.cs".into(),
+                tone: Tone::Warning,
+                icon: None,
+            }]),
+            ..CardPatch::default()
+        }
+        .apply(&mut card);
+        assert_eq!(card.group.as_deref(), Some("Commissions"));
+        assert_eq!(card.pills.len(), 1);
+        assert!(
+            CardPatch {
+                id: "x".into(),
+                pills: Some(vec![PillData {
+                    label: "x".into(),
+                    tone: Tone::Muted,
+                    icon: Some("no_such_icon".into()),
+                }]),
+                ..CardPatch::default()
+            }
+            .validate()
+            .is_err()
+        );
+
+        let with_refresh = |seconds: u64| {
+            ModManifest::parse(
+                &json!({"id": "work", "name": "Work", "slots": ["panel"], "instructions": "x",
+                        "commands": {"refresh": {"run": ["true"], "refresh_seconds": seconds}}})
+                .to_string(),
+            )
+        };
+        assert!(with_refresh(60).is_ok());
+        assert!(with_refresh(5).is_err());
+        assert!(with_refresh(100_000).is_err());
+
+        let panel = content(json!([
+            {"type": "question", "id": "q1", "text": "Fix it?", "options": [{"label": "Yes"}]},
+            {"type": "group", "items": [
+                {"type": "question", "id": "q2", "text": "And this?"},
+                {"type": "question", "id": "q3", "text": "Done?", "answer": "Yes"}
+            ]}
+        ]));
+        let mut state = ModUiState::default();
+        assert_eq!(
+            slot_attention(&panel, &state, "runs", SlotName::Panel).as_deref(),
+            Some("2 questions")
+        );
+        state.apply(&ModEvent::Answer {
+            key: format!("{}/question#q1", slot_view_key("runs", SlotName::Panel)),
+            answer: "Yes".into(),
+            prompt: "Answer to question q1: Yes".into(),
+        });
+        assert_eq!(
+            slot_attention(&panel, &state, "runs", SlotName::Panel).as_deref(),
+            Some("1 question")
+        );
+        let ready = SlotContent {
+            attention: Some("Ready to commit".into()),
+            ..SlotContent::default()
+        };
+        assert_eq!(
+            slot_attention(&ready, &state, "runs", SlotName::Panel).as_deref(),
+            Some("Ready to commit")
+        );
+        assert_eq!(
+            slot_attention(&SlotContent::default(), &state, "runs", SlotName::Panel),
+            None
+        );
     }
 
     #[test]

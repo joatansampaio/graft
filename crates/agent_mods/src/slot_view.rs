@@ -1,9 +1,9 @@
 use crate::{
     Action, ActionStyle, Card, CardStatus, CardsBlock, ChecklistItem, FieldData, InputData, Layout,
     ListRow, MenuEntry, MenuEntryKind, OpenFile, PillData, QuestionData, SelectData, SelectStyle,
-    SlotContent, SlotItem, SlotName, Tab, TextStyle, Tone, cards_progress, expand_card_prompt,
-    expand_cards_prompt, expand_input_placeholders, expand_list_prompt, expand_row_prompt,
-    parse_icon, row_key,
+    SlotContent, SlotItem, SlotName, Step, StepState, Tab, TextStyle, Tone, cards_progress,
+    expand_card_prompt, expand_cards_prompt, expand_input_placeholders, expand_list_prompt,
+    expand_row_prompt, parse_icon, row_key,
 };
 use collections::{BTreeSet, HashMap};
 use component::{Component, ComponentScope, example_group_with_title, single_example};
@@ -653,6 +653,7 @@ impl SlotView {
                     Divider::horizontal().into_any_element()
                 }
             }
+            SlotItem::Steps { steps } => self.render_steps(steps, path),
             SlotItem::Group {
                 id,
                 title,
@@ -1022,6 +1023,70 @@ impl SlotView {
                         )
                     }),
             })
+            .into_any_element()
+    }
+
+    fn render_steps(&self, steps: &[Step], path: &str) -> AnyElement {
+        if self.is_band() {
+            let current = steps
+                .iter()
+                .position(|step| matches!(step.state, StepState::Current | StepState::Error))
+                .or_else(|| steps.iter().rposition(|step| step.state == StepState::Done));
+            let label = match current.and_then(|index| Some((index, steps.get(index)?))) {
+                Some((index, step)) => format!("{} {}/{}", step.label, index + 1, steps.len()),
+                None => format!("0/{}", steps.len()),
+            };
+            let entries = steps
+                .iter()
+                .map(|step| {
+                    let (icon, tone) = step_look(step.state);
+                    DropdownEntry {
+                        kind: MenuEntryKind::Entry,
+                        label: step.label.clone(),
+                        detail: step.detail.clone(),
+                        tone,
+                        icon: Some(icon),
+                        ..DropdownEntry::default()
+                    }
+                })
+                .collect();
+            return self.render_dropdown(path, label, Some(IconName::ListTodo), entries);
+        }
+        h_flex()
+            .gap_1()
+            .flex_wrap()
+            .children(steps.iter().enumerate().map(|(index, step)| {
+                let (icon, tone) = step_look(step.state);
+                h_flex()
+                    .id(self.element_id(&format!("{path}-step-{index}")))
+                    .gap_1()
+                    .when(index > 0, |this| {
+                        this.child(
+                            Icon::new(IconName::ChevronRight)
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                    })
+                    .child(
+                        Icon::new(icon)
+                            .size(IconSize::XSmall)
+                            .color(tone_color(tone)),
+                    )
+                    .child(
+                        Label::new(step.label.clone())
+                            .size(LabelSize::Small)
+                            .color(match step.state {
+                                StepState::Pending | StepState::Skipped => Color::Muted,
+                                _ => Color::Default,
+                            })
+                            .when(step.state == StepState::Current, |label| {
+                                label.weight(FontWeight::SEMIBOLD)
+                            }),
+                    )
+                    .when_some(step.detail.clone(), |this, detail| {
+                        this.tooltip(Tooltip::text(detail))
+                    })
+            }))
             .into_any_element()
     }
 
@@ -1884,15 +1949,36 @@ impl SlotView {
                     .color(Color::Muted),
                 )
             })
-            .children(block.cards.iter().map(|card| {
-                self.render_card(
-                    card,
-                    block.selectable,
-                    selected.contains(&card.id),
-                    &key,
-                    &path,
-                    cx,
-                )
+            .children(card_groups(&block.cards).into_iter().map(|(group, cards)| {
+                v_flex()
+                    .gap_1p5()
+                    .when_some(group, |this, group| {
+                        this.child(
+                            h_flex()
+                                .pt_1()
+                                .gap_1()
+                                .child(
+                                    Label::new(group.to_string())
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted),
+                                )
+                                .child(
+                                    Label::new(cards.len().to_string())
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted),
+                                ),
+                        )
+                    })
+                    .children(cards.into_iter().map(|card| {
+                        self.render_card(
+                            card,
+                            block.selectable,
+                            selected.contains(&card.id),
+                            &key,
+                            &path,
+                            cx,
+                        )
+                    }))
             }))
             .into_any_element()
     }
@@ -1971,6 +2057,14 @@ impl SlotView {
                         this.child(render_status(status, cx))
                     }),
             )
+            .when(!card.pills.is_empty(), |this| {
+                this.child(
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .children(card.pills.iter().map(|pill| render_pill(pill, cx))),
+                )
+            })
             .when_some(card.subtitle.clone(), |this, subtitle| {
                 this.child(
                     Label::new(subtitle)
@@ -2045,6 +2139,75 @@ impl RenderOnce for SlotView {
                 .children(items)
                 .into_any_element(),
         }
+    }
+}
+
+fn step_look(state: StepState) -> (IconName, Tone) {
+    match state {
+        StepState::Pending => (IconName::Circle, Tone::Muted),
+        StepState::Current => (IconName::ArrowRight, Tone::Accent),
+        StepState::Done => (IconName::Check, Tone::Success),
+        StepState::Error => (IconName::XCircle, Tone::Error),
+        StepState::Skipped => (IconName::Dash, Tone::Muted),
+    }
+}
+
+/// Cards in groups, in the order each group first appears; cards without a group come first.
+fn card_groups(cards: &[Card]) -> Vec<(Option<&str>, Vec<&Card>)> {
+    let mut groups: Vec<(Option<&str>, Vec<&Card>)> = Vec::new();
+    for card in cards {
+        let group = card.group.as_deref();
+        match groups.iter_mut().find(|(name, _)| *name == group) {
+            Some((_, members)) => members.push(card),
+            None => groups.push((group, vec![card])),
+        }
+    }
+    groups.sort_by_key(|(group, _)| group.is_some());
+    groups
+}
+
+/// How many questions in `content` the user hasn't answered yet, in the agent's content or in
+/// this conversation.
+pub fn pending_questions(
+    content: &SlotContent,
+    state: &ModUiState,
+    mod_id: &str,
+    slot: SlotName,
+) -> usize {
+    let slot_key = slot_view_key(mod_id, slot);
+    let mut pending = 0;
+    collect_form_items(&content.items, &mut |item| {
+        if let SlotItem::Question(question) = item
+            && question.answer.is_none()
+            && state
+                .answer(&question_key(&slot_key, &question.id))
+                .is_none()
+        {
+            pending += 1;
+        }
+    });
+    pending
+}
+
+/// The key a host gives the [`SlotView`] of a mod's slot.
+pub fn slot_view_key(mod_id: &str, slot: SlotName) -> String {
+    format!("mod:{mod_id}:{}", slot.label())
+}
+
+/// What a slot says needs the user: its `attention`, or its unanswered questions.
+pub fn slot_attention(
+    content: &SlotContent,
+    state: &ModUiState,
+    mod_id: &str,
+    slot: SlotName,
+) -> Option<String> {
+    if let Some(attention) = &content.attention {
+        return Some(attention.clone());
+    }
+    match pending_questions(content, state, mod_id, slot) {
+        0 => None,
+        1 => Some("1 question".to_string()),
+        count => Some(format!("{count} questions")),
     }
 }
 
@@ -2352,7 +2515,8 @@ pub fn mock_review_board() -> SlotContent {
                  "status": {"label": "Running", "tone": "accent"}, "progress": 0.6,
                  "body": "Reading the migration tests.",
                  "fields": [{"label": "Agent", "value": "reviewer-2"}]},
-                {"id": "r-44", "title": "R-44 Batch dropdown",
+                {"id": "r-44", "title": "R-44 Batch dropdown", "group": "Imports",
+                 "pills": [{"label": "shares ImportMap.cs", "tone": "warning"}],
                  "status": {"label": "Running", "tone": "accent"}, "progress": 0.2,
                  "fields": [{"label": "Agent", "value": "reviewer-3"}]},
                 {"id": "r-45", "title": "R-45 Slow preview",
@@ -2370,7 +2534,15 @@ pub fn mock_decision_inbox() -> SlotContent {
     mock(serde_json::json!({
         "title": "Run: commission reviews",
         "icon": "sparkle",
+        "attention": "1 question",
         "items": [
+            {"type": "steps", "steps": [
+                {"label": "Pick", "state": "done"},
+                {"label": "Analyze", "state": "done"},
+                {"label": "Decide", "state": "current"},
+                {"label": "Fix"},
+                {"label": "Commit"}
+            ]},
             {"type": "question", "id": "kr714-1", "title": "KR-714 #1 · My Commissions sort",
              "text": "Top table sorts by Commission; the reviewer reads the spec as GP. Admin's first level also sorts by Commission.",
              "options": [
@@ -2547,6 +2719,46 @@ impl Component for ModSlotPreview {
                 ],
             ))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_cards_in_order_of_first_appearance() {
+        let card = |id: &str, group: Option<&str>| Card {
+            id: id.into(),
+            group: group.map(str::to_string),
+            ..Card::default()
+        };
+        let cards = [
+            card("a", Some("Commissions")),
+            card("b", None),
+            card("c", Some("Import")),
+            card("d", Some("Commissions")),
+        ];
+        let groups = card_groups(&cards)
+            .into_iter()
+            .map(|(group, cards)| {
+                (
+                    group,
+                    cards
+                        .iter()
+                        .map(|card| card.id.as_str())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            groups,
+            [
+                (None, vec!["b"]),
+                (Some("Commissions"), vec!["a", "d"]),
+                (Some("Import"), vec!["c"]),
+            ]
+        );
     }
 }
 

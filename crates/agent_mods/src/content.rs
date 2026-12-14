@@ -31,6 +31,11 @@ pub struct SlotContent {
     /// Buttons for the whole slot: at the end of the band, or in the side panel's header.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Action>,
+    /// Says the slot needs the user, such as `Ready to commit`. Graft badges the mod in the side
+    /// panel, opens the panel on it, and notifies the user when Graft isn't focused. Unanswered
+    /// questions count on their own; clear this once the user has acted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<String>,
     /// The components to show, in order.
     #[serde(default)]
     pub items: Vec<SlotItem>,
@@ -87,6 +92,9 @@ pub enum SlotItem {
     },
     /// A thin separator.
     Divider,
+    /// Stages of a process, such as Pick, Analyze, Decide, Fix, Commit and Re-review, with
+    /// each one's state.
+    Steps { steps: Vec<Step> },
     /// Items kept together under an optional title. With `collapsible`, the user can fold it.
     Group {
         /// Keeps the folded state stable while the content is updated.
@@ -188,6 +196,28 @@ pub struct InputData {
     /// Lets the text span several lines.
     #[serde(default)]
     pub multiline: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StepState {
+    #[default]
+    Pending,
+    Current,
+    Done,
+    /// Failed or blocked.
+    Error,
+    Skipped,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Step {
+    pub label: String,
+    #[serde(default)]
+    pub state: StepState,
+    /// Shown when the pointer rests on the step, such as `2 of 3 reviews`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -585,6 +615,13 @@ pub struct Card {
     /// Actions for this card only. Use `{{card.*}}` placeholders in their prompts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Action>,
+    /// Cards with the same group are drawn together under it, such as the area or files they
+    /// touch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Small labels next to the title, such as `shares Ledger.cs` or `same as KR-713 #2`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pills: Vec<PillData>,
 }
 
 /// Changes to one card. Fields left out keep their current value. A new card without a `title`
@@ -610,6 +647,10 @@ pub struct CardPatch {
     pub fields: Option<Vec<FieldData>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actions: Option<Vec<Action>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pills: Option<Vec<PillData>>,
 }
 
 impl CardPatch {
@@ -641,6 +682,12 @@ impl CardPatch {
         if let Some(actions) = &self.actions {
             card.actions = actions.clone();
         }
+        if let Some(group) = &self.group {
+            card.group = Some(group.clone());
+        }
+        if let Some(pills) = &self.pills {
+            card.pills = pills.clone();
+        }
     }
 
     pub fn to_card(&self) -> Card {
@@ -667,6 +714,7 @@ impl SlotContent {
         validator.optional_text("subtitle", self.subtitle.as_deref(), MAX_LABEL_CHARS)?;
         validator.optional_url(self.url.as_deref())?;
         validator.optional_icon(self.icon.as_deref())?;
+        validator.optional_text("attention", self.attention.as_deref(), MAX_LABEL_CHARS)?;
         for action in &self.actions {
             validator.action(action)?;
         }
@@ -785,6 +833,14 @@ impl Validator {
                 self.optional_text("progress label", label.as_deref(), MAX_LABEL_CHARS)?;
             }
             SlotItem::Divider => {}
+            SlotItem::Steps { steps } => {
+                ensure!(!steps.is_empty(), "steps need at least one step");
+                for step in steps {
+                    self.count()?;
+                    text_limit("step label", &step.label, MAX_LABEL_CHARS)?;
+                    self.optional_text("step detail", step.detail.as_deref(), MAX_LABEL_CHARS)?;
+                }
+            }
             SlotItem::Group {
                 id, title, items, ..
             } => {
@@ -1137,6 +1193,10 @@ impl Validator {
             validate_fraction(progress)?;
         }
         self.optional_text("card body", card.body.as_deref(), MAX_TEXT_CHARS)?;
+        self.optional_text("card group", card.group.as_deref(), MAX_LABEL_CHARS)?;
+        for pill in &card.pills {
+            self.pill(pill)?;
+        }
         for field in &card.fields {
             self.field(field)?;
         }
@@ -1195,7 +1255,11 @@ impl CardPatch {
             validate_fraction(progress)?;
         }
         validator.optional_text("card body", self.body.as_deref(), MAX_TEXT_CHARS)?;
+        validator.optional_text("card group", self.group.as_deref(), MAX_LABEL_CHARS)?;
         let mut validator = validator;
+        for pill in self.pills.iter().flatten() {
+            validator.pill(pill)?;
+        }
         for field in self.fields.iter().flatten() {
             validator.field(field)?;
         }

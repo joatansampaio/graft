@@ -14582,6 +14582,7 @@ impl Render for ThreadView {
             });
         self.run_mod_startup_commands(window, cx);
         let mod_slots = self.mod_slots(cx);
+        self.reveal_mod_attention(&mod_slots, window, cx);
         let mod_panel = self.render_mod_panel(&mod_slots, cx);
 
         let thread = v_flex()
