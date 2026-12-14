@@ -122,10 +122,22 @@ pub enum SlotItem {
         icon: Option<String>,
         entries: Vec<MenuEntry>,
     },
-    /// Rows such as issues or files. In the band it's a dropdown labelled with `title`.
+    /// Rows such as issues or files. In the band it's a dropdown labelled with `title`. With
+    /// `selectable`, the user ticks rows and the list's `actions` apply to the ticked ones.
     List {
+        /// Keeps the ticked rows stable while the content is updated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        /// Lets the user tick rows, so the list's actions apply to the ticked ones only.
+        #[serde(default)]
+        selectable: bool,
+        /// Actions for all rows (or the ticked ones), such as "Address selected". Use the
+        /// `{{rows}}`, `{{selected}}`, `{{selected_ids}}`, `{{count}}` and `{{selected_count}}`
+        /// placeholders in their prompts.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        actions: Vec<Action>,
         rows: Vec<ListRow>,
         /// Shown when there are no rows.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,6 +161,138 @@ pub enum SlotItem {
     /// Update single cards with update_mod_cards instead of resending the slot, including from
     /// subagents working on one card each.
     Cards(CardsBlock),
+    /// A text box the user types in. Buttons in the same slot read what's typed with the
+    /// `{{input.<id>}}` placeholder.
+    Input(InputData),
+    /// Options the user picks from, as buttons or a dropdown. Buttons in the same slot read the
+    /// picked values with the `{{input.<id>}}` placeholder (comma-separated when `multiple`).
+    Select(SelectData),
+    /// A question for the user, with options as buttons and a box for any other answer. The
+    /// answer is sent to the agent as a message, queued if the agent is busy, so the agent can
+    /// keep working while it waits.
+    Question(QuestionData),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct InputData {
+    /// Names the box for `{{input.<id>}}`. Unique among the slot's inputs and selects.
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    /// Text the box starts with, such as a proposed commit message. Sending a different value
+    /// later replaces what the user typed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Lets the text span several lines.
+    #[serde(default)]
+    pub multiline: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectStyle {
+    /// A row of toggle buttons, for a few short options.
+    #[default]
+    Buttons,
+    /// A dropdown, for many or long options.
+    Dropdown,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SelectOption {
+    /// What `{{input.<id>}}` gives for this option. Defaults to the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub label: String,
+    /// Secondary text, shown in dropdowns and tooltips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl SelectOption {
+    pub fn value(&self) -> &str {
+        self.value.as_deref().unwrap_or(&self.label)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SelectData {
+    /// Names the select for `{{input.<id>}}`. Unique among the slot's inputs and selects.
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub options: Vec<SelectOption>,
+    /// Lets the user pick several options.
+    #[serde(default)]
+    pub multiple: bool,
+    /// Values picked at first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<String>,
+    #[serde(default)]
+    pub style: SelectStyle,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct QuestionOption {
+    pub label: String,
+    /// A short note under the options when the pointer rests on this one, such as its
+    /// consequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Marks the option you recommend; it's drawn as the main button.
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct QuestionData {
+    /// Names the question in the answer message. Use a new id for every new question.
+    pub id: String,
+    /// What the question is about, such as `KR-714 #1 · My Commissions sort`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The question, with the context the user needs to answer it.
+    pub text: String,
+    /// Answers the user can pick with one click. Put the recommended one first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<QuestionOption>,
+    /// Shows a box for an answer in the user's own words.
+    #[serde(default = "default_true")]
+    pub allow_text: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    /// The message the answer is sent as. Defaults to
+    /// `Answer to question <id> (<title>): <answer>`. Can use `{{answer}}`, `{{question.id}}`
+    /// and `{{question.title}}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// The answer, once you have it. An answered question shows it instead of the options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl QuestionData {
+    /// The message that sends `answer` to the agent.
+    pub fn answer_prompt(&self, answer: &str) -> String {
+        match &self.prompt {
+            Some(prompt) => fill_placeholders(prompt, |name| match name {
+                "answer" => Some(answer.to_string()),
+                "question.id" => Some(self.id.clone()),
+                "question.title" => Some(self.title.clone().unwrap_or_default()),
+                _ => None,
+            }),
+            None => match &self.title {
+                Some(title) => format!("Answer to question {} ({title}): {answer}", self.id),
+                None => format!("Answer to question {}: {answer}", self.id),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -227,7 +371,9 @@ pub struct PillData {
 /// `{{card.id}}`, `{{card.title}}`, `{{card.status}}` and `{{card.url}}`; on a list row's action
 /// `{{row.id}}`, `{{row.title}}` and `{{row.url}}`; on a cards block's action `{{cards}}` (a line
 /// per card), `{{selected}}` (a line per selected card, or every card when none is selected),
-/// `{{selected_ids}}` (comma-separated), `{{count}}` and `{{selected_count}}`.
+/// `{{selected_ids}}` (comma-separated), `{{count}}` and `{{selected_count}}`, and the same on a
+/// selectable list's action, plus `{{rows}}`. Anywhere in a slot, `{{input.<id>}}` gives what the
+/// user typed in that input or picked in that select.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Action {
     pub label: String,
@@ -531,6 +677,8 @@ impl SlotContent {
 struct Validator {
     nodes: usize,
     cards_ids: HashSet<String>,
+    form_ids: HashSet<String>,
+    question_ids: HashSet<String>,
     commands: BTreeSet<String>,
 }
 
@@ -622,10 +770,17 @@ impl Validator {
                 }
             }
             SlotItem::List {
+                id,
                 title,
+                selectable: _,
+                actions,
                 rows,
                 empty_text,
             } => {
+                self.optional_id(id.as_deref())?;
+                for action in actions {
+                    self.action(action)?;
+                }
                 self.optional_text("list title", title.as_deref(), MAX_LABEL_CHARS)?;
                 self.optional_text("list empty text", empty_text.as_deref(), MAX_LABEL_CHARS)?;
                 for row in rows {
@@ -669,7 +824,105 @@ impl Validator {
                 }
             }
             SlotItem::Cards(block) => self.cards_block(block)?,
+            SlotItem::Input(input) => {
+                self.form_id(&input.id)?;
+                self.optional_text("input label", input.label.as_deref(), MAX_LABEL_CHARS)?;
+                self.optional_text(
+                    "input placeholder",
+                    input.placeholder.as_deref(),
+                    MAX_LABEL_CHARS,
+                )?;
+                self.optional_text("input value", input.value.as_deref(), MAX_TEXT_CHARS)?;
+            }
+            SlotItem::Select(select) => {
+                self.form_id(&select.id)?;
+                self.optional_text("select label", select.label.as_deref(), MAX_LABEL_CHARS)?;
+                ensure!(
+                    !select.options.is_empty(),
+                    "select {:?} needs at least one option",
+                    select.id
+                );
+                let mut values = HashSet::default();
+                for option in &select.options {
+                    self.count()?;
+                    text_limit("select option", &option.label, MAX_LABEL_CHARS)?;
+                    self.optional_text("option value", option.value.as_deref(), MAX_LABEL_CHARS)?;
+                    self.optional_text("option detail", option.detail.as_deref(), MAX_LABEL_CHARS)?;
+                    ensure!(
+                        values.insert(option.value()),
+                        "two options of select {:?} have the value {:?}",
+                        select.id,
+                        option.value()
+                    );
+                }
+                ensure!(
+                    select.multiple || select.selected.len() <= 1,
+                    "select {:?} picks several values but isn't `multiple`",
+                    select.id
+                );
+                for value in &select.selected {
+                    ensure!(
+                        values.contains(value.as_str()),
+                        "select {:?} picks {value:?}, which isn't one of its options",
+                        select.id
+                    );
+                }
+            }
+            SlotItem::Question(question) => {
+                validate_id(&question.id)?;
+                ensure!(
+                    self.question_ids.insert(question.id.clone()),
+                    "two questions use the id {:?}",
+                    question.id
+                );
+                self.optional_text("question title", question.title.as_deref(), MAX_LABEL_CHARS)?;
+                ensure!(
+                    !question.text.trim().is_empty(),
+                    "question {:?} has no text",
+                    question.id
+                );
+                text_limit("question text", &question.text, MAX_TEXT_CHARS)?;
+                ensure!(
+                    !question.options.is_empty() || question.allow_text,
+                    "question {:?} has no options and no text box, so it can't be answered",
+                    question.id
+                );
+                for option in &question.options {
+                    self.count()?;
+                    ensure!(
+                        !option.label.trim().is_empty(),
+                        "an option of question {:?} has no label",
+                        question.id
+                    );
+                    text_limit("question option", &option.label, MAX_LABEL_CHARS)?;
+                    self.optional_text("option detail", option.detail.as_deref(), MAX_LABEL_CHARS)?;
+                }
+                self.optional_text(
+                    "question placeholder",
+                    question.placeholder.as_deref(),
+                    MAX_LABEL_CHARS,
+                )?;
+                self.optional_text(
+                    "question prompt",
+                    question.prompt.as_deref(),
+                    MAX_PROMPT_CHARS,
+                )?;
+                self.optional_text(
+                    "question answer",
+                    question.answer.as_deref(),
+                    MAX_TEXT_CHARS,
+                )?;
+            }
         }
+        Ok(())
+    }
+
+    fn form_id(&mut self, id: &str) -> Result<()> {
+        validate_id(id)?;
+        ensure!(
+            self.form_ids.insert(id.to_string()),
+            "two inputs or selects use the id {id:?}"
+        );
         Ok(())
     }
 
@@ -1003,6 +1256,57 @@ pub fn expand_row_prompt(prompt: &str, row: &ListRow) -> String {
         "row.url" => Some(row.url.clone().unwrap_or_default()),
         _ => None,
     })
+}
+
+/// Fills `{{input.<id>}}` placeholders with what the user typed or picked.
+pub fn expand_input_placeholders(
+    prompt: &str,
+    value_for: impl Fn(&str) -> Option<String>,
+) -> String {
+    fill_placeholders(prompt, |name| value_for(name.strip_prefix("input.")?))
+}
+
+fn row_line(row: &ListRow) -> String {
+    match &row.id {
+        Some(id) if *id != row.title => format!("- {} ({id})", row.title),
+        _ => format!("- {}", row.title),
+    }
+}
+
+/// Fills a list action's prompt. When no existing row is ticked, `{{selected}}` means every row.
+pub fn expand_list_prompt(prompt: &str, rows: &[ListRow], selected: &BTreeSet<String>) -> String {
+    let mut chosen = rows
+        .iter()
+        .filter(|row| selected.contains(&row_key(row)))
+        .collect::<Vec<_>>();
+    if chosen.is_empty() {
+        chosen = rows.iter().collect();
+    }
+    fill_placeholders(prompt, |name| match name {
+        "rows" => Some(rows.iter().map(row_line).collect::<Vec<_>>().join("\n")),
+        "selected" => Some(
+            chosen
+                .iter()
+                .map(|row| row_line(row))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        "selected_ids" => Some(
+            chosen
+                .iter()
+                .map(|row| row_key(row))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        "count" => Some(rows.len().to_string()),
+        "selected_count" => Some(chosen.len().to_string()),
+        _ => None,
+    })
+}
+
+/// What identifies a row when the user ticks it: its id, or its title when it has none.
+pub fn row_key(row: &ListRow) -> String {
+    row.id.clone().unwrap_or_else(|| row.title.clone())
 }
 
 /// Fills a cards block action's prompt. When no existing card is selected, `{{selected}}` means

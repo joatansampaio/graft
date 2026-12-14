@@ -115,8 +115,9 @@ same placeholders as prompts:
 ```
 
 A prompt is sent as the user's next message, so it comes
-back to you as a request; write it as the user would ("Retry the review of R-45."). If the user is
-typing, the prompt is added to their draft instead. Styles: `default`, `primary` (the main
+back to you as a request; write it as the user would ("Retry the review of R-45."). If you're
+busy, it waits in the queue for your turn to end. If the user is typing, the prompt is added to
+their draft instead. Styles: `default`, `primary` (the main
 action), `subtle` (borderless), `danger` (destructive).
 
 Placeholders that Graft fills in when the user clicks:
@@ -126,6 +127,10 @@ Placeholders that Graft fills in when the user clicks:
 - on a cards block's actions: `{{cards}}` (a line per card: `- title (id): status`),
   `{{selected}}` (the same for the ticked cards, or every card when none is ticked),
   `{{selected_ids}}` (comma-separated), `{{count}}`, `{{selected_count}}`
+- on a selectable list's actions: the same as a cards block, with `{{rows}}` instead of
+  `{{cards}}`; a row's id is its `id`, or its title when it has none
+- anywhere in the slot: `{{input.<id>}}`, what the user typed in that input or picked in that
+  select (see "Forms")
 
 ### Group
 
@@ -238,6 +243,90 @@ Prefer a `menu` when a row has several things to do; it keeps the row clean:
            {"label": "Resolve", "icon": "check", "command": "resolve", "input": "{{row.id}}"}
          ]}
       ]}
+    ]
+  }
+}
+```
+
+With `selectable`, each row gets a checkbox and the list's own `actions` work on the ticked rows.
+Give the list an `id` so the ticks survive your updates. Use it for "pick some of these, then act
+on them":
+
+```json
+{
+  "mod_id": "my-mod",
+  "slot": "panel",
+  "content": {
+    "items": [
+      {"type": "list", "id": "reviews", "title": "Unresolved reviews", "selectable": true,
+       "actions": [
+         {"label": "Address selected", "style": "primary",
+          "prompt": "Address these reviews together:\n{{selected}}"}
+       ],
+       "rows": [
+         {"id": "KR-715", "title": "KR-715", "subtitle": "NMO-2825 · 4 items", "pills": [{"label": "Medium", "tone": "error"}]},
+         {"id": "KR-714", "title": "KR-714", "subtitle": "NMO-2826 · 2 items", "pills": [{"label": "Low", "tone": "muted"}]}
+       ]}
+    ]
+  }
+}
+```
+
+### Forms: input and select
+
+An `input` is a text box; a `select` lets the user pick options, as a row of toggle buttons
+(`style: buttons`, the default) or a dropdown (`style: dropdown`), one at a time or several with
+`multiple`. Buttons in the same slot read them with `{{input.<id>}}` (several picked values are
+comma-separated). Ids must be unique among a slot's inputs and selects. An input's `value` is its
+starting text, such as a proposed commit message; sending a different `value` later replaces what
+the user typed, so leave it unchanged to keep their edits.
+
+```json
+{
+  "mod_id": "my-mod",
+  "slot": "panel",
+  "content": {
+    "items": [
+      {"type": "input", "id": "msg_2825", "label": "NMO-2825 commit message",
+       "value": "kr: collapse single-bracket tiered rules"},
+      {"type": "select", "id": "push", "label": "After committing",
+       "options": [{"value": "push", "label": "Push"}, {"value": "keep", "label": "Keep local"}],
+       "selected": ["push"]},
+      {"type": "select", "id": "reviews", "label": "Reviews", "style": "dropdown", "multiple": true,
+       "options": [{"label": "KR-713"}, {"label": "KR-714"}, {"label": "KR-715"}]},
+      {"type": "button", "label": "Commit", "style": "primary",
+       "prompt": "Commit NMO-2825 with the message \"{{input.msg_2825}}\", then {{input.push}}."}
+    ]
+  }
+}
+```
+
+### Question
+
+Ask the user something without stopping your work. A `question` shows the text, its `options` as
+buttons (mark the one you recommend with `recommended` and put it first) and, unless
+`allow_text` is false, a box for any other answer. When the user answers, Graft sends you a message
+`Answer to question <id> (<title>): <answer>` (change it with `prompt`, using `{{answer}}`,
+`{{question.id}}` and `{{question.title}}`). If you're busy, the message waits in the queue and
+reaches you when your current turn ends, so keep working on what doesn't depend on it.
+
+Use a new `id` for every question. Once you have the answer, set the question's `answer` (or
+remove it) when you next update the slot. Collect questions from your subagents and ask them here
+yourself; subagents shouldn't ask the user directly.
+
+```json
+{
+  "mod_id": "my-mod",
+  "slot": "panel",
+  "content": {
+    "title": "Needs you",
+    "items": [
+      {"type": "question", "id": "kr714-1", "title": "KR-714 #1 · My Commissions sort",
+       "text": "The top table sorts by Commission; the reviewer reads the spec as GP. The admin's first level also sorts by Commission.",
+       "options": [
+         {"label": "Won't fix", "recommended": true, "detail": "Keeps both tables consistent"},
+         {"label": "Fix: sort by GP"}
+       ]}
     ]
   }
 }

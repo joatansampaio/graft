@@ -7,8 +7,8 @@ pub use commands::*;
 pub use content::*;
 pub use mcp_server::{MCP_SERVER_FLAG, run_mcp_server_if_invoked};
 pub use slot_view::{
-    ModEvent, ModUiState, SlotView, mock_code_review, mock_issue, mock_release_checklist,
-    mock_review_board, mock_work_items,
+    ModEvent, ModInputs, ModUiState, SlotView, mock_code_review, mock_decision_inbox, mock_issue,
+    mock_release_checklist, mock_review_board, mock_work_items,
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -724,6 +724,7 @@ mod tests {
             mock_release_checklist(),
             mock_review_board(),
             mock_work_items(),
+            mock_decision_inbox(),
         ] {
             content.validate().expect("mock content should be valid");
         }
@@ -1077,6 +1078,104 @@ mod tests {
             content: None,
         });
         assert!(slots.is_empty());
+    }
+
+    #[test]
+    fn forms_and_questions_are_checked() {
+        let content = |items: serde_json::Value| {
+            serde_json::from_value::<SlotContent>(json!({ "items": items }))
+                .expect("content parses")
+        };
+        let valid = content(json!([
+            {"type": "input", "id": "message"},
+            {"type": "select", "id": "after", "multiple": true,
+             "options": [{"value": "push", "label": "Push"}, {"label": "Tag"}],
+             "selected": ["push", "Tag"]},
+            {"type": "question", "id": "q1", "text": "Fix it?", "options": [{"label": "Yes"}]},
+            {"type": "question", "id": "q2", "text": "Anything else?"}
+        ]));
+        valid.validate().expect("forms are valid");
+
+        for bad in [
+            json!([{"type": "input", "id": "x"}, {"type": "select", "id": "x", "options": [{"label": "A"}]}]),
+            json!([{"type": "select", "id": "s", "options": []}]),
+            json!([{"type": "select", "id": "s", "options": [{"label": "A"}], "selected": ["B"]}]),
+            json!([{"type": "select", "id": "s", "options": [{"label": "A"}, {"label": "B"}], "selected": ["A", "B"]}]),
+            json!([{"type": "select", "id": "s", "options": [{"label": "A"}, {"value": "A", "label": "Other"}]}]),
+            json!([{"type": "question", "id": "q", "text": "Pick", "allow_text": false}]),
+            json!([{"type": "question", "id": "q", "text": " ", "options": [{"label": "A"}]}]),
+            json!([{"type": "question", "id": "q", "text": "A?"}, {"type": "question", "id": "q", "text": "B?"}]),
+            json!([{"type": "list", "selectable": true, "rows": [],
+                    "actions": [{"label": "Go", "url": "file:///etc"}]}]),
+        ] {
+            assert!(content(bad.clone()).validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn fills_list_input_and_answer_placeholders() {
+        let rows = vec![
+            ListRow {
+                id: Some("KR-715".into()),
+                title: "KR-715".into(),
+                ..ListRow::default()
+            },
+            ListRow {
+                id: Some("KR-714".into()),
+                title: "Sort order".into(),
+                ..ListRow::default()
+            },
+        ];
+        assert_eq!(
+            expand_list_prompt("{{count}}: {{selected_ids}}", &rows, &BTreeSet::default()),
+            "2: KR-715, KR-714"
+        );
+        let ticked = BTreeSet::from_iter(["KR-714".to_string(), "gone".to_string()]);
+        assert_eq!(
+            expand_list_prompt("{{selected_count}}\n{{selected}}\n{{rows}}", &rows, &ticked),
+            "1\n- Sort order (KR-714)\n- KR-715\n- Sort order (KR-714)"
+        );
+
+        let filled = expand_input_placeholders(
+            "Commit \"{{input.message}}\" then {{input.after}} {{input.missing}} {{card.id}}",
+            |id| match id {
+                "message" => Some("fix: sort".into()),
+                "after" => Some("push".into()),
+                _ => None,
+            },
+        );
+        assert_eq!(
+            filled,
+            "Commit \"fix: sort\" then push {{input.missing}} {{card.id}}"
+        );
+
+        let mut question = QuestionData {
+            id: "q1".into(),
+            title: Some("KR-714 #1".into()),
+            text: "Sort by GP?".into(),
+            ..QuestionData::default()
+        };
+        assert_eq!(
+            question.answer_prompt("Won't fix"),
+            "Answer to question q1 (KR-714 #1): Won't fix"
+        );
+        question.prompt = Some("{{question.id}} -> {{answer}}".into());
+        assert_eq!(question.answer_prompt("{{answer}}"), "q1 -> {{answer}}");
+    }
+
+    #[test]
+    fn remembers_answers_and_picks() {
+        let mut state = ModUiState::default();
+        state.apply(&ModEvent::Answer {
+            key: "mod:runs:panel/question#q1".into(),
+            answer: "Won't fix".into(),
+            prompt: "Answer to question q1: Won't fix".into(),
+        });
+        assert_eq!(
+            state.answer("mod:runs:panel/question#q1"),
+            Some("Won't fix")
+        );
+        assert_eq!(state.answer("mod:runs:panel/question#q2"), None);
     }
 
     #[test]

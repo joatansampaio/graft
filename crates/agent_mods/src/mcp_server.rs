@@ -161,7 +161,9 @@ impl Server {
              right for richer content. Components: text, heading, field, pill, stat, link, \
              button, progress, divider, group (foldable), tabs (switch instantly), menu \
              (dropdown), list, table, checklist and cards (pieces of work with status, \
-             progress and their own actions, plus actions for all of them).\n\n\
+             progress and their own actions, plus actions for all of them), input and select \
+             (forms that buttons read with {{input.<id>}}) and question (asks the user without \
+             stopping you; the answer comes back as a queued message).\n\n\
              Tools: set_mod_slot replaces a slot's content (content null clears it). \
              update_mod_cards adds, changes or removes single cards without resending the \
              slot; subagents can call it too, so give each one the mod_id, slot, cards_id and \

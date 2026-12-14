@@ -1,17 +1,23 @@
 use crate::{
-    Action, ActionStyle, Card, CardStatus, CardsBlock, ChecklistItem, FieldData, Layout, ListRow,
-    MenuEntry, MenuEntryKind, PillData, SlotContent, SlotItem, SlotName, Tab, TextStyle, Tone,
-    cards_progress, expand_card_prompt, expand_cards_prompt, expand_row_prompt, parse_icon,
+    Action, ActionStyle, Card, CardStatus, CardsBlock, ChecklistItem, FieldData, InputData, Layout,
+    ListRow, MenuEntry, MenuEntryKind, PillData, QuestionData, SelectData, SelectStyle,
+    SlotContent, SlotItem, SlotName, Tab, TextStyle, Tone, cards_progress, expand_card_prompt,
+    expand_cards_prompt, expand_input_placeholders, expand_list_prompt, expand_row_prompt,
+    parse_icon, row_key,
 };
 use collections::{BTreeSet, HashMap};
 use component::{Component, ComponentScope, example_group_with_title, single_example};
-use gpui::{AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, SharedString, Window, px};
+use gpui::{
+    AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, FontWeight, Hsla,
+    SharedString, Window, px,
+};
 use std::rc::Rc;
 use ui::{
     Button, ButtonLike, ButtonStyle, Checkbox, Chip, Color, ContextMenu, ContextMenuItem,
     Disclosure, Divider, Icon, IconName, IconSize, Label, LabelSize, PopoverMenu, ProgressBar,
     TintColor, ToggleState, Tooltip, prelude::*,
 };
+use ui_input::InputField;
 
 /// Something the user did in a slot. Graft handles `Prompt` and `OpenUrl`; the rest only change
 /// how the slot looks, and go to [`ModUiState::apply`].
@@ -40,6 +46,17 @@ pub enum ModEvent {
         key: String,
         card_ids: Vec<String>,
     },
+    SetSelect {
+        key: String,
+        values: Vec<String>,
+    },
+    /// The user answered a question. `prompt` is the message that carries the answer to the
+    /// agent; it should reach the agent even while it's busy, without touching the user's draft.
+    Answer {
+        key: String,
+        answer: String,
+        prompt: String,
+    },
 }
 
 /// How the user has arranged a conversation's slots: selected tabs, folded groups, ticked cards,
@@ -50,6 +67,8 @@ pub struct ModUiState {
     selected_tabs: HashMap<String, usize>,
     collapsed: HashMap<String, bool>,
     selected_cards: HashMap<String, BTreeSet<String>>,
+    selects: HashMap<String, Vec<String>>,
+    answers: HashMap<String, String>,
     pub panel_collapsed: bool,
     pub panel_mod: Option<String>,
 }
@@ -74,7 +93,39 @@ impl ModUiState {
                 self.selected_cards
                     .insert(key.clone(), card_ids.iter().cloned().collect());
             }
+            ModEvent::SetSelect { key, values } => {
+                self.selects.insert(key.clone(), values.clone());
+            }
+            ModEvent::Answer { key, answer, .. } => {
+                self.answers.insert(key.clone(), answer.clone());
+            }
         }
+    }
+
+    /// The answer the user gave to the question with this key in this conversation, if any.
+    pub fn answer(&self, key: &str) -> Option<&str> {
+        self.answers.get(key).map(String::as_str)
+    }
+
+    fn select_values(&self, key: &str, select: &SelectData) -> Vec<String> {
+        self.selects
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| select.selected.clone())
+    }
+
+    /// Ticked rows that still exist.
+    fn selected_rows(&self, key: &str, rows: &[ListRow]) -> BTreeSet<String> {
+        self.selected_cards
+            .get(key)
+            .map(|selected| {
+                selected
+                    .iter()
+                    .filter(|id| rows.iter().any(|row| row_key(row) == **id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn selected_tab(&self, key: &str, default: usize, tab_count: usize) -> usize {
@@ -106,6 +157,117 @@ impl ModUiState {
 
 type OnEvent = Rc<dyn Fn(ModEvent, &mut Window, &mut App)>;
 
+/// The text boxes of a conversation's slots. The host keeps it, so what the user typed survives
+/// the agent updating the content, switching tabs and folding the panel.
+#[derive(Default)]
+pub struct ModInputs {
+    fields: HashMap<String, InputSlot>,
+}
+
+struct InputSlot {
+    field: Entity<InputField>,
+    /// The `value` the agent last sent, so a new one replaces the text but a re-render doesn't.
+    agent_value: Option<String>,
+}
+
+impl ModInputs {
+    fn field(
+        &mut self,
+        key: &str,
+        placeholder: &str,
+        value: Option<&str>,
+        multiline: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputField> {
+        if let Some(slot) = self.fields.get_mut(key) {
+            if slot.agent_value.as_deref() != value {
+                slot.agent_value = value.map(str::to_string);
+                let text = value.unwrap_or_default().to_string();
+                slot.field
+                    .update(cx, |field, cx| field.set_text(&text, window, cx));
+            }
+            return slot.field.clone();
+        }
+        let field = cx.new(|cx| {
+            let field = InputField::new(window, cx, placeholder);
+            if multiline {
+                field.editor().set_multiline(Some(8), window, cx);
+            }
+            if let Some(value) = value {
+                field.set_text(value, window, cx);
+            }
+            field
+        });
+        self.fields.insert(
+            key.to_string(),
+            InputSlot {
+                field: field.clone(),
+                agent_value: value.map(str::to_string),
+            },
+        );
+        field
+    }
+
+    pub fn value(&self, key: &str, cx: &App) -> Option<String> {
+        self.fields
+            .get(key)
+            .map(|slot| slot.field.read(cx).text(cx))
+    }
+
+    pub fn clear(&self, key: &str, window: &mut Window, cx: &mut App) {
+        if let Some(slot) = self.fields.get(key) {
+            let editor = slot.field.read(cx).editor().clone();
+            editor.clear(window, cx);
+        }
+    }
+}
+
+/// What the user typed and picked in a slot, read when a button is clicked so `{{input.<id>}}`
+/// gets the latest text.
+#[derive(Clone, Default)]
+struct FormValues {
+    slot_key: SharedString,
+    selects: Rc<HashMap<String, String>>,
+    inputs: Option<Entity<ModInputs>>,
+}
+
+impl FormValues {
+    fn value(&self, id: &str, cx: &App) -> Option<String> {
+        if let Some(value) = self.selects.get(id) {
+            return Some(value.clone());
+        }
+        let inputs = self.inputs.as_ref()?;
+        inputs
+            .read(cx)
+            .value(&input_key(&self.slot_key, id), cx)
+            .map(|value| value.trim().to_string())
+    }
+
+    fn fill(&self, text: &str, cx: &App) -> String {
+        expand_input_placeholders(text, |id| self.value(id, cx))
+    }
+
+    fn fill_event(&self, event: ModEvent, cx: &App) -> ModEvent {
+        match event {
+            ModEvent::Prompt(prompt) => ModEvent::Prompt(self.fill(&prompt, cx)),
+            ModEvent::RunCommand { command, input } => ModEvent::RunCommand {
+                command,
+                input: input.map(|input| self.fill(&input, cx)),
+            },
+            event => event,
+        }
+    }
+}
+
+fn input_key(slot_key: &str, id: &str) -> String {
+    format!("{slot_key}/input#{id}")
+}
+
+fn question_key(slot_key: &str, id: &str) -> String {
+    format!("{slot_key}/question#{id}")
+}
+
 /// Draws the content a mod put in a slot: in a row for the band, stacked for the side panel.
 #[derive(IntoElement)]
 pub struct SlotView {
@@ -116,6 +278,8 @@ pub struct SlotView {
     state: ModUiState,
     on_event: Option<OnEvent>,
     show_header: bool,
+    form: FormValues,
+    fields: HashMap<String, Entity<InputField>>,
 }
 
 impl SlotView {
@@ -134,7 +298,16 @@ impl SlotView {
             state: ModUiState::default(),
             on_event: None,
             show_header: true,
+            form: FormValues::default(),
+            fields: HashMap::default(),
         }
+    }
+
+    /// Where the slot's text boxes live. Without it, inputs and question text boxes are drawn
+    /// disabled.
+    pub fn inputs(mut self, inputs: Entity<ModInputs>) -> Self {
+        self.form.inputs = Some(inputs);
+        self
     }
 
     pub fn state(mut self, state: ModUiState) -> Self {
@@ -171,11 +344,58 @@ impl SlotView {
 
     fn handler(&self, event: ModEvent) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         let on_event = self.on_event.clone();
+        let form = self.form.clone();
         move |_, window, cx| {
             if let Some(on_event) = &on_event {
-                on_event(event.clone(), window, cx);
+                on_event(form.fill_event(event.clone(), cx), window, cx);
             }
         }
+    }
+
+    /// Creates the text boxes this content needs and works out what each select has picked,
+    /// before anything is drawn.
+    fn prepare_form(&mut self, window: &mut Window, cx: &mut App) {
+        let mut inputs = Vec::new();
+        let mut selects = HashMap::default();
+        collect_form_items(&self.content.items, &mut |item| match item {
+            SlotItem::Input(input) => inputs.push((
+                input_key(&self.key, &input.id),
+                input.placeholder.clone().unwrap_or_default(),
+                input.value.clone(),
+                input.multiline,
+            )),
+            SlotItem::Question(question) if question.allow_text => inputs.push((
+                question_key(&self.key, &question.id),
+                question
+                    .placeholder
+                    .clone()
+                    .unwrap_or_else(|| "Or tell the agent something else".to_string()),
+                None,
+                false,
+            )),
+            SlotItem::Select(select) => {
+                let values = self
+                    .state
+                    .select_values(&self.select_key(&select.id), select);
+                selects.insert(select.id.clone(), values.join(", "));
+            }
+            _ => {}
+        });
+        self.form.slot_key = self.key.clone();
+        self.form.selects = Rc::new(selects);
+        if let Some(store) = self.form.inputs.clone() {
+            store.update(cx, |store, cx| {
+                for (key, placeholder, value, multiline) in inputs {
+                    let field =
+                        store.field(&key, &placeholder, value.as_deref(), multiline, window, cx);
+                    self.fields.insert(key, field);
+                }
+            });
+        }
+    }
+
+    fn select_key(&self, id: &str) -> String {
+        self.state_key(&format!("select#{id}"))
     }
 
     fn target_event(prompt: Option<String>, url: Option<String>) -> Option<ModEvent> {
@@ -376,10 +596,29 @@ impl SlotView {
                 entries,
             } => self.render_menu(label, icon.as_deref(), entries, path),
             SlotItem::List {
+                id,
                 title,
+                selectable,
+                actions,
                 rows,
                 empty_text,
-            } => self.render_list(title.as_deref(), rows, empty_text.as_deref(), path, cx),
+            } => {
+                let path = id
+                    .as_ref()
+                    .map(|id| format!("list#{id}"))
+                    .unwrap_or_else(|| path.to_string());
+                self.render_list(
+                    &ListParts {
+                        title: title.as_deref(),
+                        selectable: *selectable,
+                        actions,
+                        rows,
+                        empty_text: empty_text.as_deref(),
+                    },
+                    &path,
+                    cx,
+                )
+            }
             SlotItem::Table {
                 title,
                 columns,
@@ -389,7 +628,292 @@ impl SlotView {
                 self.render_checklist(title.as_deref(), items, path)
             }
             SlotItem::Cards(block) => self.render_cards(block, cx),
+            SlotItem::Input(input) => self.render_input(input),
+            SlotItem::Select(select) => self.render_select(select, path),
+            SlotItem::Question(question) => self.render_question(question, path, cx),
         }
+    }
+
+    fn render_input(&self, input: &InputData) -> AnyElement {
+        let field = self.fields.get(&input_key(&self.key, &input.id)).cloned();
+        v_flex()
+            .gap_0p5()
+            .when(!self.is_band(), |this| this.w_full())
+            .when_some(input.label.clone(), |this, label| {
+                this.child(
+                    Label::new(label)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+            })
+            .child(match field {
+                Some(field) => div()
+                    .when(self.is_band(), |this| this.w(px(220.)))
+                    .child(field)
+                    .into_any_element(),
+                None => Label::new(
+                    input
+                        .value
+                        .clone()
+                        .or_else(|| input.placeholder.clone())
+                        .unwrap_or_default(),
+                )
+                .size(LabelSize::Small)
+                .color(Color::Muted)
+                .into_any_element(),
+            })
+            .into_any_element()
+    }
+
+    fn render_select(&self, select: &SelectData, path: &str) -> AnyElement {
+        let key = self.select_key(&select.id);
+        let values = self.state.select_values(&key, select);
+        let toggled = |value: &str| -> Vec<String> {
+            if !select.multiple {
+                return vec![value.to_string()];
+            }
+            let mut next = values.clone();
+            match next.iter().position(|picked| picked == value) {
+                Some(position) => {
+                    next.remove(position);
+                }
+                None => next.push(value.to_string()),
+            }
+            select
+                .options
+                .iter()
+                .map(|option| option.value().to_string())
+                .filter(|option| next.contains(option))
+                .collect()
+        };
+        let label = select.label.clone().map(|label| {
+            Label::new(label)
+                .size(LabelSize::XSmall)
+                .color(Color::Muted)
+                .into_any_element()
+        });
+        let picker = match select.style {
+            SelectStyle::Buttons if !self.is_band() => h_flex()
+                .gap_1()
+                .flex_wrap()
+                .children(select.options.iter().enumerate().map(|(index, option)| {
+                    let is_picked = values.iter().any(|value| value == option.value());
+                    Button::new(
+                        self.element_id(&format!("{path}-option-{index}")),
+                        option.label.clone(),
+                    )
+                    .style(ButtonStyle::Outlined)
+                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                    .toggle_state(is_picked)
+                    .label_size(LabelSize::Small)
+                    .when_some(option.detail.clone(), |button, detail| {
+                        button.tooltip(Tooltip::text(detail))
+                    })
+                    .disabled(self.on_event.is_none())
+                    .on_click(self.handler(ModEvent::SetSelect {
+                        key: key.clone(),
+                        values: toggled(option.value()),
+                    }))
+                }))
+                .into_any_element(),
+            _ => {
+                let picked = select
+                    .options
+                    .iter()
+                    .filter(|option| values.iter().any(|value| value == option.value()))
+                    .map(|option| option.label.clone())
+                    .collect::<Vec<_>>();
+                let trigger_label = if picked.is_empty() {
+                    select
+                        .label
+                        .clone()
+                        .unwrap_or_else(|| "Choose…".to_string())
+                } else {
+                    picked.join(", ")
+                };
+                let entries = select
+                    .options
+                    .iter()
+                    .map(|option| {
+                        let is_picked = values.iter().any(|value| value == option.value());
+                        DropdownEntry {
+                            kind: MenuEntryKind::Entry,
+                            label: option.label.clone(),
+                            detail: option.detail.clone(),
+                            icon: is_picked.then_some(IconName::Check),
+                            event: Some(ModEvent::SetSelect {
+                                key: key.clone(),
+                                values: toggled(option.value()),
+                            }),
+                            ..DropdownEntry::default()
+                        }
+                    })
+                    .collect();
+                self.render_dropdown(path, trigger_label, None, entries)
+            }
+        };
+        if self.is_band() {
+            return picker;
+        }
+        v_flex()
+            .gap_0p5()
+            .children(label)
+            .child(picker)
+            .into_any_element()
+    }
+
+    fn render_question(&self, question: &QuestionData, path: &str, cx: &App) -> AnyElement {
+        let key = question_key(&self.key, &question.id);
+        let answer = question
+            .answer
+            .as_deref()
+            .or_else(|| self.state.answer(&key))
+            .map(str::to_string);
+        let answer_event = |answer: &str| ModEvent::Answer {
+            key: key.clone(),
+            answer: answer.to_string(),
+            prompt: question.answer_prompt(answer),
+        };
+
+        if self.is_band() {
+            let title = question
+                .title
+                .clone()
+                .unwrap_or_else(|| question.text.clone());
+            let mut entries = vec![DropdownEntry {
+                kind: MenuEntryKind::Header,
+                label: question.text.clone(),
+                ..DropdownEntry::default()
+            }];
+            match &answer {
+                Some(answer) => entries.push(DropdownEntry {
+                    kind: MenuEntryKind::Header,
+                    label: format!("Answered: {answer}"),
+                    ..DropdownEntry::default()
+                }),
+                None => entries.extend(question.options.iter().map(|option| DropdownEntry {
+                    kind: MenuEntryKind::Entry,
+                    label: option.label.clone(),
+                    detail: option.recommended.then(|| "recommended".to_string()),
+                    tone: Tone::Accent,
+                    event: Some(answer_event(&option.label)),
+                    ..DropdownEntry::default()
+                })),
+            }
+            return self.render_dropdown(path, title, Some(IconName::CircleHelp), entries);
+        }
+
+        let colors = cx.theme().colors();
+        let field = self.fields.get(&key).cloned();
+        let send_text = {
+            let on_event = self.on_event.clone();
+            let inputs = self.form.inputs.clone();
+            let key = key.clone();
+            let question = question.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let (Some(on_event), Some(inputs)) = (&on_event, &inputs) else {
+                    return;
+                };
+                let text = inputs.read(cx).value(&key, cx).unwrap_or_default();
+                let text = text.trim();
+                if text.is_empty() {
+                    return;
+                }
+                let event = ModEvent::Answer {
+                    key: key.clone(),
+                    answer: text.to_string(),
+                    prompt: question.answer_prompt(text),
+                };
+                inputs.update(cx, |inputs, cx| inputs.clear(&key, window, cx));
+                on_event(event, window, cx);
+            }
+        };
+        v_flex()
+            .w_full()
+            .p_2()
+            .gap_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(if answer.is_some() {
+                colors.border_variant
+            } else {
+                cx.theme().status().warning_border
+            })
+            .bg(colors.editor_background)
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(Icon::new(IconName::CircleHelp).size(IconSize::Small).color(
+                        if answer.is_some() {
+                            Color::Muted
+                        } else {
+                            Color::Warning
+                        },
+                    ))
+                    .child(
+                        Label::new(question.title.clone().unwrap_or_else(|| "Question".into()))
+                            .size(LabelSize::Small)
+                            .weight(FontWeight::SEMIBOLD)
+                            .truncate(),
+                    ),
+            )
+            .child(Label::new(question.text.clone()).size(LabelSize::Small))
+            .map(|this| match &answer {
+                Some(answer) => this.child(render_pill(
+                    &PillData {
+                        label: format!("Answered: {answer}"),
+                        tone: Tone::Success,
+                        icon: Some("check".to_string()),
+                    },
+                    cx,
+                )),
+                None => this
+                    .when(!question.options.is_empty(), |this| {
+                        this.child(h_flex().gap_1().flex_wrap().children(
+                            question.options.iter().enumerate().map(|(index, option)| {
+                                let label = if option.recommended {
+                                    format!("{} (recommended)", option.label)
+                                } else {
+                                    option.label.clone()
+                                };
+                                Button::new(
+                                    self.element_id(&format!("{path}-answer-{index}")),
+                                    label,
+                                )
+                                .style(if option.recommended {
+                                    ButtonStyle::Tinted(TintColor::Accent)
+                                } else {
+                                    ButtonStyle::Outlined
+                                })
+                                .label_size(LabelSize::Small)
+                                .when_some(option.detail.clone(), |button, detail| {
+                                    button.tooltip(Tooltip::text(detail))
+                                })
+                                .disabled(self.on_event.is_none())
+                                .on_click(self.handler(answer_event(&option.label)))
+                            }),
+                        ))
+                    })
+                    .when(question.allow_text, |this| {
+                        this.child(
+                            h_flex()
+                                .gap_1()
+                                .child(div().flex_1().min_w_0().children(field.clone()))
+                                .child(
+                                    Button::new(self.element_id(&format!("{path}-send")), "Send")
+                                        .style(ButtonStyle::Outlined)
+                                        .label_size(LabelSize::Small)
+                                        .start_icon(
+                                            Icon::new(IconName::Send).size(IconSize::XSmall),
+                                        )
+                                        .disabled(self.on_event.is_none() || field.is_none())
+                                        .on_click(send_text),
+                                ),
+                        )
+                    }),
+            })
+            .into_any_element()
     }
 
     fn render_field(&self, field: &FieldData, path: &str) -> AnyElement {
@@ -634,6 +1158,7 @@ impl SlotView {
         entries: Vec<DropdownEntry>,
     ) -> AnyElement {
         let on_event = self.on_event.clone();
+        let form = self.form.clone();
         let anchor = if self.is_band() {
             gpui::Anchor::BottomLeft
         } else {
@@ -659,6 +1184,7 @@ impl SlotView {
                 Some(build_context_menu(
                     entries.clone(),
                     on_event.clone(),
+                    form.clone(),
                     window,
                     cx,
                 ))
@@ -709,14 +1235,25 @@ impl SlotView {
         )
     }
 
-    fn render_list(
-        &self,
-        title: Option<&str>,
-        rows: &[ListRow],
-        empty_text: Option<&str>,
-        path: &str,
-        cx: &App,
-    ) -> AnyElement {
+    fn render_list(&self, list: &ListParts, path: &str, cx: &App) -> AnyElement {
+        let ListParts {
+            title,
+            selectable,
+            actions,
+            rows,
+            empty_text,
+        } = *list;
+        let key = self.state_key(path);
+        let selected = self.state.selected_rows(&key, rows);
+        let list_actions = actions
+            .iter()
+            .enumerate()
+            .map(|(index, action)| {
+                self.render_action(action, &format!("{path}-action-{index}"), &|text| {
+                    expand_list_prompt(text, rows, &selected)
+                })
+            })
+            .collect::<Vec<_>>();
         if self.is_band() {
             let label = match title {
                 Some(title) => format!("{title} ({})", rows.len()),
@@ -761,19 +1298,54 @@ impl SlotView {
                     ..DropdownEntry::default()
                 });
             }
-            return self.render_dropdown(path, label, None, entries);
+            return h_flex()
+                .gap_1()
+                .child(self.render_dropdown(path, label, None, entries))
+                .children(list_actions)
+                .into_any_element();
         }
 
         let hover = cx.theme().colors().element_hover;
+        let all_keys = rows.iter().map(row_key).collect::<Vec<_>>();
+        let all_selected = !rows.is_empty() && selected.len() == rows.len();
         v_flex()
             .gap_0p5()
-            .when_some(title, |this, title| {
-                this.child(
-                    Label::new(title.to_string())
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                )
-            })
+            .when(
+                title.is_some() || (selectable && !rows.is_empty()),
+                |this| {
+                    this.child(
+                        h_flex()
+                            .gap_1p5()
+                            .when_some(title, |this, title| {
+                                this.child(
+                                    Label::new(title.to_string())
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted),
+                                )
+                            })
+                            .when(selectable && !rows.is_empty(), |this| {
+                                this.child(
+                                    Button::new(
+                                        self.element_id(&format!("{path}-select-all")),
+                                        if all_selected { "Clear" } else { "Select all" },
+                                    )
+                                    .style(ButtonStyle::Subtle)
+                                    .label_size(LabelSize::XSmall)
+                                    .on_click(self.handler(
+                                        ModEvent::SetSelectedCards {
+                                            key: key.clone(),
+                                            card_ids: if all_selected {
+                                                Vec::new()
+                                            } else {
+                                                all_keys
+                                            },
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                },
+            )
             .when(rows.is_empty(), |this| {
                 this.child(
                     Label::new(empty_text.unwrap_or("Nothing here").to_string())
@@ -819,10 +1391,28 @@ impl SlotView {
                 } else {
                     self.render_row_menu(row, &row_path, row_body(h_flex().gap_1p5().w_full()))
                 };
+                let toggle_event = ModEvent::ToggleCard {
+                    key: key.clone(),
+                    card_id: row_key(row),
+                };
+                let on_event = self.on_event.clone();
                 h_flex()
                     .id(self.element_id(&row_path))
                     .w_full()
                     .gap_1()
+                    .when(selectable, |this| {
+                        this.child(
+                            Checkbox::new(
+                                self.element_id(&format!("{row_path}-check")),
+                                ToggleState::from(selected.contains(&row_key(row))),
+                            )
+                            .on_click(move |_, window, cx| {
+                                if let Some(on_event) = &on_event {
+                                    on_event(toggle_event.clone(), window, cx);
+                                }
+                            }),
+                        )
+                    })
                     .child(row_element)
                     .children(
                         row.actions
@@ -838,6 +1428,22 @@ impl SlotView {
                     )
                     .into_any_element()
             }))
+            .when(!list_actions.is_empty(), |this| {
+                this.child(
+                    h_flex()
+                        .pt_1()
+                        .gap_1()
+                        .flex_wrap()
+                        .when(selectable && !selected.is_empty(), |this| {
+                            this.child(
+                                Label::new(format!("{} selected", selected.len()))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                        })
+                        .children(list_actions),
+                )
+            })
             .into_any_element()
     }
 
@@ -847,6 +1453,7 @@ impl SlotView {
             expand_row_prompt(text, row)
         }));
         let on_event = self.on_event.clone();
+        let form = self.form.clone();
         div()
             .flex_1()
             .min_w_0()
@@ -865,6 +1472,7 @@ impl SlotView {
                         Some(build_context_menu(
                             entries.clone(),
                             on_event.clone(),
+                            form.clone(),
                             window,
                             cx,
                         ))
@@ -1274,7 +1882,8 @@ impl SlotView {
 }
 
 impl RenderOnce for SlotView {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.prepare_form(window, cx);
         let heading = self.show_header.then(|| self.render_heading()).flatten();
         let items = self.render_items(&self.content.items, "item", cx);
         let actions = self.render_actions(&self.content.actions, "slot");
@@ -1307,6 +1916,31 @@ impl RenderOnce for SlotView {
                 })
                 .children(items)
                 .into_any_element(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ListParts<'a> {
+    title: Option<&'a str>,
+    selectable: bool,
+    actions: &'a [Action],
+    rows: &'a [ListRow],
+    empty_text: Option<&'a str>,
+}
+
+/// Calls `visit` on every item, including those inside groups and tabs.
+fn collect_form_items(items: &[SlotItem], visit: &mut dyn FnMut(&SlotItem)) {
+    for item in items {
+        visit(item);
+        match item {
+            SlotItem::Group { items, .. } => collect_form_items(items, visit),
+            SlotItem::Tabs { tabs, .. } => {
+                for tab in tabs {
+                    collect_form_items(&tab.items, visit);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1567,6 +2201,41 @@ pub fn mock_review_board() -> SlotContent {
     }))
 }
 
+/// A run that needs the user: a question, a selectable list and a small form.
+pub fn mock_decision_inbox() -> SlotContent {
+    mock(serde_json::json!({
+        "title": "Run: commission reviews",
+        "icon": "sparkle",
+        "items": [
+            {"type": "question", "id": "kr714-1", "title": "KR-714 #1 · My Commissions sort",
+             "text": "Top table sorts by Commission; the reviewer reads the spec as GP. Admin's first level also sorts by Commission.",
+             "options": [
+                {"label": "Won't fix", "recommended": true},
+                {"label": "Fix: sort by GP"}
+             ]},
+            {"type": "list", "id": "reviews", "title": "Karen reviews", "selectable": true,
+             "actions": [
+                {"label": "Address selected", "style": "primary",
+                 "prompt": "Address these reviews:\n{{selected}}"}
+             ],
+             "rows": [
+                {"id": "KR-715", "title": "KR-715", "subtitle": "NMO-2825 · 4 items",
+                 "pills": [{"label": "Medium", "tone": "error"}]},
+                {"id": "KR-714", "title": "KR-714", "subtitle": "NMO-2826 · 2 items",
+                 "pills": [{"label": "Low", "tone": "muted"}]}
+             ]},
+            {"type": "input", "id": "msg_2825", "label": "NMO-2825 commit message",
+             "value": "kr: collapse single-bracket tiered rules"},
+            {"type": "select", "id": "after", "options": [
+                {"value": "push", "label": "Commit and push"},
+                {"value": "commit", "label": "Commit only"}
+             ], "selected": ["push"]},
+            {"type": "button", "label": "Approve", "style": "primary",
+             "prompt": "Approve: {{input.after}} with \"{{input.msg_2825}}\"."}
+        ]
+    }))
+}
+
 /// A panel that uses most kinds of item, for previews and docs.
 pub fn mock_release_checklist() -> SlotContent {
     mock(serde_json::json!({
@@ -1692,6 +2361,16 @@ impl Component for ModSlotPreview {
                     )
                     .width(px(340.)),
                     single_example(
+                        "Questions, selectable lists and forms",
+                        view(
+                            "preview-inbox",
+                            "Review Run",
+                            SlotName::Panel,
+                            mock_decision_inbox(),
+                        ),
+                    )
+                    .width(px(340.)),
+                    single_example(
                         "Most item types",
                         view(
                             "preview-release",
@@ -1714,6 +2393,7 @@ fn no_placeholders(text: &str) -> String {
 fn build_context_menu(
     entries: Rc<Vec<DropdownEntry>>,
     on_event: Option<OnEvent>,
+    form: FormValues,
     window: &mut Window,
     cx: &mut App,
 ) -> gpui::Entity<ContextMenu> {
@@ -1726,11 +2406,12 @@ fn build_context_menu(
                     let render_entry = entry.clone();
                     let event = entry.event.clone();
                     let on_event = on_event.clone();
+                    let form = form.clone();
                     menu.item(ContextMenuItem::custom_entry(
                         move |_, _| render_entry.render(),
                         move |window, cx| {
                             if let (Some(on_event), Some(event)) = (&on_event, &event) {
-                                on_event(event.clone(), window, cx);
+                                on_event(form.fill_event(event.clone(), cx), window, cx);
                             }
                         },
                         None,

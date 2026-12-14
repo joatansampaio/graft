@@ -7442,6 +7442,69 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_mod_answers_queue_behind_a_busy_agent_and_keep_the_draft(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+
+        let message_editor = message_editor(&conversation_view, cx);
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Coordinate the review run", window, cx);
+        });
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        let (thread, session_id) = conversation_view.read_with(cx, |view, cx| {
+            let thread = view.active_thread().unwrap().read(cx).thread.clone();
+            let session_id = thread.read(cx).session_id().clone();
+            (thread, session_id)
+        });
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.status(), ThreadStatus::Generating);
+        });
+
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("half-written draft", window, cx);
+        });
+        active_thread(&conversation_view, cx).update_in(cx, |view, window, cx| {
+            view.deliver_mod_message("Answer to question q1: Won't fix", window, cx);
+        });
+        cx.run_until_parked();
+
+        active_thread(&conversation_view, cx).read_with(cx, |view, _| {
+            assert!(view.has_queued_messages(), "the answer waits for the turn");
+        });
+        message_editor.read_with(cx, |editor, cx| {
+            assert_eq!(editor.text(cx), "half-written draft");
+        });
+
+        connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+
+        active_thread(&conversation_view, cx).read_with(cx, |view, _| {
+            assert!(!view.has_queued_messages(), "the answer was sent");
+        });
+        thread.read_with(cx, |thread, cx| {
+            assert!(
+                thread
+                    .to_markdown(cx)
+                    .contains("Answer to question q1: Won't fix"),
+                "{}",
+                thread.to_markdown(cx)
+            );
+        });
+        message_editor.read_with(cx, |editor, cx| {
+            assert_eq!(editor.text(cx), "half-written draft");
+        });
+    }
+
+    #[gpui::test]
     async fn test_queue_resumes_after_stop_and_new_message(cx: &mut TestAppContext) {
         init_test(cx);
 

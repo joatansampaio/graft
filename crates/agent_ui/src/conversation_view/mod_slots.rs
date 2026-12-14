@@ -343,6 +343,12 @@ impl ThreadView {
             ModEvent::RunCommand { command, input } => {
                 self.run_mod_command(mod_id, Some(slot), &command, input, window, cx)
             }
+            ModEvent::Answer { ref prompt, .. } => {
+                let prompt = prompt.clone();
+                self.mod_ui.apply(&event);
+                self.deliver_mod_message(&prompt, window, cx);
+                cx.notify();
+            }
             event => {
                 self.mod_ui.apply(&event);
                 cx.notify();
@@ -368,6 +374,7 @@ impl ThreadView {
             content,
         )
         .state(self.mod_ui.clone())
+        .inputs(self.mod_inputs.clone())
         .on_event(move |event, window, cx| {
             this.update(cx, |this, cx| {
                 this.handle_mod_event(&event_mod_id, slot, event, window, cx)
@@ -657,6 +664,30 @@ impl ThreadView {
             self.message_editor.update(cx, |editor, cx| {
                 editor.insert_text(&format!("\n{prompt}"), window, cx);
             });
+        }
+    }
+
+    /// Sends a message to the agent without touching the user's draft: right away when the agent
+    /// is idle, or queued behind its current turn, so an answer reaches an agent that's busy
+    /// coordinating other work.
+    pub(crate) fn deliver_mod_message(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let content = vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+            text.to_string(),
+        ))];
+        if self.thread.read(cx).status() == acp_thread::ThreadStatus::Idle {
+            self.send_content(
+                Task::ready(Ok(Some((content, Vec::new())))),
+                false,
+                window,
+                cx,
+            );
+        } else {
+            self.add_to_queue(content, Vec::new(), window, cx);
         }
     }
 
