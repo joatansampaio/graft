@@ -87,6 +87,11 @@ has "Welcome page says Graft" crates/workspace/src/welcome.rs '"Welcome to Graft
 has "Onboarding says Graft" crates/onboarding/src/onboarding.rs 'Headline::new\("Welcome to Graft"\)'
 has "About dialog says Graft" crates/zed/src/zed.rs '"About Graft"'
 has "README is Graft's" README.md '^# Graft$'
+# Zed's AGENTS.md has a rule making agents put a review notice at the top of README.md and never
+# remove it. Graft doesn't want it: when a merge brings it back, delete the rule's line from
+# AGENTS.md and the notice's lines from README.md.
+lacks "AGENTS.md has no README review-notice rule (delete that line)" AGENTS.md 'Remove this line to confirm'
+lacks "README has no review notice (delete its first lines)" README.md 'Remove this line to confirm'
 
 section "No account, no hosted AI"
 lacks "Hosted AI provider is not registered" crates/language_models/src/language_models.rs 'CloudLanguageModelProvider::new'
