@@ -12,8 +12,12 @@ use agent_mods::{
     ModSlots, ProjectModSlots, SlotContent, SlotItem, SlotName, SlotView, TextStyle, Tone,
 };
 use collections::{HashMap, HashSet};
-use gpui::{AnyElement, App, Context, Entity, SharedString, Task, Window, px};
+use db::kvp::KeyValueStore;
+use gpui::{
+    AnyElement, App, Context, DragMoveEvent, Entity, Global, SharedString, Task, Window, px,
+};
 use project::Project;
+use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
 use ui::{
     Button, ButtonStyle, ContextMenu, Icon, IconButton, IconName, IconPosition, IconSize, Label,
@@ -21,8 +25,16 @@ use ui::{
 };
 use util::ResultExt as _;
 
-const PANEL_WIDTH: f32 = 340.;
+const DEFAULT_PANEL_WIDTH: f32 = 340.;
+const MIN_PANEL_WIDTH: f32 = 260.;
+/// The conversation keeps at least this much room when the side panel is dragged wider.
+const MIN_CONVERSATION_WIDTH: f32 = 320.;
 const COLLAPSED_PANEL_WIDTH: f32 = 36.;
+const RESIZE_HANDLE_WIDTH: f32 = 6.;
+const LAYOUT_NAMESPACE: &str = "agent_mod_panel";
+const LAYOUT_KEY: &str = "layout";
+/// Dragging writes the layout after this pause, not on every frame.
+const LAYOUT_SAVE_DELAY: Duration = Duration::from_millis(500);
 /// With more mods than this in the side panel, its picker becomes a dropdown.
 const MAX_PICKER_BUTTONS: usize = 3;
 
@@ -63,6 +75,97 @@ fn attention_badge(attention: String) -> AnyElement {
         .label_size(LabelSize::XSmall)
         .label_color(Color::Warning)
         .into_any_element()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ModPanelSide {
+    Left,
+    #[default]
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedModPanelLayout {
+    width: f32,
+    side: ModPanelSide,
+}
+
+/// Where the mods side panel sits and how wide it is. Every conversation shares it, and it's kept
+/// across restarts.
+pub(crate) struct ModPanelLayout {
+    saved: SavedModPanelLayout,
+    _pending_save: Option<Task<()>>,
+}
+
+impl Global for ModPanelLayout {}
+
+impl ModPanelLayout {
+    fn get(cx: &mut App) -> SavedModPanelLayout {
+        if let Some(layout) = cx.try_global::<Self>() {
+            return layout.saved;
+        }
+        let saved = KeyValueStore::global(cx)
+            .scoped(LAYOUT_NAMESPACE)
+            .read(LAYOUT_KEY)
+            .log_err()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<SavedModPanelLayout>(&raw).log_err())
+            .unwrap_or(SavedModPanelLayout {
+                width: DEFAULT_PANEL_WIDTH,
+                side: ModPanelSide::Right,
+            });
+        cx.set_global(Self {
+            saved,
+            _pending_save: None,
+        });
+        saved
+    }
+
+    pub(crate) fn side(cx: &mut App) -> ModPanelSide {
+        Self::get(cx).side
+    }
+
+    fn update(cx: &mut App, change: impl FnOnce(&mut SavedModPanelLayout)) {
+        let mut saved = Self::get(cx);
+        change(&mut saved);
+        let kvp = KeyValueStore::global(cx);
+        // Replacing the pending task cancels it, so a drag saves once, after it settles.
+        let pending_save = match serde_json::to_string(&saved).log_err() {
+            Some(payload) => Some(cx.spawn(async move |cx| {
+                cx.background_executor().timer(LAYOUT_SAVE_DELAY).await;
+                kvp.scoped(LAYOUT_NAMESPACE)
+                    .write(LAYOUT_KEY.to_string(), payload)
+                    .await
+                    .log_err();
+            })),
+            None => None,
+        };
+        cx.set_global(Self {
+            saved,
+            _pending_save: pending_save,
+        });
+    }
+}
+
+/// The side panel's width with its handle at `pointer_x`, in a conversation that spans `left` to
+/// `right`, leaving the conversation at least [`MIN_CONVERSATION_WIDTH`].
+fn panel_width_for_drag(side: ModPanelSide, left: f32, right: f32, pointer_x: f32) -> f32 {
+    let width = match side {
+        ModPanelSide::Right => right - pointer_x,
+        ModPanelSide::Left => pointer_x - left,
+    };
+    let max_width = (right - left - MIN_CONVERSATION_WIDTH).max(MIN_PANEL_WIDTH);
+    width.clamp(MIN_PANEL_WIDTH, max_width)
+}
+
+/// What the side panel's resize handle drags.
+pub(crate) struct DraggedModPanel;
+
+impl Render for DraggedModPanel {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
 }
 
 /// How long a message for another conversation waits for it to open before it's dropped.
@@ -769,6 +872,27 @@ impl ThreadView {
             .collect()
     }
 
+    /// Resizes the side panel while its handle is dragged over the conversation and its panel.
+    pub(crate) fn resize_mod_panel(
+        &mut self,
+        event: &DragMoveEvent<DraggedModPanel>,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = event.bounds;
+        // Every open conversation hears the drag; only the one under the pointer resizes.
+        if !bounds.contains(&event.event.position) {
+            return;
+        }
+        let width = panel_width_for_drag(
+            ModPanelLayout::side(cx),
+            f32::from(bounds.left()),
+            f32::from(bounds.right()),
+            f32::from(event.event.position.x),
+        );
+        ModPanelLayout::update(cx, |layout| layout.width = width);
+        cx.notify();
+    }
+
     fn set_mod_panel(&mut self, mod_id: Option<String>, collapsed: bool, cx: &mut Context<Self>) {
         if mod_id.is_some() {
             self.mod_ui.panel_mod = mod_id;
@@ -777,8 +901,9 @@ impl ThreadView {
         cx.notify();
     }
 
-    /// The side panel on the right of the conversation. It shows one mod's panel at a time; the
-    /// user picks which from its header, or from the icons when it's collapsed.
+    /// The side panel beside the conversation, on the right unless the user moved it. It shows one
+    /// mod's panel at a time; the user picks which from its header, or from the icons when it's
+    /// collapsed.
     pub(crate) fn render_mod_panel(
         &self,
         slots: &ModSlots,
@@ -795,6 +920,19 @@ impl ThreadView {
             .and_then(|mod_id| pages.iter().position(|page| &page.mod_id == mod_id))
             .unwrap_or(0);
         let border = cx.theme().colors().border;
+        let layout = ModPanelLayout::get(cx);
+        let on_left = layout.side == ModPanelSide::Left;
+        let (expand_icon, collapse_icon) = if on_left {
+            (
+                IconName::ThreadsSidebarLeftClosed,
+                IconName::ThreadsSidebarLeftOpen,
+            )
+        } else {
+            (
+                IconName::ThreadsSidebarRightClosed,
+                IconName::ThreadsSidebarRightOpen,
+            )
+        };
 
         if self.mod_ui.panel_collapsed {
             return Some(
@@ -806,10 +944,16 @@ impl ThreadView {
                     .py_1()
                     .gap_1()
                     .items_center()
-                    .border_l_1()
+                    .map(|this| {
+                        if on_left {
+                            this.border_r_1()
+                        } else {
+                            this.border_l_1()
+                        }
+                    })
                     .border_color(border)
                     .child(
-                        IconButton::new("mod-panel-expand", IconName::ThreadsSidebarRightClosed)
+                        IconButton::new("mod-panel-expand", expand_icon)
                             .icon_size(IconSize::Small)
                             .icon_color(Color::Muted)
                             .tooltip(Tooltip::text("Show Side Panel"))
@@ -853,7 +997,27 @@ impl ThreadView {
                     .child(self.render_mod_panel_picker(&pages, selected_index, cx)),
             )
             .child(
-                IconButton::new("mod-panel-collapse", IconName::ThreadsSidebarRightOpen)
+                IconButton::new("mod-panel-move", IconName::ArrowRightLeft)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .tooltip(Tooltip::text(if on_left {
+                        "Move Side Panel to the Right"
+                    } else {
+                        "Move Side Panel to the Left"
+                    }))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        ModPanelLayout::update(cx, |layout| {
+                            layout.side = if on_left {
+                                ModPanelSide::Right
+                            } else {
+                                ModPanelSide::Left
+                            };
+                        });
+                        cx.notify();
+                    })),
+            )
+            .child(
+                IconButton::new("mod-panel-collapse", collapse_icon)
                     .icon_size(IconSize::Small)
                     .icon_color(Color::Muted)
                     .tooltip(Tooltip::text("Collapse Side Panel"))
@@ -867,11 +1031,45 @@ impl ThreadView {
         Some(
             v_flex()
                 .id("mod-panel")
-                .w(px(PANEL_WIDTH))
+                .relative()
+                .w(px(layout.width))
                 .flex_none()
                 .h_full()
-                .border_l_1()
+                .map(|this| {
+                    if on_left {
+                        this.border_r_1()
+                    } else {
+                        this.border_l_1()
+                    }
+                })
                 .border_color(border)
+                .child(
+                    div()
+                        .id("mod-panel-resize-handle")
+                        .absolute()
+                        .top_0()
+                        .map(|this| {
+                            if on_left {
+                                this.right(px(-RESIZE_HANDLE_WIDTH / 2.))
+                            } else {
+                                this.left(px(-RESIZE_HANDLE_WIDTH / 2.))
+                            }
+                        })
+                        .w(px(RESIZE_HANDLE_WIDTH))
+                        .h_full()
+                        .cursor_col_resize()
+                        .block_mouse_except_scroll()
+                        .on_click(cx.listener(|_, event: &gpui::ClickEvent, _, cx| {
+                            if event.click_count() >= 2 {
+                                ModPanelLayout::update(cx, |layout| {
+                                    layout.width = DEFAULT_PANEL_WIDTH;
+                                });
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        }))
+                        .on_drag(DraggedModPanel, |_, _, _, cx| cx.new(|_| DraggedModPanel)),
+                )
                 .child(header)
                 .child(
                     div()
@@ -1300,5 +1498,40 @@ impl ThreadView {
                         .entry("Reload Mods", None, |_window, cx| AgentMods::reload(cx))
                 }))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_width_follows_the_handle_within_limits() {
+        // A conversation from x = 100 to x = 1100.
+        assert_eq!(
+            panel_width_for_drag(ModPanelSide::Right, 100., 1100., 700.),
+            400.
+        );
+        assert_eq!(
+            panel_width_for_drag(ModPanelSide::Left, 100., 1100., 500.),
+            400.
+        );
+        assert_eq!(
+            panel_width_for_drag(ModPanelSide::Right, 100., 1100., 1050.),
+            MIN_PANEL_WIDTH
+        );
+        assert_eq!(
+            panel_width_for_drag(ModPanelSide::Right, 100., 1100., 150.),
+            1000. - MIN_CONVERSATION_WIDTH
+        );
+        assert_eq!(
+            panel_width_for_drag(ModPanelSide::Left, 100., 1100., 1090.),
+            1000. - MIN_CONVERSATION_WIDTH
+        );
+        // Too narrow for both: the panel keeps its minimum.
+        assert_eq!(
+            panel_width_for_drag(ModPanelSide::Left, 0., 400., 300.),
+            MIN_PANEL_WIDTH
+        );
     }
 }

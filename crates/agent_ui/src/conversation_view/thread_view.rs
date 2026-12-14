@@ -14941,11 +14941,27 @@ impl Render for ThreadView {
         // The side panel spans the whole height, so it also sits beside the message editor of a
         // conversation that hasn't started yet, where a mod's startup content shows.
         match mod_panel {
-            Some(mod_panel) => h_flex()
-                .size_full()
-                .child(thread.flex_1().min_w_0())
-                .child(mod_panel)
-                .into_any_element(),
+            Some(mod_panel) => {
+                let on_left = super::mod_slots::ModPanelLayout::side(cx)
+                    == super::mod_slots::ModPanelSide::Left;
+                let thread = thread.flex_1().min_w_0();
+                h_flex()
+                    .id("conversation-with-mod-panel")
+                    .size_full()
+                    .on_drag_move::<super::mod_slots::DraggedModPanel>(
+                        cx.listener(|this, event, _, cx| this.resize_mod_panel(event, cx)),
+                    )
+                    // A drop target ends the drag here; the width was set while dragging.
+                    .on_drop::<super::mod_slots::DraggedModPanel>(|_, _, _| {})
+                    .map(|this| {
+                        if on_left {
+                            this.child(mod_panel).child(thread)
+                        } else {
+                            this.child(thread).child(mod_panel)
+                        }
+                    })
+                    .into_any_element()
+            }
             None => thread.into_any_element(),
         }
     }

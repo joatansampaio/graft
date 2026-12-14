@@ -152,6 +152,7 @@ has "Mod prompts can go to a run's conversation" crates/agent_ui/src/conversatio
 has "Mod actions can open files and the diff, and confirm first" crates/agent_mods/src/content.rs 'pub confirm: Option<String>'
 has "Mod commands can refresh on their own" crates/agent_mods/src/agent_mods.rs 'pub refresh_seconds'
 has "Mod pills take colors and open menus" crates/agent_mods/src/content.rs 'pub fn parse_color'
+has "The mods side panel can be resized and moved to the left" crates/agent_ui/src/conversation_view/mod_slots.rs 'fn panel_width_for_drag'
 has "Mods that need the user reveal the side panel" crates/agent_ui/src/conversation_view/mod_slots.rs 'fn reveal_mod_attention'
 
 if [[ -z "$since" ]] && git rev-parse -q --verify HEAD^2 >/dev/null; then
