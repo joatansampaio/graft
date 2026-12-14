@@ -193,8 +193,15 @@ impl Server {
                 .map(|slot| slot.label())
                 .collect::<Vec<_>>()
                 .join(", ");
+            let scope = match manifest.scope {
+                crate::ModScope::Conversation => "",
+                crate::ModScope::Project => {
+                    ", shared by every conversation in the project: your changes show in all of \
+                     them, and other conversations may change it too"
+                }
+            };
             instructions.push_str(&format!(
-                "\n## {} (mod_id `{}`, slots: {})\n{}\n",
+                "\n## {} (mod_id `{}`, slots: {}{scope})\n{}\n",
                 manifest.name, manifest.id, slots, manifest.instructions
             ));
             if !manifest.commands.is_empty() {
@@ -472,6 +479,7 @@ mod tests {
             version: None,
             author: None,
             slots: vec![SlotName::Band],
+            scope: Default::default(),
             instructions: "Show the ticket.".into(),
             startup: Default::default(),
             commands: Default::default(),

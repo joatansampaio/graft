@@ -1,11 +1,13 @@
 mod commands;
 mod content;
 mod mcp_server;
+mod project_slots;
 mod slot_view;
 
 pub use commands::*;
 pub use content::*;
 pub use mcp_server::{MCP_SERVER_FLAG, run_mcp_server_if_invoked};
+pub use project_slots::*;
 pub use slot_view::{
     ModEvent, ModInputs, ModUiState, SlotView, mock_code_review, mock_decision_inbox, mock_issue,
     mock_release_checklist, mock_review_board, mock_work_items,
@@ -113,6 +115,16 @@ pub enum SlotUpdate {
         content: Option<SlotContent>,
     },
     Cards(UpdateCardsInput),
+}
+
+impl SlotUpdate {
+    /// The mod and slot the change is for.
+    pub fn target(&self) -> (&str, SlotName) {
+        match self {
+            SlotUpdate::Set { mod_id, slot, .. } => (mod_id, *slot),
+            SlotUpdate::Cards(input) => (&input.mod_id, input.slot),
+        }
+    }
 }
 
 /// Reads a slot change out of a finished tool call.
@@ -281,6 +293,27 @@ impl ModSlots {
     }
 }
 
+/// Which conversations share a mod's slots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModScope {
+    /// Each conversation has its own slots, drawn from its own tool calls.
+    #[default]
+    Conversation,
+    /// Every conversation in the project shares the mod's slots: a change made in any of them
+    /// shows in all of them, even while that conversation isn't on screen, and is kept across
+    /// restarts. Use it for boards that one coordinating conversation fills while the user looks
+    /// at others. Answers to a shared slot's questions go to the conversation that last changed
+    /// the slot.
+    Project,
+}
+
+impl ModScope {
+    pub fn is_conversation(&self) -> bool {
+        *self == ModScope::Conversation
+    }
+}
+
 /// A mod's `*.json` file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ModManifest {
@@ -300,6 +333,10 @@ pub struct ModManifest {
     pub author: Option<String>,
     /// The slots the mod may fill.
     pub slots: Vec<SlotName>,
+    /// `conversation` (the default) gives every conversation its own slots; `project` shares
+    /// them between every conversation in the project and keeps them across restarts.
+    #[serde(default, skip_serializing_if = "ModScope::is_conversation")]
+    pub scope: ModScope,
     /// What an agent in a future conversation should do: when to act, where the data comes from
     /// (name the MCP tools or files), exactly which components to show with which tones, which
     /// buttons and prompts to offer, when to update cards (and whether to hand cards to
@@ -657,6 +694,24 @@ impl AgentMods {
             });
         })
         .detach();
+    }
+
+    /// Installs these mods without reading the mods folder.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_for_tests(manifests: Vec<ModManifest>, cx: &mut App) {
+        let mods = manifests
+            .into_iter()
+            .map(|manifest| InstalledMod {
+                path: mods_dir().join(format!("{}.json", manifest.id)),
+                manifest,
+            })
+            .collect();
+        cx.set_global(AgentMods {
+            mods,
+            hidden: HashSet::default(),
+            load_errors: Vec::new(),
+            _watch_task: Task::ready(()),
+        });
     }
 
     pub fn set_hidden(mod_id: &str, hidden: bool, cx: &mut App) {
@@ -1176,6 +1231,52 @@ mod tests {
             Some("Won't fix")
         );
         assert_eq!(state.answer("mod:runs:panel/question#q2"), None);
+    }
+
+    #[test]
+    fn runs_and_new_conversations_are_checked() {
+        let content = |action: serde_json::Value| {
+            serde_json::from_value::<SlotContent>(json!({"actions": [action]}))
+                .expect("content parses")
+        };
+        for valid in [
+            json!({"label": "Start", "run": "kr-1", "prompt": "Coordinate kr-1."}),
+            json!({"label": "Open", "run": "kr-1"}),
+            json!({"label": "Fresh", "new_conversation": true, "prompt": "Start over."}),
+        ] {
+            content(valid.clone())
+                .validate()
+                .unwrap_or_else(|error| panic!("{valid}: {error}"));
+        }
+        for invalid in [
+            json!({"label": "Fresh", "new_conversation": true}),
+            json!({"label": "Both", "run": "kr-1", "url": "https://example.com"}),
+            json!({"label": "Both", "run": "kr-1", "command": "refresh"}),
+            json!({"label": "Empty", "run": " ", "prompt": "Go."}),
+        ] {
+            assert!(content(invalid.clone()).validate().is_err(), "{invalid}");
+        }
+
+        let manifest = ModManifest::parse(
+            &json!({"id": "runs", "name": "Runs", "slots": ["panel"], "scope": "project",
+                    "instructions": "Show runs."})
+            .to_string(),
+        )
+        .expect("valid mod");
+        assert_eq!(manifest.scope, ModScope::Project);
+        let saved = serde_json::to_value(&manifest).expect("serializes");
+        assert_eq!(saved["scope"], "project");
+        let conversation = ModManifest::parse(
+            &json!({"id": "a", "name": "A", "slots": ["band"], "instructions": "x"}).to_string(),
+        )
+        .expect("valid mod");
+        assert_eq!(conversation.scope, ModScope::Conversation);
+        assert!(
+            serde_json::to_value(&conversation)
+                .expect("serializes")
+                .get("scope")
+                .is_none()
+        );
     }
 
     #[test]

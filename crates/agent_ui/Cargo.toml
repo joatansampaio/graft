@@ -115,6 +115,7 @@ zed_actions.workspace = true
 image.workspace = true
 
 [dev-dependencies]
+agent_mods = { workspace = true, features = ["test-support"] }
 acp_thread = { workspace = true, features = ["test-support"] }
 agent = { workspace = true, features = ["test-support"] }
 agent_servers = { workspace = true, features = ["test-support"] }

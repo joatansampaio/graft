@@ -314,6 +314,8 @@ impl ProfileProvider for Entity<agent::Thread> {
 
 #[derive(Default)]
 pub(crate) struct Conversation {
+    /// Where this conversation's changes to project-scoped mod slots go.
+    pub(crate) mod_link: Option<mod_slots::ModLink>,
     threads: HashMap<acp_v2::SessionId, Entity<AcpThread>>,
     permission_requests: IndexMap<acp_v2::SessionId, Vec<PermissionRequestId>>,
     permission_selections: HashMap<PermissionRequestId, thread_view::PermissionSelection>,
@@ -338,12 +340,16 @@ impl Conversation {
                     // The root view draws mod slots from subagents' tool calls too, and only hears
                     // about this thread through the conversation.
                     AcpThreadEvent::NewEntry | AcpThreadEvent::EntryUpdated(_) => {
-                        let thread = thread.read(cx);
                         let index = match event {
                             AcpThreadEvent::EntryUpdated(index) => *index,
-                            _ => thread.entries().len().saturating_sub(1),
+                            _ => thread.read(cx).entries().len().saturating_sub(1),
                         };
-                        if mod_slots::entry_changes_mod_slots(thread, index) {
+                        if mod_slots::entry_changes_mod_slots(thread.read(cx), index) {
+                            // A conversation that's loaded replays its history before it's
+                            // registered here, so only new changes reach project-scoped slots.
+                            if let Some(link) = this.mod_link.clone() {
+                                mod_slots::share_project_slot_update(&link, &thread, index, cx);
+                            }
                             cx.notify();
                         }
                     }
@@ -1537,8 +1543,12 @@ impl ConversationView {
                         this.clear_resolved_request_elicitations_for_connection(&connection, cx);
                         let root_session_id = thread.read(cx).session_id().clone();
 
+                        let mod_link = mod_slots::ModLink::new(&this.project, this.thread_id, cx);
                         let conversation = cx.new(|cx| {
-                            let mut conversation = Conversation::default();
+                            let mut conversation = Conversation {
+                                mod_link,
+                                ..Conversation::default()
+                            };
                             conversation.register_thread(thread.clone(), cx);
                             conversation
                         });
@@ -1949,7 +1959,14 @@ impl ConversationView {
                         active_id: None,
                         threads: HashMap::default(),
                         connection,
-                        conversation: cx.new(|_cx| Conversation::default()),
+                        conversation: {
+                            let mod_link =
+                                mod_slots::ModLink::new(&this.project, this.thread_id, cx);
+                            cx.new(|_cx| Conversation {
+                                mod_link,
+                                ..Conversation::default()
+                            })
+                        },
                         _connection_entry_subscription: Subscription::new(|| {}),
                         _request_elicitation_subscription: request_elicitation_subscription,
                     }),
@@ -7502,6 +7519,117 @@ pub(crate) mod tests {
         message_editor.read_with(cx, |editor, cx| {
             assert_eq!(editor.text(cx), "half-written draft");
         });
+    }
+
+    #[gpui::test]
+    async fn test_project_scoped_mod_slots_are_shared_between_conversations(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            let manifest = agent_mods::ModManifest::parse(
+                &serde_json::json!({
+                    "id": "runs",
+                    "name": "Runs",
+                    "slots": ["panel"],
+                    "scope": "project",
+                    "instructions": "Show the run board.",
+                    "startup": {"panel": {"title": "No run yet"}}
+                })
+                .to_string(),
+            )
+            .expect("valid mod");
+            agent_mods::AgentMods::set_for_tests(vec![manifest], cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(util::path!("/project"), serde_json::json!({"a.txt": ""}))
+            .await;
+        let project = Project::test(fs, [Path::new(util::path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
+        let connection_store =
+            cx.update(|_window, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
+        let new_conversation = |connection: StubAgentConnection, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                cx.new(|cx| {
+                    ConversationView::new(
+                        Rc::new(StubAgentServer::new(connection)),
+                        connection_store.clone(),
+                        Agent::Custom { id: "Test".into() },
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        workspace.downgrade(),
+                        project.clone(),
+                        Some(thread_store.clone()),
+                        AgentThreadSource::AgentPanel,
+                        window,
+                        cx,
+                    )
+                })
+            })
+        };
+
+        let orchestrator = StubAgentConnection::new();
+        let board = new_conversation(orchestrator.clone(), cx);
+        cx.run_until_parked();
+        let other = new_conversation(StubAgentConnection::new(), cx);
+        cx.run_until_parked();
+
+        let panel_title = |view: &Entity<ConversationView>, cx: &mut VisualTestContext| {
+            active_thread(view, cx).read_with(cx, |thread_view, cx| {
+                thread_view
+                    .mod_slots(cx)
+                    .get("runs", agent_mods::SlotName::Panel)
+                    .and_then(|content| content.title.clone())
+            })
+        };
+        assert_eq!(panel_title(&other, cx).as_deref(), Some("No run yet"));
+
+        orchestrator.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(
+            acp_v1::ToolCall::new("mod-1", "set_mod_slot")
+                .status(acp_v1::ToolCallStatus::Completed)
+                .raw_input(serde_json::json!({
+                    "mod_id": "runs",
+                    "slot": "panel",
+                    "content": {"title": "Run: commission reviews"}
+                })),
+        )]);
+        let thread = active_thread(&board, cx).read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Start the run", cx))
+            .await
+            .expect("prompt is sent");
+        cx.run_until_parked();
+
+        assert_eq!(
+            panel_title(&other, cx).as_deref(),
+            Some("Run: commission reviews"),
+            "the other conversation shows the board"
+        );
+        assert_eq!(
+            panel_title(&board, cx).as_deref(),
+            Some("Run: commission reviews")
+        );
+
+        let board_thread_key = board.read_with(cx, |view, _| view.thread_id.to_key_string());
+        let project_key = cx.update(|_, cx| {
+            agent_mods::project_key([Path::new(util::path!("/project"))]).and_then(|key| {
+                agent_mods::ProjectModSlots::loaded(&key, cx)?
+                    .source("runs", agent_mods::SlotName::Panel)
+                    .map(str::to_string)
+            })
+        });
+        assert_eq!(
+            project_key,
+            Some(board_thread_key),
+            "answers go to the board's conversation"
+        );
     }
 
     #[gpui::test]

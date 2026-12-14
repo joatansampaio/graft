@@ -14369,6 +14369,86 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    async fn test_mod_runs_start_a_linked_conversation_and_reuse_it(cx: &mut TestAppContext) {
+        let (_workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        let _stub_connection =
+            crate::test_support::set_stub_agent_connection(StubAgentConnection::new());
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.selected_agent = Agent::Stub;
+            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
+        });
+        cx.run_until_parked();
+        let first_id = panel.read_with(&cx, |panel, cx| panel.active_thread_id(cx).unwrap());
+        let first_view = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).unwrap());
+
+        first_view.update_in(&mut cx, |view, window, cx| {
+            view.route_mod_prompt(
+                "runs",
+                agent_mods::SlotName::Panel,
+                Some("Address KR-715 and KR-714".into()),
+                Some("kr-2026-12-14".into()),
+                false,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let run_id = panel.read_with(&cx, |panel, cx| panel.active_thread_id(cx).unwrap());
+        assert_ne!(run_id, first_id, "the run gets its own conversation");
+        let linked = cx.update(|_, cx| {
+            agent_mods::project_key([Path::new("/project")]).and_then(|key| {
+                agent_mods::ProjectModSlots::loaded(&key, cx)?
+                    .run_conversation("kr-2026-12-14")
+                    .map(str::to_string)
+            })
+        });
+        assert_eq!(linked, Some(run_id.to_key_string()));
+        let run_view = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).unwrap());
+        run_view.read_with(&cx, |view, cx| {
+            assert!(
+                view.thread
+                    .read(cx)
+                    .to_markdown(cx)
+                    .contains("Address KR-715 and KR-714"),
+                "the run's prompt was sent"
+            );
+        });
+
+        first_view.update_in(&mut cx, |view, window, cx| {
+            view.route_mod_prompt(
+                "runs",
+                agent_mods::SlotName::Panel,
+                Some("Answer to question q1: Won't fix".into()),
+                Some("kr-2026-12-14".into()),
+                false,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(
+                panel.active_thread_id(cx),
+                Some(run_id),
+                "no new conversation"
+            );
+        });
+        run_view.read_with(&cx, |view, cx| {
+            let delivered = view
+                .thread
+                .read(cx)
+                .to_markdown(cx)
+                .contains("Answer to question q1: Won't fix");
+            assert!(
+                delivered || view.has_queued_messages(),
+                "the prompt reached the run's conversation"
+            );
+        });
+    }
+
     async fn setup_workspace_panel(
         cx: &mut TestAppContext,
     ) -> (Entity<Workspace>, Entity<AgentPanel>, VisualTestContext) {

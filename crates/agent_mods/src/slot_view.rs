@@ -24,6 +24,13 @@ use ui_input::InputField;
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModEvent {
     Prompt(String),
+    /// A prompt for another conversation: the one that coordinates `run`, or a new one. Without a
+    /// prompt, it opens the run's conversation.
+    Route {
+        prompt: Option<String>,
+        run: Option<String>,
+        new_conversation: bool,
+    },
     OpenUrl(String),
     /// Runs one of the mod's commands, with the button's input (placeholders filled in).
     RunCommand {
@@ -76,7 +83,10 @@ pub struct ModUiState {
 impl ModUiState {
     pub fn apply(&mut self, event: &ModEvent) {
         match event {
-            ModEvent::Prompt(_) | ModEvent::OpenUrl(_) | ModEvent::RunCommand { .. } => {}
+            ModEvent::Prompt(_)
+            | ModEvent::Route { .. }
+            | ModEvent::OpenUrl(_)
+            | ModEvent::RunCommand { .. } => {}
             ModEvent::SelectTab { key, index } => {
                 self.selected_tabs.insert(key.clone(), *index);
             }
@@ -255,6 +265,15 @@ impl FormValues {
                 command,
                 input: input.map(|input| self.fill(&input, cx)),
             },
+            ModEvent::Route {
+                prompt,
+                run,
+                new_conversation,
+            } => ModEvent::Route {
+                prompt: prompt.map(|prompt| self.fill(&prompt, cx)),
+                run: run.map(|run| self.fill(&run, cx)),
+                new_conversation,
+            },
             event => event,
         }
     }
@@ -406,6 +425,19 @@ impl SlotView {
         }
     }
 
+    fn route_event(
+        prompt: Option<&String>,
+        run: Option<&String>,
+        new_conversation: bool,
+        expand: &dyn Fn(&str) -> String,
+    ) -> Option<ModEvent> {
+        (run.is_some() || new_conversation).then(|| ModEvent::Route {
+            prompt: prompt.map(|prompt| expand(prompt)),
+            run: run.map(|run| expand(run)),
+            new_conversation,
+        })
+    }
+
     fn command_event(
         command: Option<&String>,
         input: Option<&String>,
@@ -470,13 +502,19 @@ impl SlotView {
             ActionStyle::Subtle => ButtonStyle::Subtle,
             ActionStyle::Danger => ButtonStyle::Tinted(TintColor::Error),
         };
-        let event = Self::command_event(action.command.as_ref(), action.input.as_ref(), expand)
-            .or_else(|| {
-                Self::target_event(
-                    action.prompt.as_deref().map(|prompt| expand(prompt)),
-                    action.url.clone(),
-                )
-            });
+        let event = Self::route_event(
+            action.prompt.as_ref(),
+            action.run.as_ref(),
+            action.new_conversation,
+            expand,
+        )
+        .or_else(|| Self::command_event(action.command.as_ref(), action.input.as_ref(), expand))
+        .or_else(|| {
+            Self::target_event(
+                action.prompt.as_deref().map(|prompt| expand(prompt)),
+                action.url.clone(),
+            )
+        });
         Button::new(self.element_id(path), action.label.clone())
             .style(style)
             .label_size(LabelSize::Small)
@@ -1204,13 +1242,21 @@ impl SlotView {
                 detail: entry.detail.clone(),
                 tone: entry.tone,
                 icon: icon_for(entry.icon.as_deref()),
-                event: Self::command_event(entry.command.as_ref(), entry.input.as_ref(), expand)
-                    .or_else(|| {
-                        Self::target_event(
-                            entry.prompt.as_deref().map(|prompt| expand(prompt)),
-                            entry.url.clone(),
-                        )
-                    }),
+                event: Self::route_event(
+                    entry.prompt.as_ref(),
+                    entry.run.as_ref(),
+                    entry.new_conversation,
+                    expand,
+                )
+                .or_else(|| {
+                    Self::command_event(entry.command.as_ref(), entry.input.as_ref(), expand)
+                })
+                .or_else(|| {
+                    Self::target_event(
+                        entry.prompt.as_deref().map(|prompt| expand(prompt)),
+                        entry.url.clone(),
+                    )
+                }),
             })
             .collect()
     }

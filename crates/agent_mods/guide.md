@@ -132,6 +132,21 @@ Placeholders that Graft fills in when the user clicks:
 - anywhere in the slot: `{{input.<id>}}`, what the user typed in that input or picked in that
   select (see "Forms")
 
+#### Runs: prompts for another conversation
+
+To keep one coordinating conversation per piece of work, give a prompt action a `run`: an id for
+the work, such as `kr-{{selected_ids}}`. The first click starts a new conversation with the prompt
+(titled after the run) and links it to the run; later clicks send their prompt to that same
+conversation, queued if it's busy, from whichever conversation the user is in. A `run` without a
+`prompt` just opens the run's conversation. `new_conversation: true` always starts a fresh one.
+Menu entries take the same fields. Tell the coordinating agent its run id in the prompt, so it
+can use it on its own buttons.
+
+```json
+{"label": "Address selected", "style": "primary", "run": "kr-{{selected_ids}}",
+ "prompt": "You coordinate run kr-{{selected_ids}}. Address these reviews:\n{{selected}}"}
+```
+
 ### Group
 
 Keeps items together. `layout` is `column` (default) or `row` (the band always uses a row). With
@@ -459,6 +474,28 @@ When the user asks for a mod, call `save_mod` with a manifest:
   them), exactly which components to show with which tones, ids and actions, when to update
   (and whether to hand cards to subagents), and when to clear. Look up real names before you
   write them (for example, fetch the database schema first) so future agents don't guess.
+
+### Scope: shared by the project
+
+By default every conversation has its own slots. With `"scope": "project"`, a mod's slots are
+shared by every conversation in the project and kept across restarts: a change from any
+conversation (or its subagents) shows in all of them, even while that conversation isn't on
+screen. Use it for a board that one coordinating conversation fills while the user works in
+others. Answers to a shared slot's questions go to the conversation that last changed the slot.
+
+```json
+{
+  "mod": {
+    "id": "review-runs",
+    "name": "Review Runs",
+    "icon": "sparkle",
+    "slots": ["panel"],
+    "scope": "project",
+    "instructions": "When you coordinate a review run, keep the panel's `lanes` cards block current: one card per review, its stage as the status. Ask the user only the questions you're unsure about, as question items."
+  },
+  "replace": false
+}
+```
 
 ### Startup content
 

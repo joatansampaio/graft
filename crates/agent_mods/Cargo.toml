@@ -12,6 +12,9 @@ workspace = true
 path = "src/agent_mods.rs"
 doctest = false
 
+[features]
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 collections.workspace = true

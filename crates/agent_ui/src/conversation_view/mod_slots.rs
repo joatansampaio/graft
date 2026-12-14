@@ -1,12 +1,18 @@
 use super::{Conversation, ThreadView};
+use crate::{
+    Agent, AgentInitialContent, AgentThreadSource,
+    agent_panel::{AgentPanel, CreateThreadOptions},
+    thread_metadata_store::{ThreadId, ThreadMetadataStore},
+};
 use acp_thread::{AcpThread, AgentThreadEntry, ToolCallStatus};
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_mods::{
-    AgentMods, CommandOutput, CommandRun, DEFAULT_COMMAND_TIMEOUT_SECONDS, ModEvent, ModSlots,
-    SlotContent, SlotItem, SlotName, SlotView, TextStyle, Tone,
+    AgentMods, CommandOutput, CommandRun, DEFAULT_COMMAND_TIMEOUT_SECONDS, ModEvent, ModScope,
+    ModSlots, ProjectModSlots, SlotContent, SlotItem, SlotName, SlotView, TextStyle, Tone,
 };
 use collections::{HashMap, HashSet};
 use gpui::{AnyElement, App, Context, Entity, SharedString, Task, Window, px};
+use project::Project;
 use std::{path::PathBuf, time::Duration};
 use ui::{
     Button, ButtonStyle, ContextMenu, Icon, IconButton, IconName, IconPosition, IconSize, Label,
@@ -41,6 +47,113 @@ enum CommandStatus {
     Running(String),
     Message(String),
     Failed(String),
+}
+
+/// How long a message for another conversation waits for it to open before it's dropped.
+const DELIVERY_ATTEMPTS: usize = 300;
+const DELIVERY_RETRY: Duration = Duration::from_millis(100);
+
+/// Where a conversation's changes to project-scoped mod slots go.
+#[derive(Clone, Debug)]
+pub(crate) struct ModLink {
+    project_key: String,
+    thread_key: String,
+}
+
+impl ModLink {
+    pub(crate) fn new(project: &Entity<Project>, thread_id: ThreadId, cx: &App) -> Option<Self> {
+        Some(Self {
+            project_key: project_mod_key(project, cx)?,
+            thread_key: thread_id.to_key_string(),
+        })
+    }
+}
+
+fn project_mod_key(project: &Entity<Project>, cx: &App) -> Option<String> {
+    let folders = project
+        .read(cx)
+        .visible_worktrees(cx)
+        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+        .collect::<Vec<_>>();
+    agent_mods::project_key(folders.iter().map(PathBuf::as_path))
+}
+
+/// Shares a finished slot change with every conversation in the project, when it's for a
+/// project-scoped mod.
+pub(super) fn share_project_slot_update(
+    link: &ModLink,
+    thread: &Entity<AcpThread>,
+    index: usize,
+    cx: &mut App,
+) {
+    let (call_id, update) = {
+        let thread = thread.read(cx);
+        let Some(AgentThreadEntry::ToolCall(tool_call)) = thread.entries().get(index) else {
+            return;
+        };
+        if !matches!(tool_call.status(), ToolCallStatus::Completed) {
+            return;
+        }
+        let Some(update) = agent_mods::slot_update_from_tool_call(
+            tool_call.tool_name.as_deref(),
+            tool_call.raw_input.as_ref(),
+        ) else {
+            return;
+        };
+        (
+            format!("{}/{}", thread.session_id(), tool_call.id.0),
+            update,
+        )
+    };
+    let (mod_id, slot) = update.target();
+    let Some(mods) = AgentMods::try_global(cx) else {
+        return;
+    };
+    let Some(installed) = mods.find(mod_id).filter(|_| mods.is_visible(mod_id)) else {
+        return;
+    };
+    if installed.manifest.scope != ModScope::Project {
+        return;
+    }
+    let startup = installed.manifest.startup.get(slot).cloned();
+    ProjectModSlots::update(&link.project_key, cx, |slots| {
+        slots.apply_call(&call_id, update, &link.thread_key, startup.as_ref())
+    });
+}
+
+/// Sends `prompt` to a conversation of the agent panel once it's open.
+fn deliver_when_open(
+    panel: Entity<AgentPanel>,
+    thread_id: ThreadId,
+    prompt: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window
+        .spawn(cx, async move |cx| {
+            for _ in 0..DELIVERY_ATTEMPTS {
+                let thread_view = cx
+                    .update(|_, cx| {
+                        panel
+                            .read(cx)
+                            .conversation_view_for_id(&thread_id, cx)
+                            .and_then(|view| view.read(cx).root_thread_view())
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(thread_view) = thread_view {
+                    thread_view
+                        .update_in(cx, |view, window, cx| {
+                            view.deliver_mod_message(&prompt, window, cx)
+                        })
+                        .log_err();
+                    return;
+                }
+                cx.background_executor().timer(DELIVERY_RETRY).await;
+            }
+            log::error!("a mod message wasn't delivered: its conversation didn't open");
+        })
+        .detach();
 }
 
 struct PanelPage {
@@ -124,7 +237,39 @@ impl ThreadView {
                 slots.replace(mod_id, *slot, result.content.clone());
             }
         }
+        if let Some(mods) = AgentMods::try_global(cx) {
+            let shared = self
+                .mod_project_key(cx)
+                .and_then(|key| ProjectModSlots::loaded(&key, cx));
+            for manifest in mods
+                .visible_manifests()
+                .filter(|manifest| manifest.scope == ModScope::Project)
+            {
+                for slot in [SlotName::Band, SlotName::Panel] {
+                    let content = match shared.and_then(|shared| shared.content(&manifest.id, slot))
+                    {
+                        Some(content) => content.cloned(),
+                        None => manifest.startup.get(slot).cloned(),
+                    };
+                    slots.replace(&manifest.id, slot, content);
+                }
+            }
+        }
         slots
+    }
+
+    fn mod_project_key(&self, cx: &App) -> Option<String> {
+        project_mod_key(&self.project.upgrade()?, cx)
+    }
+
+    /// The project key under which a project-scoped mod's slots are shared, or `None` for a mod
+    /// whose slots belong to each conversation.
+    fn shared_mod_project(&self, mod_id: &str, cx: &App) -> Option<String> {
+        let mods = AgentMods::try_global(cx)?;
+        let installed = mods.find(mod_id)?;
+        (installed.manifest.scope == ModScope::Project)
+            .then(|| self.mod_project_key(cx))
+            .flatten()
     }
 
     /// Shows what a slot's command is doing above the slot's own items.
@@ -156,6 +301,9 @@ impl ThreadView {
     pub(crate) fn run_mod_startup_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_subagent() {
             return;
+        }
+        if let Some(key) = self.mod_project_key(cx) {
+            ProjectModSlots::get(&key, cx);
         }
         let Some(mods) = AgentMods::try_global(cx) else {
             return;
@@ -302,13 +450,26 @@ impl ThreadView {
             changed = true;
         }
         if changed {
-            self.mod_commands.results.insert(
-                key.clone(),
-                CommandResult {
-                    content,
-                    agent_generation: slots.generation(mod_id, slot),
-                },
-            );
+            match self.shared_mod_project(mod_id, cx) {
+                Some(project_key) => {
+                    let startup = AgentMods::try_global(cx)
+                        .and_then(|mods| mods.find(mod_id))
+                        .and_then(|installed| installed.manifest.startup.get(slot).cloned());
+                    ProjectModSlots::update(&project_key, cx, |shared| {
+                        shared.replace(mod_id, slot, content, startup.as_ref());
+                        true
+                    });
+                }
+                None => {
+                    self.mod_commands.results.insert(
+                        key.clone(),
+                        CommandResult {
+                            content,
+                            agent_generation: slots.generation(mod_id, slot),
+                        },
+                    );
+                }
+            }
         }
         match output.message {
             Some(message) => {
@@ -343,10 +504,27 @@ impl ThreadView {
             ModEvent::RunCommand { command, input } => {
                 self.run_mod_command(mod_id, Some(slot), &command, input, window, cx)
             }
+            ModEvent::Route {
+                prompt,
+                run,
+                new_conversation,
+            } => self.route_mod_prompt(mod_id, slot, prompt, run, new_conversation, window, cx),
             ModEvent::Answer { ref prompt, .. } => {
                 let prompt = prompt.clone();
                 self.mod_ui.apply(&event);
-                self.deliver_mod_message(&prompt, window, cx);
+                // A shared slot may have been filled by another conversation; its questions are
+                // that conversation's to hear the answers to.
+                let source = self.shared_mod_project(mod_id, cx).and_then(|key| {
+                    ProjectModSlots::loaded(&key, cx)?
+                        .source(mod_id, slot)
+                        .map(str::to_string)
+                });
+                let delivered_elsewhere = source.is_some_and(|thread_key| {
+                    self.open_mod_conversation(&thread_key, Some(prompt.clone()), false, window, cx)
+                });
+                if !delivered_elsewhere {
+                    self.deliver_mod_message(&prompt, window, cx);
+                }
                 cx.notify();
             }
             event => {
@@ -665,6 +843,175 @@ impl ThreadView {
                 editor.insert_text(&format!("\n{prompt}"), window, cx);
             });
         }
+    }
+
+    fn set_mod_status(
+        &mut self,
+        mod_id: &str,
+        slot: SlotName,
+        status: CommandStatus,
+        cx: &mut Context<Self>,
+    ) {
+        self.mod_commands
+            .status
+            .insert((mod_id.to_string(), slot), status);
+        cx.notify();
+    }
+
+    /// Sends a prompt to the conversation that coordinates `run`, or starts one: a new
+    /// conversation that's then linked to the run, so later prompts and the run's own buttons
+    /// reach it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn route_mod_prompt(
+        &mut self,
+        mod_id: &str,
+        slot: SlotName,
+        prompt: Option<String>,
+        run: Option<String>,
+        new_conversation: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project_key = self.mod_project_key(cx);
+        let linked = match (&run, &project_key) {
+            (Some(run), Some(key)) if !new_conversation => ProjectModSlots::get(key, cx)
+                .run_conversation(run)
+                .map(str::to_string),
+            _ => None,
+        };
+        if let Some(thread_key) = linked
+            && self.open_mod_conversation(&thread_key, prompt.clone(), true, window, cx)
+        {
+            return;
+        }
+        let Some(prompt) = prompt else {
+            let run = run.unwrap_or_default();
+            self.set_mod_status(
+                mod_id,
+                slot,
+                CommandStatus::Failed(format!("No conversation is coordinating {run} yet.")),
+                cx,
+            );
+            return;
+        };
+        let link = run.zip(project_key);
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            let Some(workspace) = workspace.upgrade() else {
+                return;
+            };
+            let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) else {
+                return;
+            };
+            workspace.update(cx, |workspace, cx| {
+                workspace.focus_panel::<AgentPanel>(window, cx);
+            });
+            let title = link
+                .as_ref()
+                .map(|(run, _)| SharedString::from(format!("Run {run}")));
+            let thread_id = panel.update(cx, |panel, cx| {
+                let agent = panel.selected_agent(cx);
+                let thread_id = panel.create_thread_with_options(
+                    CreateThreadOptions {
+                        title,
+                        initial_content: Some(AgentInitialContent::ContentBlock {
+                            blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                                prompt,
+                            ))],
+                            auto_submit: true,
+                        }),
+                        ..CreateThreadOptions::default()
+                    },
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                );
+                panel.load_agent_thread(
+                    agent,
+                    thread_id,
+                    None,
+                    None,
+                    true,
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                );
+                thread_id
+            });
+            if let Some((run, project_key)) = link {
+                ProjectModSlots::update(&project_key, cx, |shared| {
+                    shared.link_run(&run, &thread_id.to_key_string());
+                    true
+                });
+            }
+        });
+    }
+
+    /// Sends `prompt` (if any) to another conversation of this project, opening it in the agent
+    /// panel when `show` is set or when it isn't loaded. Returns false when that conversation is
+    /// gone.
+    fn open_mod_conversation(
+        &mut self,
+        thread_key: &str,
+        prompt: Option<String>,
+        show: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(thread_id) = ThreadId::from_key_string(thread_key) else {
+            return false;
+        };
+        if thread_id == self.root_thread_id {
+            if let Some(prompt) = prompt {
+                self.deliver_mod_message(&prompt, window, cx);
+            }
+            return true;
+        }
+        let Some(agent) = ThreadMetadataStore::try_global(cx).and_then(|store| {
+            store
+                .read(cx)
+                .entry(thread_id)
+                .filter(|metadata| !metadata.archived)
+                .map(|metadata| Agent::from(metadata.agent_id.clone()))
+        }) else {
+            return false;
+        };
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            let Some(workspace) = workspace.upgrade() else {
+                return;
+            };
+            let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) else {
+                return;
+            };
+            let is_open = panel
+                .read(cx)
+                .conversation_view_for_id(&thread_id, cx)
+                .is_some();
+            if show {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.focus_panel::<AgentPanel>(window, cx);
+                });
+            }
+            if show || !is_open {
+                panel.update(cx, |panel, cx| {
+                    panel.load_agent_thread(
+                        agent,
+                        thread_id,
+                        None,
+                        None,
+                        show,
+                        AgentThreadSource::AgentPanel,
+                        window,
+                        cx,
+                    );
+                });
+            }
+            if let Some(prompt) = prompt {
+                deliver_when_open(panel, thread_id, prompt, window, cx);
+            }
+        });
+        true
     }
 
     /// Sends a message to the agent without touching the user's draft: right away when the agent

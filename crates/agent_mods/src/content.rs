@@ -387,6 +387,14 @@ pub struct Action {
     /// Passed to the command in the `GRAFT_INPUT` environment variable. Only with `command`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
+    /// Sends the prompt to the conversation that coordinates this run instead of this one,
+    /// starting that conversation (and linking it to the run) the first time. Without a prompt,
+    /// the button opens the run's conversation. Can use placeholders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    /// Sends the prompt to a new conversation instead of this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_conversation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     #[serde(default)]
@@ -442,6 +450,12 @@ pub struct MenuEntry {
     /// Passed to the command in the `GRAFT_INPUT` environment variable. Only with `command`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
+    /// Sends the prompt to this run's conversation; see `Action::run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    /// Sends the prompt to a new conversation instead of this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_conversation: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -950,6 +964,8 @@ impl Validator {
                 url: action.url.as_deref(),
                 command: action.command.as_deref(),
                 input: action.input.as_deref(),
+                run: action.run.as_deref(),
+                new_conversation: action.new_conversation,
             },
         )
     }
@@ -975,6 +991,8 @@ impl Validator {
                         url: entry.url.as_deref(),
                         command: entry.command.as_deref(),
                         input: entry.input.as_deref(),
+                        run: entry.run.as_deref(),
+                        new_conversation: entry.new_conversation,
                     },
                 )
             }
@@ -1123,9 +1141,34 @@ struct Target<'a> {
     url: Option<&'a str>,
     command: Option<&'a str>,
     input: Option<&'a str>,
+    run: Option<&'a str>,
+    new_conversation: bool,
 }
 
 fn validate_target(what: &str, target: Target) -> Result<()> {
+    if target.run.is_some() || target.new_conversation {
+        ensure!(
+            target.url.is_none() && target.command.is_none() && target.input.is_none(),
+            "{what} goes to another conversation, so it can only have a prompt"
+        );
+        if let Some(run) = target.run {
+            ensure!(!run.trim().is_empty(), "{what} has an empty run");
+            text_limit("run", run, MAX_LABEL_CHARS)?;
+        }
+        return match target.prompt {
+            Some(prompt) => {
+                ensure!(!prompt.trim().is_empty(), "{what} has an empty prompt");
+                text_limit("prompt", prompt, MAX_PROMPT_CHARS)
+            }
+            None => {
+                ensure!(
+                    target.run.is_some(),
+                    "{what} starts a new conversation, so it needs a prompt"
+                );
+                Ok(())
+            }
+        };
+    }
     if let Some(input) = target.input {
         ensure!(
             target.command.is_some(),
