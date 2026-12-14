@@ -96,6 +96,13 @@ Every item has a `type`.
 
 - `text` styles: `normal`, `bold`, `italic`, `small`, `mono`. Line breaks are kept.
 - `stat` shows a big number in the panel and `label value` in the band. Put a few in a row group.
+- A `pill` (and a card's `status`) can take a `color` instead of a tone: `gray`, `brown`, `red`,
+  `orange`, `yellow`, `green`, `teal`, `blue`, `indigo`, `purple`, `pink`, or a hex color such as
+  `#8b5a2b`.
+- A pill with a `menu` opens it when clicked: the same entries as a Menu (below), so each can send
+  a prompt or run a command. On a list row its entries can use `{{row.*}}`, on a card
+  `{{card.*}}`. Use it for things like changing a status:
+  `{"label": "To Do", "tone": "accent", "menu": [{"label": "Active", "command": "set-status", "input": "{{row.id}}|Active"}]}`.
 - `button` is an action (below).
 
 ### Actions

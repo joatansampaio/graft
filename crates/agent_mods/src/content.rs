@@ -386,13 +386,22 @@ pub struct FieldData {
     pub icon: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PillData {
     pub label: String,
     #[serde(default)]
     pub tone: Tone,
+    /// A color that replaces the tone's: one of `gray`, `brown`, `red`, `orange`, `yellow`,
+    /// `green`, `teal`, `blue`, `indigo`, `purple` or `pink`, or a hex color such as `#8b5a2b`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Entries that clicking the pill opens, such as the statuses it can change to. The same
+    /// entries as a menu's; on a list row they can use `{{row.*}}` placeholders, and on a card
+    /// `{{card.*}}`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub menu: Vec<MenuEntry>,
 }
 
 /// Something the user can click. Give exactly one of `prompt`, `url` or `command`.
@@ -588,6 +597,10 @@ pub struct CardStatus {
     pub label: String,
     #[serde(default)]
     pub tone: Tone,
+    /// A color that replaces the tone's, as for a pill's `color`. The tone still decides whether
+    /// the card counts as done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1061,7 +1074,23 @@ impl Validator {
 
     fn pill(&mut self, pill: &PillData) -> Result<()> {
         text_limit("pill label", &pill.label, MAX_LABEL_CHARS)?;
-        self.optional_icon(pill.icon.as_deref())
+        self.optional_icon(pill.icon.as_deref())?;
+        if let Some(color) = &pill.color {
+            parse_color(color)?;
+        }
+        for entry in &pill.menu {
+            self.count()?;
+            self.menu_entry(entry)?;
+        }
+        Ok(())
+    }
+
+    fn card_status(&self, status: &CardStatus) -> Result<()> {
+        text_limit("card status", &status.label, MAX_LABEL_CHARS)?;
+        if let Some(color) = &status.color {
+            parse_color(color)?;
+        }
+        Ok(())
     }
 
     fn action(&mut self, action: &Action) -> Result<()> {
@@ -1187,7 +1216,7 @@ impl Validator {
         self.optional_icon(card.icon.as_deref())?;
         self.optional_url(card.url.as_deref())?;
         if let Some(status) = &card.status {
-            text_limit("card status", &status.label, MAX_LABEL_CHARS)?;
+            self.card_status(status)?;
         }
         if let Some(progress) = card.progress {
             validate_fraction(progress)?;
@@ -1249,7 +1278,7 @@ impl CardPatch {
         validator.optional_icon(self.icon.as_deref())?;
         validator.optional_url(self.url.as_deref())?;
         if let Some(status) = &self.status {
-            text_limit("card status", &status.label, MAX_LABEL_CHARS)?;
+            validator.card_status(status)?;
         }
         if let Some(progress) = self.progress {
             validate_fraction(progress)?;
@@ -1397,6 +1426,51 @@ fn validate_id(id: &str) -> Result<()> {
         "ids must be 1 to {MAX_ID_CHARS} characters, got {id:?}"
     );
     Ok(())
+}
+
+/// Named pill colors as hue (degrees), saturation and lightness, picked to read on light and dark
+/// themes.
+const NAMED_COLORS: &[(&str, f32, f32, f32)] = &[
+    ("gray", 220., 0.09, 0.55),
+    ("brown", 28., 0.42, 0.48),
+    ("red", 0., 0.7, 0.58),
+    ("orange", 28., 0.85, 0.56),
+    ("yellow", 45., 0.85, 0.5),
+    ("green", 140., 0.5, 0.45),
+    ("teal", 175., 0.6, 0.4),
+    ("blue", 215., 0.75, 0.58),
+    ("indigo", 235., 0.6, 0.62),
+    ("purple", 270., 0.55, 0.62),
+    ("pink", 330., 0.7, 0.62),
+];
+
+/// Parses a pill color: a name from [`NAMED_COLORS`], or `#rgb` / `#rrggbb`.
+pub fn parse_color(color: &str) -> Result<gpui::Hsla> {
+    let color = color.trim();
+    if let Some((_, hue, saturation, lightness)) = NAMED_COLORS
+        .iter()
+        .find(|(name, ..)| name.eq_ignore_ascii_case(color))
+    {
+        return Ok(gpui::hsla(hue / 360., *saturation, *lightness, 1.));
+    }
+    let invalid = || {
+        anyhow::anyhow!(
+            "unknown color {color:?}; use one of {} or a hex color such as #8b5a2b",
+            NAMED_COLORS
+                .iter()
+                .map(|(name, ..)| *name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let hex = color.strip_prefix('#').ok_or_else(invalid)?;
+    let hex = match hex.len() {
+        6 => hex.to_string(),
+        3 => hex.chars().flat_map(|digit| [digit, digit]).collect(),
+        _ => return Err(invalid()),
+    };
+    let value = u32::from_str_radix(&hex, 16).map_err(|_| invalid())?;
+    Ok(gpui::rgb(value).into())
 }
 
 pub fn parse_icon(name: &str) -> Result<IconName> {

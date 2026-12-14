@@ -3,7 +3,7 @@ use crate::{
     ListRow, MenuEntry, MenuEntryKind, OpenFile, PillData, QuestionData, SelectData, SelectStyle,
     SlotContent, SlotItem, SlotName, Step, StepState, Tab, TextStyle, Tone, cards_progress,
     expand_card_prompt, expand_cards_prompt, expand_input_placeholders, expand_list_prompt,
-    expand_row_prompt, parse_icon, row_key,
+    expand_row_prompt, parse_color, parse_icon, row_key,
 };
 use collections::{BTreeSet, HashMap};
 use component::{Component, ComponentScope, example_group_with_title, single_example};
@@ -618,7 +618,7 @@ impl SlotView {
                 .weight(FontWeight::SEMIBOLD)
                 .into_any_element(),
             SlotItem::Field(field) => self.render_field(field, path),
-            SlotItem::Pill(pill) => render_pill(pill, cx),
+            SlotItem::Pill(pill) => self.render_pill(pill, path, &no_placeholders, cx),
             SlotItem::Stat {
                 label,
                 value,
@@ -975,6 +975,7 @@ impl SlotView {
                         label: format!("Answered: {answer}"),
                         tone: Tone::Success,
                         icon: Some("check".to_string()),
+                        ..PillData::default()
                     },
                     cx,
                 )),
@@ -1564,7 +1565,14 @@ impl SlotView {
                                     )
                                 }),
                         )
-                        .children(row.pills.iter().map(|pill| render_pill(pill, cx)))
+                        // Pills with a menu sit outside the row, so clicking one doesn't also
+                        // click the row.
+                        .children(
+                            row.pills
+                                .iter()
+                                .filter(|pill| pill.menu.is_empty())
+                                .map(|pill| render_pill(pill, cx)),
+                        )
                 };
                 let row_element = if row.menu.is_empty() {
                     let event = Self::row_event(row);
@@ -1605,6 +1613,16 @@ impl SlotView {
                         )
                     })
                     .child(row_element)
+                    .children(row.pills.iter().enumerate().filter_map(|(pill_index, pill)| {
+                        (!pill.menu.is_empty()).then(|| {
+                            self.render_pill(
+                                pill,
+                                &format!("{row_path}-pill-{pill_index}"),
+                                &|text| expand_row_prompt(text, row),
+                                cx,
+                            )
+                        })
+                    }))
                     .children(
                         row.actions
                             .iter()
@@ -1669,6 +1687,53 @@ impl SlotView {
                         ))
                     }),
             )
+            .into_any_element()
+    }
+
+    /// A pill; one with a `menu` opens it when clicked.
+    fn render_pill(
+        &self,
+        pill: &PillData,
+        path: &str,
+        expand: &dyn Fn(&str) -> String,
+        cx: &App,
+    ) -> AnyElement {
+        if pill.menu.is_empty() {
+            return render_pill(pill, cx);
+        }
+        let entries = Rc::new(Self::dropdown_entries(&pill.menu, expand));
+        let on_event = self.on_event.clone();
+        let form = self.form.clone();
+        let anchor = if self.is_band() {
+            gpui::Anchor::BottomRight
+        } else {
+            gpui::Anchor::TopRight
+        };
+        PopoverMenu::new(self.element_id(&format!("{path}-menu")))
+            .trigger(
+                ButtonLike::new(self.element_id(&format!("{path}-trigger")))
+                    .style(ButtonStyle::Subtle)
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .child(render_pill(pill, cx))
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                    ),
+            )
+            .anchor(anchor)
+            .menu(move |window, cx| {
+                Some(build_context_menu(
+                    entries.clone(),
+                    on_event.clone(),
+                    form.clone(),
+                    window,
+                    cx,
+                ))
+            })
             .into_any_element()
     }
 
@@ -2062,7 +2127,14 @@ impl SlotView {
                     h_flex()
                         .gap_1()
                         .flex_wrap()
-                        .children(card.pills.iter().map(|pill| render_pill(pill, cx))),
+                        .children(card.pills.iter().enumerate().map(|(pill_index, pill)| {
+                            self.render_pill(
+                                pill,
+                                &format!("{path}-pill-{pill_index}"),
+                                &|text| expand_card_prompt(text, card),
+                                cx,
+                            )
+                        })),
                 )
             })
             .when_some(card.subtitle.clone(), |this, subtitle| {
@@ -2333,14 +2405,23 @@ fn render_text(text: &str, tone: Tone, style: TextStyle, cx: &App) -> AnyElement
 }
 
 fn render_pill(pill: &PillData, cx: &App) -> AnyElement {
-    Chip::new(pill.label.clone())
+    let chip = Chip::new(pill.label.clone())
         .label_size(LabelSize::XSmall)
-        .label_color(tone_color(pill.tone))
-        .when_some(icon_for(pill.icon.as_deref()), |chip, icon| chip.icon(icon))
-        .when_some(tone_background(pill.tone, cx), |chip, background| {
-            chip.bg_color(background)
-        })
-        .into_any_element()
+        .when_some(icon_for(pill.icon.as_deref()), |chip, icon| chip.icon(icon));
+    // The color was checked when the content arrived, so a parse failure can't happen here.
+    match pill.color.as_deref().and_then(|color| parse_color(color).ok()) {
+        Some(color) => chip
+            .label_color(Color::Custom(color))
+            .icon_color(Color::Custom(color))
+            .bg_color(color.opacity(0.16))
+            .border_color(color.opacity(0.35)),
+        None => chip
+            .label_color(tone_color(pill.tone))
+            .when_some(tone_background(pill.tone, cx), |chip, background| {
+                chip.bg_color(background)
+            }),
+    }
+    .into_any_element()
 }
 
 fn render_status(status: &CardStatus, cx: &App) -> AnyElement {
@@ -2348,7 +2429,8 @@ fn render_status(status: &CardStatus, cx: &App) -> AnyElement {
         &PillData {
             label: status.label.clone(),
             tone: status.tone,
-            icon: None,
+            color: status.color.clone(),
+            ..PillData::default()
         },
         cx,
     )

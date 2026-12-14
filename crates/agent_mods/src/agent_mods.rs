@@ -817,6 +817,7 @@ mod tests {
                     label: "Open".into(),
                     tone: Tone::Neutral,
                     icon: None,
+                    ..PillData::default()
                 })],
                 ..SlotContent::default()
             }),
@@ -928,6 +929,7 @@ mod tests {
             status: Some(CardStatus {
                 label: status.into(),
                 tone: Tone::Accent,
+                color: None,
             }),
             ..CardPatch::default()
         };
@@ -975,6 +977,7 @@ mod tests {
                     status: Some(CardStatus {
                         label: "Done".into(),
                         tone: Tone::Success,
+                        color: None,
                     }),
                     ..Card::default()
                 },
@@ -1040,6 +1043,7 @@ mod tests {
             status: tone.map(|tone| CardStatus {
                 label: String::new(),
                 tone,
+                color: None,
             }),
             ..Card::default()
         };
@@ -1178,6 +1182,42 @@ mod tests {
             json!([{"type": "question", "id": "q", "text": "A?"}, {"type": "question", "id": "q", "text": "B?"}]),
             json!([{"type": "list", "selectable": true, "rows": [],
                     "actions": [{"label": "Go", "url": "file:///etc"}]}]),
+        ] {
+            assert!(content(bad.clone()).validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pill_colors_and_menus_are_checked() {
+        let content = |items: serde_json::Value| {
+            serde_json::from_value::<SlotContent>(json!({ "items": items }))
+                .expect("content parses")
+        };
+        let valid = content(json!([
+            {"type": "pill", "label": "Dev Done", "color": "brown"},
+            {"type": "pill", "label": "Custom", "color": "#8b5a2b"},
+            {"type": "pill", "label": "Short", "color": "#abc"},
+            {"type": "list", "rows": [{"id": "NMO-1", "title": "NMO-1", "pills": [
+                {"label": "To Do", "tone": "accent", "menu": [
+                    {"kind": "header", "label": "Change status"},
+                    {"label": "Dev Done", "command": "set-status", "input": "{{row.id}}|Dev Done"}
+                ]}
+            ]}]},
+            {"type": "cards", "id": "c", "cards": [{"id": "a", "title": "A",
+                "status": {"label": "Waiting", "color": "Purple"}}]}
+        ]));
+        assert_eq!(
+            valid.validated_commands().expect("pills are valid"),
+            BTreeSet::from_iter(["set-status".to_string()])
+        );
+
+        for bad in [
+            json!([{"type": "pill", "label": "x", "color": "chartreuse"}]),
+            json!([{"type": "pill", "label": "x", "color": "#12345"}]),
+            json!([{"type": "pill", "label": "x", "color": "#ggg"}]),
+            json!([{"type": "pill", "label": "x", "menu": [{"label": "Nowhere"}]}]),
+            json!([{"type": "cards", "id": "c", "cards": [{"id": "a", "title": "A",
+                "status": {"label": "x", "color": "beige"}}]}]),
         ] {
             assert!(content(bad.clone()).validate().is_err(), "{bad}");
         }
@@ -1358,6 +1398,7 @@ mod tests {
                 label: "shares Ledger.cs".into(),
                 tone: Tone::Warning,
                 icon: None,
+                ..PillData::default()
             }]),
             ..CardPatch::default()
         }
@@ -1371,6 +1412,7 @@ mod tests {
                     label: "x".into(),
                     tone: Tone::Muted,
                     icon: Some("no_such_icon".into()),
+                    ..PillData::default()
                 }]),
                 ..CardPatch::default()
             }
