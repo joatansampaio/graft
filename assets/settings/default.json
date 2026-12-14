@@ -1175,6 +1175,11 @@
     //
     // Default: 0
     "commit_title_max_length": 0,
+    // Whether the uncommitted changes diff shows only the file last picked in
+    // the Git panel, instead of every changed file.
+    //
+    // Default: false
+    "project_diff_single_file": false,
     // Default action when clicking a changed file in the Git panel.
     //
     // Choices: project_diff, file_diff, view_file

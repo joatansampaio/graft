@@ -57,6 +57,8 @@ pub struct DiffMultibuffer {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
     pending_scroll: Option<PathKey>,
+    file_filter: Option<RepoPath>,
+    scroll_to_top_after_refresh: bool,
     review_comment_count: usize,
     empty_label: SharedString,
     _task: Task<Result<()>>,
@@ -169,6 +171,8 @@ impl DiffMultibuffer {
             multibuffer,
             buffer_subscriptions: Default::default(),
             pending_scroll: None,
+            file_filter: None,
+            scroll_to_top_after_refresh: false,
             review_comment_count: 0,
             empty_label: empty_label.into(),
             _task: task,
@@ -195,6 +199,37 @@ impl DiffMultibuffer {
         self.branch_diff.update(cx, |branch_diff, cx| {
             branch_diff.set_repo(repo, cx);
         });
+    }
+
+    /// Limits the diff to one file, or shows every changed file when `None`.
+    pub(crate) fn set_file_filter(
+        &mut self,
+        file_filter: Option<RepoPath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_filter == file_filter {
+            return;
+        }
+        if file_filter.is_none() {
+            // Keep the file that was shown alone in view as the others come back.
+            self.pending_scroll = self
+                .multibuffer
+                .read(cx)
+                .snapshot(cx)
+                .buffers_with_paths()
+                .next()
+                .map(|(_, path_key)| path_key.clone());
+        }
+        // Removing the other files leaves the scroll position wherever the
+        // shown file used to be.
+        self.scroll_to_top_after_refresh = file_filter.is_some();
+        self.file_filter = file_filter;
+        self._task = window.spawn(cx, {
+            let this = cx.weak_entity();
+            async |cx| Self::refresh(this, cx).await
+        });
+        cx.notify();
     }
 
     pub(crate) fn is_dirty(&self, cx: &App) -> bool {
@@ -623,6 +658,13 @@ impl DiffMultibuffer {
             if let Some(repo) = repo {
                 let repo = repo.read(cx);
                 for diff_buffer in buffers_to_load {
+                    if this
+                        .file_filter
+                        .as_ref()
+                        .is_some_and(|file_filter| *file_filter != diff_buffer.repo_path)
+                    {
+                        continue;
+                    }
                     live_repo_paths.insert(diff_buffer.repo_path.clone());
                     let path_key = project_diff_path_key(
                         &repo,
@@ -701,7 +743,7 @@ impl DiffMultibuffer {
                 })?;
             }
         }
-        this.update(cx, |this, cx| {
+        this.update_in(cx, |this, window, cx| {
             if !buffers_to_fold.is_empty() {
                 this.editor.update(cx, |editor, cx| {
                     editor
@@ -713,6 +755,23 @@ impl DiffMultibuffer {
             // waits for the refresh that brings them.
             if !list_was_loading {
                 this.pending_scroll.take();
+            }
+            if std::mem::take(&mut this.scroll_to_top_after_refresh) {
+                this.editor.update(cx, |editor, cx| {
+                    editor.rhs_editor().update(cx, |editor, cx| {
+                        editor.change_selections(
+                            SelectionEffects::no_scroll(),
+                            window,
+                            cx,
+                            |selections| {
+                                selections.select_ranges([
+                                    multi_buffer::Anchor::Min..multi_buffer::Anchor::Min
+                                ])
+                            },
+                        );
+                        editor.set_scroll_position(gpui::Point::default(), window, cx);
+                    });
+                });
             }
             cx.notify();
         })?;

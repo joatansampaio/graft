@@ -992,6 +992,12 @@ pub struct GitPanelSettingsContent {
     /// Default: 0
     pub commit_title_max_length: Option<usize>,
 
+    /// Whether the uncommitted changes diff shows only the file last picked in
+    /// the Git panel, instead of every changed file.
+    ///
+    /// Default: false
+    pub project_diff_single_file: Option<bool>,
+
     /// Default action when clicking a changed file in the Git panel.
     ///
     /// Default: project_diff

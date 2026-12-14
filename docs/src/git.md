@@ -67,6 +67,20 @@ All of the changes displayed in the Project Diff behave exactly the same as any 
 
 You can stage or unstage each hunk as well as a whole file by hitting the buttons on the tab bar or their corresponding keybindings.
 
+### Single File Mode
+
+To review one file at a time, click the single file button next to the unified and split buttons in the diff toolbar. The Project Diff then shows only the file under the cursor, and clicking another file in the Git Panel switches the diff to that file. Click the button again to go back to showing every changed file.
+
+The choice is saved, so the diff stays in single file mode until you turn it off. You can also set it in your `settings.json`:
+
+```json
+{
+  "git_panel": {
+    "project_diff_single_file": true
+  }
+}
+```
+
 ### Word Diff Highlighting
 
 By default, Zed highlights changed words within modified lines to make it easier to spot exactly what changed. To disable this globally, open the Settings Editor and go to **Languages & Tools > Miscellaneous**, then turn off **Word Diff Enabled**.

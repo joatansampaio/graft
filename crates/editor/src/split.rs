@@ -1,5 +1,6 @@
 use std::{
     ops::{Range, RangeInclusive},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -432,7 +433,13 @@ impl DiffStyleControls {
 }
 
 impl RenderOnce for DiffStyleControls {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
+        let extra_control = self
+            .splittable_editor
+            .read(cx)
+            .extra_diff_style_control
+            .clone()
+            .map(|render_control| render_control(window, cx));
         let editor = self.splittable_editor.read(cx);
         let diff_view_style = editor.diff_view_style();
         let is_split_set = diff_view_style == DiffViewStyle::Split;
@@ -447,6 +454,7 @@ impl RenderOnce for DiffStyleControls {
 
         h_flex()
             .gap_1()
+            .children(extra_control)
             .child(
                 IconButton::new("diff-style-unified", IconName::DiffUnified)
                     .icon_size(IconSize::Small)
@@ -532,6 +540,7 @@ pub struct SplittableEditor {
     /// mode, regardless of the current diff view style setting.
     too_narrow_for_split: bool,
     last_width: Option<Pixels>,
+    extra_diff_style_control: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -693,8 +702,18 @@ impl SplittableEditor {
             searched_side: None,
             too_narrow_for_split: false,
             last_width: None,
+            extra_diff_style_control: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Adds a control rendered next to the unified/split buttons, for views
+    /// that need a toggle of their own there.
+    pub fn set_extra_diff_style_control(
+        &mut self,
+        render_control: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
+    ) {
+        self.extra_diff_style_control = Some(Rc::new(render_control));
     }
 
     pub fn split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
