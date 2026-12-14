@@ -501,6 +501,10 @@ impl ThreadView {
         match event {
             ModEvent::Prompt(prompt) => self.send_mod_prompt(&prompt, window, cx),
             ModEvent::OpenUrl(url) => cx.open_url(&url),
+            ModEvent::OpenFile { path, line } => self.open_mod_file(&path, line, window, cx),
+            ModEvent::OpenDiff => {
+                window.dispatch_action(Box::new(zed_actions::git::ViewUncommittedChanges), cx)
+            }
             ModEvent::RunCommand { command, input } => {
                 self.run_mod_command(mod_id, Some(slot), &command, input, window, cx)
             }
@@ -843,6 +847,31 @@ impl ThreadView {
                 editor.insert_text(&format!("\n{prompt}"), window, cx);
             });
         }
+    }
+
+    /// Opens a file named by a mod, relative to the project's folder unless it's absolute.
+    pub(crate) fn open_mod_file(
+        &mut self,
+        path: &str,
+        line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = PathBuf::from(path);
+        let abs_path = if path.is_absolute() {
+            path
+        } else {
+            match self.project_dir(cx) {
+                Some(project_dir) => project_dir.join(path),
+                None => return,
+            }
+        };
+        let point = line.map(|line| language::Point::new(line.saturating_sub(1), 0));
+        self.workspace
+            .update(cx, |workspace, cx| {
+                crate::open_abs_path_at_point(workspace, abs_path, point, window, cx);
+            })
+            .log_err();
     }
 
     fn set_mod_status(

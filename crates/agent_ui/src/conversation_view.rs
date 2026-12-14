@@ -7633,6 +7633,63 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_mod_buttons_open_project_files_at_a_line(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            util::path!("/project"),
+            serde_json::json!({"src": {"ledger.rs": "one\ntwo\nthree\n"}}),
+        )
+        .await;
+        let project = Project::test(fs, [Path::new(util::path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
+        let connection_store =
+            cx.update(|_window, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
+        let conversation_view = cx.update(|window, cx| {
+            cx.new(|cx| {
+                ConversationView::new(
+                    Rc::new(StubAgentServer::new(StubAgentConnection::new())),
+                    connection_store,
+                    Agent::Custom { id: "Test".into() },
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    workspace.downgrade(),
+                    project.clone(),
+                    Some(thread_store),
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+
+        active_thread(&conversation_view, cx).update_in(cx, |view, window, cx| {
+            view.open_mod_file("src/ledger.rs", Some(3), window, cx);
+        });
+        cx.run_until_parked();
+
+        let editor = workspace
+            .read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+            .expect("the file opened in an editor");
+        editor.update_in(cx, |editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let cursor = editor
+                .selections
+                .newest::<language::Point>(&snapshot.display_snapshot)
+                .head();
+            assert_eq!(cursor.row, 2, "the cursor is on line 3");
+            assert!(editor.buffer().read(cx).title(cx).contains("ledger.rs"));
+        });
+    }
+
+    #[gpui::test]
     async fn test_queue_resumes_after_stop_and_new_message(cx: &mut TestAppContext) {
         init_test(cx);
 

@@ -271,6 +271,9 @@ pub struct QuestionData {
     /// The answer, once you have it. An answered question shows it instead of the options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    /// The code the question is about; the question gets a "Show code" button that opens it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<OpenFile>,
 }
 
 fn default_true() -> bool {
@@ -395,6 +398,19 @@ pub struct Action {
     /// Sends the prompt to a new conversation instead of this one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub new_conversation: bool,
+    /// Opens a file of the project in the editor instead, such as the code a question is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<OpenFile>,
+    /// Opens the project's uncommitted changes in the diff view instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diff: bool,
+    /// Asks the user to confirm with this question in a dialog before the action runs. Use it
+    /// for actions that are hard to undo, such as committing or pushing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+    /// More text for the confirmation dialog, such as what will be pushed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     #[serde(default)]
@@ -456,6 +472,28 @@ pub struct MenuEntry {
     /// Sends the prompt to a new conversation instead of this one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub new_conversation: bool,
+    /// Opens a file of the project in the editor instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<OpenFile>,
+    /// Opens the project's uncommitted changes in the diff view instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diff: bool,
+    /// Asks the user to confirm with this question before the entry runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+    /// More text for the confirmation dialog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_detail: Option<String>,
+}
+
+/// A file to open in the editor.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OpenFile {
+    /// Relative to the project's folder, or absolute.
+    pub path: String,
+    /// The line to put the cursor on, counting from 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -926,9 +964,27 @@ impl Validator {
                     question.answer.as_deref(),
                     MAX_TEXT_CHARS,
                 )?;
+                if let Some(location) = &question.location {
+                    validate_open_file(location)?;
+                }
             }
         }
         Ok(())
+    }
+
+    fn confirmation(&self, label: &str, confirm: Option<&str>, detail: Option<&str>) -> Result<()> {
+        if let Some(confirm) = confirm {
+            ensure!(
+                !confirm.trim().is_empty(),
+                "{label:?} has an empty confirmation question"
+            );
+            text_limit("confirmation", confirm, MAX_LABEL_CHARS)?;
+        }
+        ensure!(
+            detail.is_none() || confirm.is_some(),
+            "{label:?} has a confirm_detail but no confirm question"
+        );
+        self.optional_text("confirmation detail", detail, MAX_TEXT_CHARS)
     }
 
     fn form_id(&mut self, id: &str) -> Result<()> {
@@ -957,6 +1013,11 @@ impl Validator {
         text_limit("action label", &action.label, MAX_LABEL_CHARS)?;
         self.optional_icon(action.icon.as_deref())?;
         self.optional_text("action tooltip", action.tooltip.as_deref(), MAX_LABEL_CHARS)?;
+        self.confirmation(
+            &action.label,
+            action.confirm.as_deref(),
+            action.confirm_detail.as_deref(),
+        )?;
         validate_target(
             &format!("action {:?}", action.label),
             Target {
@@ -966,6 +1027,8 @@ impl Validator {
                 input: action.input.as_deref(),
                 run: action.run.as_deref(),
                 new_conversation: action.new_conversation,
+                open: action.open.as_ref(),
+                diff: action.diff,
             },
         )
     }
@@ -984,6 +1047,11 @@ impl Validator {
             MenuEntryKind::Entry => {
                 ensure!(!entry.label.trim().is_empty(), "a menu entry needs a label");
                 text_limit("menu entry label", &entry.label, MAX_LABEL_CHARS)?;
+                self.confirmation(
+                    &entry.label,
+                    entry.confirm.as_deref(),
+                    entry.confirm_detail.as_deref(),
+                )?;
                 validate_target(
                     &format!("menu entry {:?}", entry.label),
                     Target {
@@ -993,6 +1061,8 @@ impl Validator {
                         input: entry.input.as_deref(),
                         run: entry.run.as_deref(),
                         new_conversation: entry.new_conversation,
+                        open: entry.open.as_ref(),
+                        diff: entry.diff,
                     },
                 )
             }
@@ -1143,9 +1213,41 @@ struct Target<'a> {
     input: Option<&'a str>,
     run: Option<&'a str>,
     new_conversation: bool,
+    open: Option<&'a OpenFile>,
+    diff: bool,
+}
+
+fn validate_open_file(open: &OpenFile) -> Result<()> {
+    ensure!(!open.path.trim().is_empty(), "a file to open needs a path");
+    text_limit("file path", &open.path, MAX_TEXT_CHARS)?;
+    ensure!(
+        open.line.is_none_or(|line| line >= 1),
+        "lines count from 1, got 0 for {:?}",
+        open.path
+    );
+    Ok(())
 }
 
 fn validate_target(what: &str, target: Target) -> Result<()> {
+    if target.open.is_some() || target.diff {
+        ensure!(
+            target.open.is_none() || !target.diff,
+            "{what} has both open and diff; give one"
+        );
+        ensure!(
+            target.prompt.is_none()
+                && target.url.is_none()
+                && target.command.is_none()
+                && target.input.is_none()
+                && target.run.is_none()
+                && !target.new_conversation,
+            "{what} opens a file or the diff, so it can't also have a prompt, url, command or run"
+        );
+        return match target.open {
+            Some(open) => validate_open_file(open),
+            None => Ok(()),
+        };
+    }
     if target.run.is_some() || target.new_conversation {
         ensure!(
             target.url.is_none() && target.command.is_none() && target.input.is_none(),

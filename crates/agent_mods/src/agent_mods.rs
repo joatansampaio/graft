@@ -1280,6 +1280,42 @@ mod tests {
     }
 
     #[test]
+    fn open_diff_and_confirmations_are_checked() {
+        let content = |action: serde_json::Value| {
+            serde_json::from_value::<SlotContent>(json!({"actions": [action]}))
+                .expect("content parses")
+        };
+        for valid in [
+            json!({"label": "Show code", "open": {"path": "src/ledger.rs", "line": 88}}),
+            json!({"label": "View diff", "diff": true}),
+            json!({"label": "Commit and push", "prompt": "Commit and push.",
+                   "confirm": "Commit 3 work items and push?",
+                   "confirm_detail": "3 commits, 8 files to origin/main"}),
+        ] {
+            content(valid.clone())
+                .validate()
+                .unwrap_or_else(|error| panic!("{valid}: {error}"));
+        }
+        for invalid in [
+            json!({"label": "Both", "open": {"path": "a.rs"}, "diff": true}),
+            json!({"label": "Both", "open": {"path": "a.rs"}, "prompt": "Go."}),
+            json!({"label": "Both", "diff": true, "url": "https://example.com"}),
+            json!({"label": "No path", "open": {"path": " "}}),
+            json!({"label": "Line zero", "open": {"path": "a.rs", "line": 0}}),
+            json!({"label": "Detail only", "prompt": "Go.", "confirm_detail": "Why"}),
+            json!({"label": "Empty", "prompt": "Go.", "confirm": " "}),
+        ] {
+            assert!(content(invalid.clone()).validate().is_err(), "{invalid}");
+        }
+        let question = serde_json::from_value::<SlotContent>(json!({"items": [
+            {"type": "question", "id": "q", "text": "Sort by GP?",
+             "location": {"path": "src/ledger.rs", "line": 0}}
+        ]}))
+        .expect("content parses");
+        assert!(question.validate().is_err());
+    }
+
+    #[test]
     fn row_menus_are_checked() {
         let content = |row: serde_json::Value| {
             serde_json::from_value::<SlotContent>(json!({

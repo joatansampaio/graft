@@ -132,6 +132,37 @@ Placeholders that Graft fills in when the user clicks:
 - anywhere in the slot: `{{input.<id>}}`, what the user typed in that input or picked in that
   select (see "Forms")
 
+#### Opening code, the diff, and confirming first
+
+Instead of a prompt, an action (or menu entry) can open a file with `open` (`path` relative to the
+project's folder or absolute, `line` from 1), or the project's uncommitted changes with
+`diff: true`; both work without a message to you. A question's `location` adds a "Show code"
+button. Give actions that are hard to undo a `confirm` question (and optionally
+`confirm_detail`): Graft asks in a dialog, with the action's label as the confirm button, before
+it runs.
+
+```json
+{
+  "mod_id": "my-mod",
+  "slot": "panel",
+  "content": {
+    "title": "Ready to commit",
+    "items": [
+      {"type": "question", "id": "kr714-2", "title": "KR-714 #2", "text": "Keep the fallback sort?",
+       "options": [{"label": "Keep", "recommended": true}, {"label": "Remove"}],
+       "location": {"path": "src/Commissions/MyCommissionPlans.vue", "line": 88}},
+      {"type": "group", "layout": "row", "items": [
+        {"type": "button", "label": "Commit and push", "style": "primary",
+         "prompt": "Commit the three work items and push.",
+         "confirm": "Commit 3 work items and push to origin/main?",
+         "confirm_detail": "430 tests and 6 e2e specs pass."},
+        {"type": "button", "label": "View diff", "icon": "file_code", "diff": true}
+      ]}
+    ]
+  }
+}
+```
+
 #### Runs: prompts for another conversation
 
 To keep one coordinating conversation per piece of work, give a prompt action a `run`: an id for

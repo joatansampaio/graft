@@ -1,6 +1,6 @@
 use crate::{
     Action, ActionStyle, Card, CardStatus, CardsBlock, ChecklistItem, FieldData, InputData, Layout,
-    ListRow, MenuEntry, MenuEntryKind, PillData, QuestionData, SelectData, SelectStyle,
+    ListRow, MenuEntry, MenuEntryKind, OpenFile, PillData, QuestionData, SelectData, SelectStyle,
     SlotContent, SlotItem, SlotName, Tab, TextStyle, Tone, cards_progress, expand_card_prompt,
     expand_cards_prompt, expand_input_placeholders, expand_list_prompt, expand_row_prompt,
     parse_icon, row_key,
@@ -24,6 +24,13 @@ use ui_input::InputField;
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModEvent {
     Prompt(String),
+    /// Opens a file of the project, relative to its folder or absolute, at a line (from 1).
+    OpenFile {
+        path: String,
+        line: Option<u32>,
+    },
+    /// Opens the project's uncommitted changes.
+    OpenDiff,
     /// A prompt for another conversation: the one that coordinates `run`, or a new one. Without a
     /// prompt, it opens the run's conversation.
     Route {
@@ -84,6 +91,8 @@ impl ModUiState {
     pub fn apply(&mut self, event: &ModEvent) {
         match event {
             ModEvent::Prompt(_)
+            | ModEvent::OpenFile { .. }
+            | ModEvent::OpenDiff
             | ModEvent::Route { .. }
             | ModEvent::OpenUrl(_)
             | ModEvent::RunCommand { .. } => {}
@@ -425,6 +434,43 @@ impl SlotView {
         }
     }
 
+    fn open_event(
+        open: Option<&OpenFile>,
+        diff: bool,
+        expand: &dyn Fn(&str) -> String,
+    ) -> Option<ModEvent> {
+        if diff {
+            return Some(ModEvent::OpenDiff);
+        }
+        open.map(|open| ModEvent::OpenFile {
+            path: expand(&open.path),
+            line: open.line,
+        })
+    }
+
+    /// Like [`Self::handler`], but asks the user first when the action has a confirmation.
+    fn confirmed_handler(
+        &self,
+        event: ModEvent,
+        confirmation: Option<Confirmation>,
+    ) -> Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static> {
+        let Some(confirmation) = confirmation else {
+            return Box::new(self.handler(event));
+        };
+        let on_event = self.on_event.clone();
+        let form = self.form.clone();
+        Box::new(move |_, window, cx| {
+            if let Some(on_event) = &on_event {
+                confirmation.ask(
+                    form.fill_event(event.clone(), cx),
+                    on_event.clone(),
+                    window,
+                    cx,
+                );
+            }
+        })
+    }
+
     fn route_event(
         prompt: Option<&String>,
         run: Option<&String>,
@@ -502,19 +548,22 @@ impl SlotView {
             ActionStyle::Subtle => ButtonStyle::Subtle,
             ActionStyle::Danger => ButtonStyle::Tinted(TintColor::Error),
         };
-        let event = Self::route_event(
-            action.prompt.as_ref(),
-            action.run.as_ref(),
-            action.new_conversation,
-            expand,
-        )
-        .or_else(|| Self::command_event(action.command.as_ref(), action.input.as_ref(), expand))
-        .or_else(|| {
-            Self::target_event(
-                action.prompt.as_deref().map(|prompt| expand(prompt)),
-                action.url.clone(),
-            )
-        });
+        let event = Self::open_event(action.open.as_ref(), action.diff, expand)
+            .or_else(|| {
+                Self::route_event(
+                    action.prompt.as_ref(),
+                    action.run.as_ref(),
+                    action.new_conversation,
+                    expand,
+                )
+            })
+            .or_else(|| Self::command_event(action.command.as_ref(), action.input.as_ref(), expand))
+            .or_else(|| {
+                Self::target_event(
+                    action.prompt.as_deref().map(|prompt| expand(prompt)),
+                    action.url.clone(),
+                )
+            });
         Button::new(self.element_id(path), action.label.clone())
             .style(style)
             .label_size(LabelSize::Small)
@@ -525,7 +574,12 @@ impl SlotView {
                 button.tooltip(Tooltip::text(tooltip))
             })
             .disabled(self.on_event.is_none() || event.is_none())
-            .when_some(event, |button, event| button.on_click(self.handler(event)))
+            .when_some(event, |button, event| {
+                button.on_click(self.confirmed_handler(
+                    event,
+                    Confirmation::new(&action.label, &action.confirm, &action.confirm_detail),
+                ))
+            })
             .into_any_element()
     }
 
@@ -897,6 +951,23 @@ impl SlotView {
                     ),
             )
             .child(Label::new(question.text.clone()).size(LabelSize::Small))
+            .when_some(question.location.clone(), |this, location| {
+                this.child(
+                    Button::new(self.element_id(&format!("{path}-location")), "Show code")
+                        .style(ButtonStyle::Subtle)
+                        .label_size(LabelSize::Small)
+                        .start_icon(Icon::new(IconName::Code).size(IconSize::XSmall))
+                        .tooltip(Tooltip::text(match location.line {
+                            Some(line) => format!("{}:{line}", location.path),
+                            None => location.path.clone(),
+                        }))
+                        .disabled(self.on_event.is_none())
+                        .on_click(self.handler(ModEvent::OpenFile {
+                            path: location.path,
+                            line: location.line,
+                        })),
+                )
+            })
             .map(|this| match &answer {
                 Some(answer) => this.child(render_pill(
                     &PillData {
@@ -1242,21 +1313,29 @@ impl SlotView {
                 detail: entry.detail.clone(),
                 tone: entry.tone,
                 icon: icon_for(entry.icon.as_deref()),
-                event: Self::route_event(
-                    entry.prompt.as_ref(),
-                    entry.run.as_ref(),
-                    entry.new_conversation,
-                    expand,
-                )
-                .or_else(|| {
-                    Self::command_event(entry.command.as_ref(), entry.input.as_ref(), expand)
-                })
-                .or_else(|| {
-                    Self::target_event(
-                        entry.prompt.as_deref().map(|prompt| expand(prompt)),
-                        entry.url.clone(),
-                    )
-                }),
+                confirmation: Confirmation::new(
+                    &entry.label,
+                    &entry.confirm,
+                    &entry.confirm_detail,
+                ),
+                event: Self::open_event(entry.open.as_ref(), entry.diff, expand)
+                    .or_else(|| {
+                        Self::route_event(
+                            entry.prompt.as_ref(),
+                            entry.run.as_ref(),
+                            entry.new_conversation,
+                            expand,
+                        )
+                    })
+                    .or_else(|| {
+                        Self::command_event(entry.command.as_ref(), entry.input.as_ref(), expand)
+                    })
+                    .or_else(|| {
+                        Self::target_event(
+                            entry.prompt.as_deref().map(|prompt| expand(prompt)),
+                            entry.url.clone(),
+                        )
+                    }),
             })
             .collect()
     }
@@ -1320,6 +1399,7 @@ impl SlotView {
                         tone: row.pills.first().map(|pill| pill.tone).unwrap_or_default(),
                         icon: icon_for(row.icon.as_deref()),
                         event: Self::row_event(row),
+                        confirmation: None,
                     });
                 } else {
                     // A dropdown can't open another, so a row's menu lists under its title.
@@ -1611,6 +1691,7 @@ impl SlotView {
                         Tone::Muted
                     },
                     event: None,
+                    confirmation: None,
                 })
                 .collect();
             return self.render_dropdown(path, label, Some(IconName::ListTodo), entries);
@@ -1712,6 +1793,7 @@ impl SlotView {
                         .unwrap_or_default(),
                     icon: icon_for(card.icon.as_deref()),
                     event: card.url.clone().map(ModEvent::OpenUrl),
+                    confirmation: None,
                 })
                 .collect();
             return h_flex()
@@ -1991,6 +2073,41 @@ fn collect_form_items(items: &[SlotItem], visit: &mut dyn FnMut(&SlotItem)) {
     }
 }
 
+/// A question the user confirms in a dialog before an action runs.
+#[derive(Clone)]
+struct Confirmation {
+    question: String,
+    detail: Option<String>,
+    confirm_label: String,
+}
+
+impl Confirmation {
+    fn new(label: &str, question: &Option<String>, detail: &Option<String>) -> Option<Self> {
+        Some(Self {
+            question: question.clone()?,
+            detail: detail.clone(),
+            confirm_label: label.to_string(),
+        })
+    }
+
+    fn ask(&self, event: ModEvent, on_event: OnEvent, window: &mut Window, cx: &mut App) {
+        let answer = window.prompt(
+            gpui::PromptLevel::Info,
+            &self.question,
+            self.detail.as_deref(),
+            &[self.confirm_label.as_str(), "Cancel"],
+            cx,
+        );
+        window
+            .spawn(cx, async move |cx| {
+                if answer.await == Ok(0) {
+                    cx.update(|window, cx| on_event(event, window, cx)).ok();
+                }
+            })
+            .detach();
+    }
+}
+
 #[derive(Clone, Default)]
 struct DropdownEntry {
     kind: MenuEntryKind,
@@ -1999,6 +2116,7 @@ struct DropdownEntry {
     tone: Tone,
     icon: Option<IconName>,
     event: Option<ModEvent>,
+    confirmation: Option<Confirmation>,
 }
 
 impl DropdownEntry {
@@ -2451,13 +2569,21 @@ fn build_context_menu(
                 MenuEntryKind::Entry => {
                     let render_entry = entry.clone();
                     let event = entry.event.clone();
+                    let confirmation = entry.confirmation.clone();
                     let on_event = on_event.clone();
                     let form = form.clone();
                     menu.item(ContextMenuItem::custom_entry(
                         move |_, _| render_entry.render(),
                         move |window, cx| {
-                            if let (Some(on_event), Some(event)) = (&on_event, &event) {
-                                on_event(form.fill_event(event.clone(), cx), window, cx);
+                            let (Some(on_event), Some(event)) = (&on_event, &event) else {
+                                return;
+                            };
+                            let event = form.fill_event(event.clone(), cx);
+                            match &confirmation {
+                                Some(confirmation) => {
+                                    confirmation.ask(event, on_event.clone(), window, cx)
+                                }
+                                None => on_event(event, window, cx),
                             }
                         },
                         None,
