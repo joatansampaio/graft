@@ -5,14 +5,14 @@ set -euxo pipefail
 if [[ $# -gt 0 ]]; then
   echo "
   Usage: ${0##*/}
-  Builds and installs zed onto your system into ~/.local, making it available as ~/.local/bin/zed.
+  Builds and installs Graft onto your system into ~/.local, making it available as ~/.local/bin/graft.
 
   Before running this you should ensure you have all the build dependencies installed with `./script/linux`.
   "
   exit 1
 fi
 export ZED_CHANNEL=$(<crates/zed/RELEASE_CHANNEL)
-export ZED_UPDATE_EXPLANATION="You need to fetch and rebuild zed in $(pwd)"
+export ZED_UPDATE_EXPLANATION="You need to fetch and rebuild Graft in $(pwd)"
 script/bundle-linux
 
 arch="$(uname -m)"

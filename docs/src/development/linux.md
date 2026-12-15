@@ -51,7 +51,7 @@ You can install a local build on your machine with:
 ./script/install-linux
 ```
 
-This builds `zed` and the `cli` in release mode, installs the binary at `~/.local/bin/zed`, and installs `.desktop` files to `~/.local/share`.
+This builds Graft and the `cli` in release mode, installs the app to `~/.local/graft.app` with the command at `~/.local/bin/graft`, and installs a `.desktop` file to `~/.local/share/applications`.
 
 ## Wayland & X11
 
