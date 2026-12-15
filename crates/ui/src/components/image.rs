@@ -16,6 +16,7 @@ use crate::traits::transformable::Transformable;
 pub enum VectorName {
     BusinessStamp,
     VipStamp,
+    GraftLogo,
     Grid,
     ProTrialStamp,
     ProUserStamp,

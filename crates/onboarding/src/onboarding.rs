@@ -348,7 +348,7 @@ impl Render for Onboarding {
                             .child(
                                 h_flex()
                                     .gap_4()
-                                    .child(Vector::square(VectorName::ZedLogo, rems(2.5)))
+                                    .child(Vector::square(VectorName::GraftLogo, rems(2.5)))
                                     .child(
                                         v_flex()
                                             .child(
@@ -356,7 +356,7 @@ impl Render for Onboarding {
                                                     .size(HeadlineSize::Small),
                                             )
                                             .child(
-                                                Label::new("The editor for what's next")
+                                                Label::new("By a few developers from Fargo")
                                                     .color(Color::Muted)
                                                     .size(LabelSize::Small)
                                                     .italic(),
