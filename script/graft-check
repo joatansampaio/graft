@@ -110,6 +110,7 @@ default "Sign-in button hidden" title_bar show_sign_in false
 default "Collaboration panel button off" collaboration_panel button false
 
 section "Graft features"
+has "Builds use the stable channel, so every build shares one session list" crates/zed/RELEASE_CHANNEL '^stable$'
 has "Agent shortcuts exist" crates/agent_ui/src/agent_shortcuts.rs 'pub struct AgentShortcuts'
 has "Agent shortcuts are in the status bar" crates/zed/src/zed.rs 'add_left_item\(agent_shortcuts'
 if [[ $(grep -c 'update_commit_title_overflow_highlight' crates/git_ui/src/git_panel.rs) -ge 2 ]]; then
