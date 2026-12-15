@@ -1185,3 +1185,276 @@ impl Focusable for ConnectionModal {
 
 impl EventEmitter<DismissEvent> for ConnectionModal {}
 impl ModalView for ConnectionModal {}
+
+#[cfg(test)]
+mod tests {
+    use editor::Editor;
+    use gpui::{KeyBinding, TestAppContext, VisualTestContext, point};
+    use project::{FakeFs, Project};
+    use workspace::{AppState, MultiWorkspace};
+
+    use super::*;
+    use crate::{
+        ConnectionPicker, FakeQueryBackend, PasswordPrompt, QueryManager, RunQuery,
+        query_runner::{Batch, ConnectionParameters, MessageKind, QueryOutcome, ResultSet},
+        results_view::ResultsView,
+    };
+
+    /// Answers every batch with one row that holds the batch text, and rejects the password
+    /// "wrong" like a failed login.
+    fn fake_backend(parameters: &ConnectionParameters, batches: &[Batch]) -> Result<QueryOutcome> {
+        anyhow::ensure!(
+            parameters.password != "wrong",
+            "Login failed for user '{}'",
+            parameters.user
+        );
+        Ok(QueryOutcome {
+            result_sets: batches
+                .iter()
+                .map(|batch| ResultSet {
+                    columns: vec!["batch".into()],
+                    rows: vec![vec![batch.text.trim().to_string()]],
+                    total_rows: 1,
+                })
+                .collect(),
+            ..QueryOutcome::default()
+        })
+    }
+
+    fn init_test(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            AppState::test(cx);
+            editor::init(cx);
+            crate::init(cx);
+            cx.set_global(FakeQueryBackend(fake_backend));
+            cx.bind_keys([
+                KeyBinding::new("enter", menu::Confirm, None),
+                KeyBinding::new("escape", menu::Cancel, None),
+                KeyBinding::new("tab", menu::SelectNext, None),
+                KeyBinding::new("shift-tab", menu::SelectPrevious, None),
+            ]);
+        });
+    }
+
+    fn input_text(input: &Entity<InputField>, cx: &mut VisualTestContext) -> String {
+        input.read_with(cx, |input, cx| input.text(cx))
+    }
+
+    fn results_for(
+        workspace: &Entity<Workspace>,
+        editor: &Entity<Editor>,
+        cx: &mut VisualTestContext,
+    ) -> Option<Entity<ResultsView>> {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.panes().iter().find_map(|pane| {
+                pane.read(cx)
+                    .items_of_type::<ResultsView>()
+                    .find(|view| view.read(cx).editor_id == editor.entity_id())
+            })
+        })
+    }
+
+    fn has_modal<V: workspace::ModalView>(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> bool {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<V>(cx).is_some()
+        })
+    }
+
+    /// Drives the panel, the modals, query editors and the results view with keystrokes, the
+    /// way a user does.
+    #[gpui::test]
+    async fn test_panel_modals_and_query_flow(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| ConnectionsPanel::new(workspace.weak_handle(), cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_panel_focus::<ConnectionsPanel>(window, cx);
+            panel
+        });
+        cx.run_until_parked();
+        let store = cx.update(|_, cx| ConnectionStore::global(cx));
+        assert!(store.read_with(cx, |store, _| store.is_loaded()));
+
+        cx.dispatch_action(NewFolder);
+        cx.run_until_parked();
+        assert!(has_modal::<FolderNameModal>(&workspace, cx));
+        cx.simulate_input("Production");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!has_modal::<FolderNameModal>(&workspace, cx));
+        let folders = store.read_with(cx, |store, _| {
+            store
+                .child_folders(None)
+                .iter()
+                .map(|folder| (folder.id, folder.name.clone()))
+                .collect::<Vec<_>>()
+        });
+        let [(folder_id, folder_name)] = folders.as_slice() else {
+            panic!("expected one folder, got {folders:?}");
+        };
+        let folder_id = *folder_id;
+        assert_eq!(folder_name, "Production");
+
+        panel.update(cx, |panel, cx| {
+            panel.selected = Some(TreeEntry::Folder(folder_id));
+            cx.notify();
+        });
+        cx.dispatch_action(NewConnection);
+        cx.run_until_parked();
+        let modal = workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_modal::<ConnectionModal>(cx)
+            })
+            .expect("the connection modal opens");
+        cx.simulate_input("Local");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("127.0.0.1");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("1433");
+        cx.simulate_keystrokes("tab tab");
+        cx.simulate_input("sa");
+        let (name, server, port, user) = modal.read_with(cx, |modal, _| {
+            (
+                modal.name.clone(),
+                modal.server.clone(),
+                modal.port.clone(),
+                modal.user.clone(),
+            )
+        });
+        assert_eq!(input_text(&name, cx), "Local");
+        assert_eq!(input_text(&server, cx), "127.0.0.1");
+        assert_eq!(input_text(&port, cx), "1433");
+        assert_eq!(input_text(&user, cx), "sa");
+        // Saving a password would write to the real keychain.
+        modal.update(cx, |modal, cx| {
+            modal.save_password = false;
+            cx.notify();
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!has_modal::<ConnectionModal>(&workspace, cx));
+        let connection = store
+            .read_with(cx, |store, _| store.connections().first().cloned())
+            .expect("the modal saves the connection");
+        assert_eq!(connection.name, "Local");
+        assert_eq!(connection.port, Some(1433));
+        assert_eq!(connection.folder, Some(folder_id));
+        assert!(!connection.save_password);
+
+        panel.update(cx, |panel, cx| panel.toggle_folder(folder_id, cx));
+        assert_eq!(
+            panel.read_with(cx, |panel, cx| panel.visible_entries(cx)),
+            vec![
+                (TreeEntry::Folder(folder_id), 0),
+                (TreeEntry::Connection(connection.id), 1),
+            ]
+        );
+        panel.update_in(cx, |panel, window, cx| {
+            panel.deploy_context_menu(
+                Some(TreeEntry::Connection(connection.id)),
+                point(px(10.), px(10.)),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(panel.read_with(cx, |panel, _| panel.context_menu.is_some()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(panel.read_with(cx, |panel, _| panel.context_menu.is_none()));
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.open_query(connection.id, window, cx)
+        });
+        cx.run_until_parked();
+        let editor = workspace
+            .read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+            .expect("New Query opens an editor");
+        assert_eq!(
+            cx.update(|_, cx| QueryManager::global(cx)
+                .read(cx)
+                .connection_for(editor.entity_id())),
+            Some(connection.id)
+        );
+        cx.simulate_input("SELECT 1\nGO\nSELECT 2");
+
+        cx.dispatch_action(RunQuery);
+        cx.run_until_parked();
+        assert!(has_modal::<PasswordPrompt>(&workspace, cx));
+        cx.simulate_input("wrong");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let results = results_for(&workspace, &editor, cx).expect("the results view opens");
+        results.read_with(cx, |results, _| {
+            assert!(!results.is_running());
+            assert!(results.result_sets().is_empty());
+            let error = results
+                .messages()
+                .iter()
+                .find(|message| message.kind == MessageKind::Error)
+                .expect("the failed login is reported");
+            assert!(error.text.contains("Login failed"), "{}", error.text);
+        });
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.focus_handle(cx).focus(window, cx)
+        });
+        cx.dispatch_action(RunQuery);
+        cx.run_until_parked();
+        assert!(
+            has_modal::<PasswordPrompt>(&workspace, cx),
+            "a failed login asks for the password again"
+        );
+        cx.simulate_input("right");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            results_for(&workspace, &editor, cx),
+            Some(results.clone()),
+            "the editor reuses its results view"
+        );
+        results.read_with(cx, |results, _| {
+            let rows = results
+                .result_sets()
+                .iter()
+                .map(|result_set| result_set.rows.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(rows, [[["SELECT 1"]], [["SELECT 2"]]]);
+        });
+
+        // An editor without a connection asks for one, then uses the remembered password.
+        let second_editor = workspace.update_in(cx, |workspace, window, cx| {
+            let buffer = project.update(cx, |project, cx| {
+                project.create_local_buffer("SELECT 4", None, true, cx)
+            });
+            let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            editor
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(RunQuery);
+        cx.run_until_parked();
+        assert!(has_modal::<ConnectionPicker>(&workspace, cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!has_modal::<PasswordPrompt>(&workspace, cx));
+        assert_eq!(
+            cx.update(|_, cx| QueryManager::global(cx)
+                .read(cx)
+                .connection_for(second_editor.entity_id())),
+            Some(connection.id)
+        );
+        let second_results =
+            results_for(&workspace, &second_editor, cx).expect("the second editor has results");
+        second_results.read_with(cx, |results, _| {
+            assert_eq!(results.result_sets()[0].rows, [["SELECT 4"]]);
+        });
+    }
+}

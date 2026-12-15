@@ -295,6 +295,9 @@ fn execute(
         None => Task::ready(Ok(None)),
     };
 
+    #[cfg(test)]
+    let fake_backend = cx.try_global::<FakeQueryBackend>().map(|backend| backend.0);
+
     let task = window.spawn(cx, {
         let manager = manager.clone();
         async move |cx| {
@@ -342,6 +345,12 @@ fn execute(
             };
 
             let parameters = ConnectionParameters::new(&profile, password);
+            #[cfg(test)]
+            if let Some(fake_backend) = fake_backend {
+                let result = fake_backend(&parameters, &batches);
+                finish_run(&manager, &results, connection_id, result, cx);
+                return;
+            }
             let result = Tokio::spawn_result(cx, async move {
                 let existing_client = client_slot.lock().take();
                 let mut client = match existing_client {
@@ -355,19 +364,7 @@ fn execute(
                 anyhow::Ok(outcome)
             })
             .await;
-
-            match result {
-                Ok(outcome) => {
-                    results.update(cx, |results, cx| results.finish(outcome, cx));
-                }
-                Err(error) => {
-                    // A failed login must ask for the password again on the next run.
-                    manager.update(cx, |manager, _| {
-                        manager.session_passwords.remove(&connection_id);
-                    });
-                    results.update(cx, |results, cx| results.fail(format!("{error:#}"), cx));
-                }
-            }
+            finish_run(&manager, &results, connection_id, result, cx);
         }
     });
 
@@ -377,6 +374,36 @@ fn execute(
         }
     });
 }
+
+fn finish_run(
+    manager: &Entity<QueryManager>,
+    results: &Entity<ResultsView>,
+    connection_id: ConnectionId,
+    result: Result<query_runner::QueryOutcome>,
+    cx: &mut gpui::AsyncWindowContext,
+) {
+    match result {
+        Ok(outcome) => {
+            results.update(cx, |results, cx| results.finish(outcome, cx));
+        }
+        Err(error) => {
+            // A failed login must ask for the password again on the next run.
+            manager.update(cx, |manager, _| {
+                manager.session_passwords.remove(&connection_id);
+            });
+            results.update(cx, |results, cx| results.fail(format!("{error:#}"), cx));
+        }
+    }
+}
+
+/// Replaces the server in UI tests: the GPUI test scheduler rejects wakeups from Tokio threads.
+#[cfg(test)]
+pub(crate) struct FakeQueryBackend(
+    pub fn(&ConnectionParameters, &[query_runner::Batch]) -> Result<query_runner::QueryOutcome>,
+);
+
+#[cfg(test)]
+impl Global for FakeQueryBackend {}
 
 fn ensure_results_view(
     workspace: &mut Workspace,

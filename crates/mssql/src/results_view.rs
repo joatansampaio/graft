@@ -23,7 +23,7 @@ enum RunState {
 }
 
 pub struct ResultsView {
-    editor_id: EntityId,
+    pub(crate) editor_id: EntityId,
     focus_handle: FocusHandle,
     table: Entity<TableView>,
     connection_label: SharedString,
@@ -49,6 +49,16 @@ impl ResultsView {
             selected_result_set: 0,
             _table_subscription: table_subscription,
         }
+    }
+
+    #[cfg(test)]
+    pub fn result_sets(&self) -> &[ResultSet] {
+        &self.result_sets
+    }
+
+    #[cfg(test)]
+    pub fn messages(&self) -> &[QueryMessage] {
+        &self.messages
     }
 
     pub fn is_running(&self) -> bool {
