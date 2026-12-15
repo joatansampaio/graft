@@ -7794,6 +7794,39 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_mod_panels_laid_out_with_boxes_draw(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let mut manifest = agent_mods::ModManifest::parse(
+                &serde_json::json!({
+                    "id": "layout", "name": "Layout", "slots": ["panel", "band"],
+                    "instructions": "x"
+                })
+                .to_string(),
+            )
+            .expect("valid mod");
+            manifest.startup.panel = Some(agent_mods::mock_layout());
+            manifest.startup.band = Some(agent_mods::mock_layout());
+            agent_mods::AgentMods::set_for_tests(vec![manifest], cx);
+        });
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
+            let slots = view.mod_slots(cx);
+            assert!(
+                slots
+                    .get("layout", agent_mods::SlotName::Panel)
+                    .is_some_and(|content| content.plain)
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_queue_resumes_after_stop_and_new_message(cx: &mut TestAppContext) {
         init_test(cx);
 

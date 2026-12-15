@@ -9,7 +9,8 @@ use acp_thread::{AcpThread, AgentThreadEntry, ToolCallStatus};
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_mods::{
     AgentMods, CommandOutput, CommandRun, DEFAULT_COMMAND_TIMEOUT_SECONDS, ModEvent, ModScope,
-    ModSlots, ProjectModSlots, SlotContent, SlotItem, SlotName, SlotView, TextStyle, Tone,
+    ModSlots, ProjectModSlots, SlotContent, SlotItem, SlotName, SlotView, TextData, TextStyle,
+    Tone,
 };
 use collections::{HashMap, HashSet};
 use db::kvp::KeyValueStore;
@@ -407,11 +408,11 @@ impl ThreadView {
         };
         content.items.insert(
             0,
-            SlotItem::Text {
-                text: status.0,
+            SlotItem::Text(TextData {
                 tone: status.1,
                 style: TextStyle::Small,
-            },
+                ..TextData::new(status.0)
+            }),
         );
         content
     }
@@ -1027,6 +1028,7 @@ impl ThreadView {
             );
 
         let page = pages.swap_remove(selected_index.min(pages.len() - 1));
+        let plain = page.content.plain;
         let view = self.slot_view(&page.mod_id, page.name, SlotName::Panel, page.content, cx);
         Some(
             v_flex()
@@ -1076,7 +1078,7 @@ impl ThreadView {
                         .id("mod-panel-content")
                         .flex_1()
                         .min_h_0()
-                        .p_2()
+                        .when(!plain, |this| this.p_2())
                         .overflow_y_scroll()
                         .child(view),
                 )

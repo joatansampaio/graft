@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::str::FromStr as _;
 use ui::IconName;
 
-const MAX_NODES: usize = 400;
-const MAX_DEPTH: usize = 4;
+const MAX_NODES: usize = 800;
+const MAX_DEPTH: usize = 8;
+const MAX_WIDTH: u32 = 2000;
 const MAX_LABEL_CHARS: usize = 300;
 const MAX_TEXT_CHARS: usize = 4000;
 const MAX_PROMPT_CHARS: usize = 8000;
@@ -31,6 +32,10 @@ pub struct SlotContent {
     /// Buttons for the whole slot: at the end of the band, or in the side panel's header.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Action>,
+    /// Draws the slot without Graft's frame: no border, background or padding around the band,
+    /// and no padding in the side panel, so the content's own boxes decide the look.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain: bool,
     /// Says the slot needs the user, such as `Ready to commit`. Graft badges the mod in the side
     /// panel, opens the panel on it, and notifies the user when Graft isn't focused. Unanswered
     /// questions count on their own; clear this once the user has acted.
@@ -41,20 +46,32 @@ pub struct SlotContent {
     pub items: Vec<SlotItem>,
 }
 
-/// One building block of a slot. The band lays blocks out in a row and shows bigger ones
-/// (tabs, lists, cards, tables, checklists) compactly, often as a dropdown; the side panel stacks
-/// them and shows them in full.
+/// One building block of a slot. `box`, `text`, `icon` and `spacer` are the layout primitives:
+/// with them a mod lays out the slot however it wants. The other items are ready-made
+/// components. The band puts its top-level items in a row and shows bigger components (tabs,
+/// lists, cards, tables, checklists) compactly, often as a dropdown; the side panel stacks them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SlotItem {
-    /// Plain text. Line breaks are kept.
-    Text {
-        text: String,
+    /// Text. Line breaks are kept.
+    Text(TextData),
+    /// A container that lays out its items in a row or a column, with the spacing, alignment,
+    /// size, border and background the mod chooses. Clicking it can run an action. Boxes nest.
+    Box(BoxData),
+    /// An icon on its own.
+    Icon {
+        /// A Graft icon name in snake_case.
+        name: String,
+        #[serde(default)]
+        size: Size,
         #[serde(default)]
         tone: Tone,
-        #[serde(default)]
-        style: TextStyle,
+        /// A color that replaces the tone's; see `TextData::color`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
     },
+    /// Empty space that grows, to push the items after it to the far end of a row or column.
+    Spacer,
     /// A section heading.
     Heading { text: String },
     /// A labelled value, such as `Owner: Ana`.
@@ -196,6 +213,204 @@ pub struct InputData {
     /// Lets the text span several lines.
     #[serde(default)]
     pub multiline: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TextData {
+    pub text: String,
+    #[serde(default)]
+    pub tone: Tone,
+    /// A preset: `normal`, `bold`, `italic`, `small` or `mono`. `size`, `weight`, `italic` and
+    /// `mono` override it.
+    #[serde(default)]
+    pub style: TextStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<Size>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<Weight>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub italic: bool,
+    /// Uses the editor's font, for code, paths and ids.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mono: bool,
+    /// A color that replaces the tone's: a named color (`gray`, `brown`, `red`, `orange`,
+    /// `yellow`, `green`, `teal`, `blue`, `indigo`, `purple`, `pink`) or a hex color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Cuts the text to one line, ending in "…", instead of wrapping it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncate: bool,
+}
+
+impl TextData {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Spacing for a box's `gap` and `padding`: none, 2, 4, 8, 12 or 16 pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Space {
+    #[default]
+    None,
+    Xs,
+    Sm,
+    Md,
+    Lg,
+    Xl,
+}
+
+/// The size of text and icons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Size {
+    Xs,
+    #[default]
+    Sm,
+    Md,
+    Lg,
+    Xl,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Weight {
+    #[default]
+    Normal,
+    Medium,
+    Semibold,
+    Bold,
+}
+
+/// Where a box puts its items across its direction: the vertical position in a row, the
+/// horizontal one in a column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    Start,
+    Center,
+    End,
+    /// As wide (in a column) or tall (in a row) as the box.
+    Stretch,
+}
+
+/// Where a box puts its items along its direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Justify {
+    #[default]
+    Start,
+    Center,
+    End,
+    /// The first item at the start, the last at the end, the space shared between them.
+    Between,
+}
+
+/// A box's width: `full` (the whole width it can get), or a number of pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Width {
+    Pixels(u32),
+    Keyword(WidthKeyword),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WidthKeyword {
+    Full,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BoxData {
+    /// Keeps state such as hover stable while the content is updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// `column` (default) stacks the items, `row` puts them side by side.
+    #[serde(default)]
+    pub direction: Layout,
+    #[serde(default = "default_gap")]
+    pub gap: Space,
+    #[serde(default)]
+    pub padding: Space,
+    /// Defaults to `center` in a row and `stretch` in a column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<Align>,
+    #[serde(default)]
+    pub justify: Justify,
+    /// Lets a row's items flow onto more lines when they don't fit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wrap: bool,
+    /// Takes the space left in the box around it, such as the middle of a row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<Width>,
+    /// Draws a border: `true` for the theme's, or a tone or color name for a colored one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border: Option<BorderSpec>,
+    /// Fills the box: `surface`, `elevated` or `editor` for the theme's backgrounds, a tone
+    /// (`accent`, `success`, `warning`, `error`, `muted`) for its soft background, or a named or
+    /// hex color, drawn faintly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
+    /// Rounds the corners.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rounded: bool,
+    /// What clicking the box does; the same shape as a button, whose `label` names it for
+    /// confirmations. Buttons inside the box still do their own thing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<Action>,
+    /// Shown when the pointer rests on the box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    #[serde(default)]
+    pub items: Vec<SlotItem>,
+}
+
+fn default_gap() -> Space {
+    Space::Sm
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum BorderSpec {
+    Theme(bool),
+    Colored(String),
+}
+
+/// A background or border color a mod named, read once its name is known to be valid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fill {
+    Surface,
+    Elevated,
+    Editor,
+    Tone(Tone),
+    Color(gpui::Hsla),
+}
+
+/// Parses a box's `background` or colored `border`.
+pub fn parse_fill(name: &str) -> Result<Fill> {
+    Ok(match name.trim() {
+        "surface" => Fill::Surface,
+        "elevated" => Fill::Elevated,
+        "editor" => Fill::Editor,
+        "neutral" => Fill::Tone(Tone::Neutral),
+        "muted" => Fill::Tone(Tone::Muted),
+        "accent" => Fill::Tone(Tone::Accent),
+        "success" => Fill::Tone(Tone::Success),
+        "warning" => Fill::Tone(Tone::Warning),
+        "error" => Fill::Tone(Tone::Error),
+        other => Fill::Color(parse_color(other).map_err(|error| {
+            anyhow::anyhow!(
+                "{error}; a box can also use surface, elevated, editor or a tone \
+                 (neutral, muted, accent, success, warning, error)"
+            )
+        })?),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -561,6 +776,10 @@ pub struct ListRow {
     /// Small buttons at the end of the row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Action>,
+    /// Any items, drawn under the row's title and subtitle. Row placeholders work in their
+    /// actions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<SlotItem>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -635,6 +854,10 @@ pub struct Card {
     /// Small labels next to the title, such as `shares Ledger.cs` or `same as KR-713 #2`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pills: Vec<PillData>,
+    /// Any items, drawn in the card after its body and fields, such as a box with a custom
+    /// layout. Card placeholders work in their actions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<SlotItem>,
 }
 
 /// Changes to one card. Fields left out keep their current value. A new card without a `title`
@@ -664,6 +887,8 @@ pub struct CardPatch {
     pub group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pills: Option<Vec<PillData>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<SlotItem>>,
 }
 
 impl CardPatch {
@@ -700,6 +925,9 @@ impl CardPatch {
         }
         if let Some(pills) = &self.pills {
             card.pills = pills.clone();
+        }
+        if let Some(items) = &self.items {
+            card.items = items.clone();
         }
     }
 
@@ -807,8 +1035,8 @@ impl Validator {
 
     fn items(&mut self, items: &[SlotItem], depth: usize, in_tabs: bool) -> Result<()> {
         ensure!(
-            depth < MAX_DEPTH,
-            "items are nested too deeply; at most {MAX_DEPTH} levels of groups and tabs"
+            items.is_empty() || depth < MAX_DEPTH,
+            "items are nested too deeply; at most {MAX_DEPTH} levels of boxes, groups, tabs, cards and rows"
         );
         for item in items {
             self.item(item, depth, in_tabs)?;
@@ -819,7 +1047,35 @@ impl Validator {
     fn item(&mut self, item: &SlotItem, depth: usize, in_tabs: bool) -> Result<()> {
         self.count()?;
         match item {
-            SlotItem::Text { text, .. } => text_limit("text", text, MAX_TEXT_CHARS)?,
+            SlotItem::Text(text) => {
+                text_limit("text", &text.text, MAX_TEXT_CHARS)?;
+                self.optional_color(text.color.as_deref())?;
+            }
+            SlotItem::Box(data) => {
+                self.optional_id(data.id.as_deref())?;
+                if let Some(Width::Pixels(width)) = data.width {
+                    ensure!(
+                        (1..=MAX_WIDTH).contains(&width),
+                        "a box's width must be 1 to {MAX_WIDTH} pixels, got {width}"
+                    );
+                }
+                if let Some(BorderSpec::Colored(color)) = &data.border {
+                    parse_fill(color)?;
+                }
+                if let Some(background) = &data.background {
+                    parse_fill(background)?;
+                }
+                if let Some(action) = &data.action {
+                    self.action(action)?;
+                }
+                self.optional_text("box tooltip", data.tooltip.as_deref(), MAX_LABEL_CHARS)?;
+                self.items(&data.items, depth + 1, in_tabs)?;
+            }
+            SlotItem::Icon { name, color, .. } => {
+                parse_icon(name)?;
+                self.optional_color(color.as_deref())?;
+            }
+            SlotItem::Spacer => {}
             SlotItem::Heading { text } => text_limit("heading", text, MAX_LABEL_CHARS)?,
             SlotItem::Field(field) => self.field(field)?,
             SlotItem::Pill(pill) => self.pill(pill)?,
@@ -906,7 +1162,7 @@ impl Validator {
                 self.optional_text("list empty text", empty_text.as_deref(), MAX_LABEL_CHARS)?;
                 for row in rows {
                     self.count()?;
-                    self.list_row(row)?;
+                    self.list_row(row, depth, in_tabs)?;
                 }
             }
             SlotItem::Table {
@@ -944,7 +1200,7 @@ impl Validator {
                     )?;
                 }
             }
-            SlotItem::Cards(block) => self.cards_block(block)?,
+            SlotItem::Cards(block) => self.cards_block(block, depth, in_tabs)?,
             SlotItem::Input(input) => {
                 self.form_id(&input.id)?;
                 self.optional_text("input label", input.label.as_deref(), MAX_LABEL_CHARS)?;
@@ -1154,7 +1410,7 @@ impl Validator {
         }
     }
 
-    fn list_row(&mut self, row: &ListRow) -> Result<()> {
+    fn list_row(&mut self, row: &ListRow, depth: usize, in_tabs: bool) -> Result<()> {
         self.optional_id(row.id.as_deref())?;
         text_limit("row title", &row.title, MAX_LABEL_CHARS)?;
         self.optional_text("row subtitle", row.subtitle.as_deref(), MAX_LABEL_CHARS)?;
@@ -1176,10 +1432,10 @@ impl Validator {
         for action in &row.actions {
             self.action(action)?;
         }
-        Ok(())
+        self.items(&row.items, depth + 1, in_tabs)
     }
 
-    fn cards_block(&mut self, block: &CardsBlock) -> Result<()> {
+    fn cards_block(&mut self, block: &CardsBlock, depth: usize, in_tabs: bool) -> Result<()> {
         validate_id(&block.id)?;
         ensure!(
             self.cards_ids.insert(block.id.clone()),
@@ -1204,12 +1460,12 @@ impl Validator {
                 block.id,
                 card.id
             );
-            self.card(card)?;
+            self.card(card, depth, in_tabs)?;
         }
         Ok(())
     }
 
-    fn card(&mut self, card: &Card) -> Result<()> {
+    fn card(&mut self, card: &Card, depth: usize, in_tabs: bool) -> Result<()> {
         validate_id(&card.id)?;
         text_limit("card title", &card.title, MAX_LABEL_CHARS)?;
         self.optional_text("card subtitle", card.subtitle.as_deref(), MAX_LABEL_CHARS)?;
@@ -1232,7 +1488,14 @@ impl Validator {
         for action in &card.actions {
             self.action(action)?;
         }
-        Ok(())
+        self.items(&card.items, depth + 1, in_tabs)
+    }
+
+    fn optional_color(&self, color: Option<&str>) -> Result<()> {
+        match color {
+            Some(color) => parse_color(color).map(|_| ()),
+            None => Ok(()),
+        }
     }
 
     fn optional_text(&self, what: &str, text: Option<&str>, max_chars: usize) -> Result<()> {
@@ -1294,6 +1557,9 @@ impl CardPatch {
         }
         for action in self.actions.iter().flatten() {
             validator.action(action)?;
+        }
+        if let Some(items) = &self.items {
+            validator.items(items, 1, false)?;
         }
         Ok(validator.commands)
     }
@@ -1539,6 +1805,79 @@ pub fn expand_row_prompt(prompt: &str, row: &ListRow) -> String {
         "row.url" => Some(row.url.clone().unwrap_or_default()),
         _ => None,
     })
+}
+
+/// Fills placeholders in every action and menu entry of `items`, such as the items inside a card
+/// (with `{{card.*}}`) or a list row (with `{{row.*}}`). Placeholders it doesn't know stay for
+/// later passes.
+pub fn expand_item_actions(items: &mut [SlotItem], expand: &dyn Fn(&str) -> String) {
+    fn action(action: &mut Action, expand: &dyn Fn(&str) -> String) {
+        action.prompt = action.prompt.as_deref().map(expand);
+        action.input = action.input.as_deref().map(expand);
+        action.run = action.run.as_deref().map(expand);
+        if let Some(open) = &mut action.open {
+            open.path = expand(&open.path);
+        }
+    }
+    fn entry(entry: &mut MenuEntry, expand: &dyn Fn(&str) -> String) {
+        entry.prompt = entry.prompt.as_deref().map(expand);
+        entry.input = entry.input.as_deref().map(expand);
+        entry.run = entry.run.as_deref().map(expand);
+        if let Some(open) = &mut entry.open {
+            open.path = expand(&open.path);
+        }
+    }
+    for item in items {
+        match item {
+            SlotItem::Button(button) => action(button, expand),
+            SlotItem::Box(data) => {
+                if let Some(box_action) = &mut data.action {
+                    action(box_action, expand);
+                }
+                expand_item_actions(&mut data.items, expand);
+            }
+            SlotItem::Group { items, .. } => expand_item_actions(items, expand),
+            SlotItem::Tabs { tabs, .. } => {
+                for tab in tabs {
+                    expand_item_actions(&mut tab.items, expand);
+                }
+            }
+            SlotItem::Menu { entries, .. } => {
+                for menu_entry in entries {
+                    entry(menu_entry, expand);
+                }
+            }
+            SlotItem::Pill(pill) => {
+                for menu_entry in &mut pill.menu {
+                    entry(menu_entry, expand);
+                }
+            }
+            SlotItem::List { actions, rows, .. } => {
+                for list_action in actions {
+                    action(list_action, expand);
+                }
+                for row in rows {
+                    for row_action in &mut row.actions {
+                        action(row_action, expand);
+                    }
+                    for menu_entry in &mut row.menu {
+                        entry(menu_entry, expand);
+                    }
+                }
+            }
+            SlotItem::Cards(block) => {
+                for block_action in &mut block.actions {
+                    action(block_action, expand);
+                }
+                for card in &mut block.cards {
+                    for card_action in &mut card.actions {
+                        action(card_action, expand);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Fills `{{input.<id>}}` placeholders with what the user typed or picked.

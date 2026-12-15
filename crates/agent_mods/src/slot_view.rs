@@ -5,6 +5,10 @@ use crate::{
     expand_card_prompt, expand_cards_prompt, expand_input_placeholders, expand_list_prompt,
     expand_row_prompt, parse_color, parse_icon, row_key,
 };
+use crate::{
+    Align, BorderSpec, BoxData, Fill, Justify, Size, Space, TextData, Weight, Width,
+    expand_item_actions, parse_fill,
+};
 use collections::{BTreeSet, HashMap};
 use component::{Component, ComponentScope, example_group_with_title, single_example};
 use gpui::{
@@ -536,19 +540,9 @@ impl SlotView {
         )
     }
 
-    fn render_action(
-        &self,
-        action: &Action,
-        path: &str,
-        expand: &dyn Fn(&str) -> String,
-    ) -> AnyElement {
-        let style = match action.style {
-            ActionStyle::Default => ButtonStyle::Outlined,
-            ActionStyle::Primary => ButtonStyle::Tinted(TintColor::Accent),
-            ActionStyle::Subtle => ButtonStyle::Subtle,
-            ActionStyle::Danger => ButtonStyle::Tinted(TintColor::Error),
-        };
-        let event = Self::open_event(action.open.as_ref(), action.diff, expand)
+    /// What clicking `action` does, with its placeholders filled by `expand`.
+    fn action_event(action: &Action, expand: &dyn Fn(&str) -> String) -> Option<ModEvent> {
+        Self::open_event(action.open.as_ref(), action.diff, expand)
             .or_else(|| {
                 Self::route_event(
                     action.prompt.as_ref(),
@@ -563,7 +557,22 @@ impl SlotView {
                     action.prompt.as_deref().map(|prompt| expand(prompt)),
                     action.url.clone(),
                 )
-            });
+            })
+    }
+
+    fn render_action(
+        &self,
+        action: &Action,
+        path: &str,
+        expand: &dyn Fn(&str) -> String,
+    ) -> AnyElement {
+        let style = match action.style {
+            ActionStyle::Default => ButtonStyle::Outlined,
+            ActionStyle::Primary => ButtonStyle::Tinted(TintColor::Accent),
+            ActionStyle::Subtle => ButtonStyle::Subtle,
+            ActionStyle::Danger => ButtonStyle::Tinted(TintColor::Error),
+        };
+        let event = Self::action_event(action, expand);
         Button::new(self.element_id(path), action.label.clone())
             .style(style)
             .label_size(LabelSize::Small)
@@ -598,6 +607,106 @@ impl SlotView {
         )
     }
 
+    fn render_box(&self, data: &BoxData, path: &str, cx: &App) -> AnyElement {
+        let path = data
+            .id
+            .as_ref()
+            .map(|id| format!("box#{id}"))
+            .unwrap_or_else(|| path.to_string());
+        let colors = cx.theme().colors();
+        let is_row = data.direction == Layout::Row;
+        let event = data
+            .action
+            .as_ref()
+            .and_then(|action| Self::action_event(action, &no_placeholders));
+        let hover = colors.element_hover;
+        let fill = |name: &str| -> Option<Hsla> {
+            Some(match parse_fill(name).ok()? {
+                Fill::Surface => colors.surface_background,
+                Fill::Elevated => colors.elevated_surface_background,
+                Fill::Editor => colors.editor_background,
+                Fill::Tone(tone) => tone_background(tone, cx).unwrap_or(colors.element_background),
+                Fill::Color(color) => color.opacity(0.14),
+            })
+        };
+        let border = match &data.border {
+            None | Some(BorderSpec::Theme(false)) => None,
+            Some(BorderSpec::Theme(true)) => Some(colors.border_variant),
+            Some(BorderSpec::Colored(name)) => match parse_fill(name).ok() {
+                Some(Fill::Tone(tone)) => Some(
+                    tone_foreground(tone, cx)
+                        .map(|color| color.opacity(0.6))
+                        .unwrap_or(colors.border),
+                ),
+                Some(Fill::Color(color)) => Some(color.opacity(0.6)),
+                Some(_) => Some(colors.border),
+                None => None,
+            },
+        };
+        let container = div()
+            .id(self.element_id(&path))
+            .flex()
+            .min_w_0()
+            .map(|this| {
+                if is_row {
+                    this.flex_row()
+                } else {
+                    this.flex_col()
+                }
+            })
+            .gap(space(data.gap))
+            .p(space(data.padding))
+            .map(|this| {
+                match data.align.unwrap_or(if is_row {
+                    Align::Center
+                } else {
+                    Align::Stretch
+                }) {
+                    Align::Start => this.items_start(),
+                    Align::Center => this.items_center(),
+                    Align::End => this.items_end(),
+                    Align::Stretch => this,
+                }
+            })
+            .map(|this| match data.justify {
+                Justify::Start => this.justify_start(),
+                Justify::Center => this.justify_center(),
+                Justify::End => this.justify_end(),
+                Justify::Between => this.justify_between(),
+            })
+            .when(data.wrap, |this| this.flex_wrap())
+            .when(data.grow, |this| this.flex_1())
+            .map(|this| match data.width {
+                Some(Width::Pixels(width)) => this.flex_none().w(px(width as f32)),
+                Some(Width::Keyword(_)) => this.w_full(),
+                None => this,
+            })
+            .when(data.rounded, |this| this.rounded_md())
+            .when_some(border, |this, color| this.border_1().border_color(color))
+            .when_some(data.background.as_deref().and_then(fill), |this, color| {
+                this.bg(color)
+            })
+            .when_some(data.tooltip.clone(), |this, tooltip| {
+                this.tooltip(Tooltip::text(tooltip))
+            });
+        let container = match (event, &data.action) {
+            (Some(event), Some(action)) if self.on_event.is_some() => {
+                let handler = self.confirmed_handler(
+                    event,
+                    Confirmation::new(&action.label, &action.confirm, &action.confirm_detail),
+                );
+                container
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(move |event, window, cx| handler(event, window, cx))
+            }
+            _ => container,
+        };
+        container
+            .children(self.render_items(&data.items, &path, cx))
+            .into_any_element()
+    }
+
     fn render_items(&self, items: &[SlotItem], path: &str, cx: &App) -> Vec<AnyElement> {
         items
             .iter()
@@ -608,7 +717,21 @@ impl SlotView {
 
     fn render_item(&self, item: &SlotItem, path: &str, cx: &App) -> AnyElement {
         match item {
-            SlotItem::Text { text, tone, style } => render_text(text, *tone, *style, cx),
+            SlotItem::Text(text) => render_text(text, cx),
+            SlotItem::Box(data) => self.render_box(data, path, cx),
+            SlotItem::Icon {
+                name,
+                size,
+                tone,
+                color,
+            } => match icon_for(Some(name)) {
+                Some(icon) => Icon::new(icon)
+                    .size(icon_size(*size))
+                    .color(custom_or_tone(color.as_deref(), *tone))
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+            SlotItem::Spacer => div().flex_1().into_any_element(),
             SlotItem::Heading { text } => Label::new(text.clone())
                 .size(if self.is_band() {
                     LabelSize::Small
@@ -1563,6 +1686,17 @@ impl SlotView {
                                             .size(LabelSize::XSmall)
                                             .color(Color::Muted),
                                     )
+                                })
+                                .when(!row.items.is_empty(), |this| {
+                                    let mut items = row.items.clone();
+                                    expand_item_actions(&mut items, &|text| {
+                                        expand_row_prompt(text, row)
+                                    });
+                                    this.children(self.render_items(
+                                        &items,
+                                        &format!("{row_path}-items"),
+                                        cx,
+                                    ))
                                 }),
                         )
                         // Pills with a menu sit outside the row, so clicking one doesn't also
@@ -1613,16 +1747,21 @@ impl SlotView {
                         )
                     })
                     .child(row_element)
-                    .children(row.pills.iter().enumerate().filter_map(|(pill_index, pill)| {
-                        (!pill.menu.is_empty()).then(|| {
-                            self.render_pill(
-                                pill,
-                                &format!("{row_path}-pill-{pill_index}"),
-                                &|text| expand_row_prompt(text, row),
-                                cx,
-                            )
-                        })
-                    }))
+                    .children(
+                        row.pills
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(pill_index, pill)| {
+                                (!pill.menu.is_empty()).then(|| {
+                                    self.render_pill(
+                                        pill,
+                                        &format!("{row_path}-pill-{pill_index}"),
+                                        &|text| expand_row_prompt(text, row),
+                                        cx,
+                                    )
+                                })
+                            }),
+                    )
                     .children(
                         row.actions
                             .iter()
@@ -1714,14 +1853,11 @@ impl SlotView {
                 ButtonLike::new(self.element_id(&format!("{path}-trigger")))
                     .style(ButtonStyle::Subtle)
                     .child(
-                        h_flex()
-                            .gap_0p5()
-                            .child(render_pill(pill, cx))
-                            .child(
-                                Icon::new(IconName::ChevronDown)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
-                            ),
+                        h_flex().gap_0p5().child(render_pill(pill, cx)).child(
+                            Icon::new(IconName::ChevronDown)
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
+                        ),
                     ),
             )
             .anchor(anchor)
@@ -2123,19 +2259,16 @@ impl SlotView {
                     }),
             )
             .when(!card.pills.is_empty(), |this| {
-                this.child(
-                    h_flex()
-                        .gap_1()
-                        .flex_wrap()
-                        .children(card.pills.iter().enumerate().map(|(pill_index, pill)| {
-                            self.render_pill(
-                                pill,
-                                &format!("{path}-pill-{pill_index}"),
-                                &|text| expand_card_prompt(text, card),
-                                cx,
-                            )
-                        })),
-                )
+                this.child(h_flex().gap_1().flex_wrap().children(
+                    card.pills.iter().enumerate().map(|(pill_index, pill)| {
+                        self.render_pill(
+                            pill,
+                            &format!("{path}-pill-{pill_index}"),
+                            &|text| expand_card_prompt(text, card),
+                            cx,
+                        )
+                    }),
+                ))
             })
             .when_some(card.subtitle.clone(), |this, subtitle| {
                 this.child(
@@ -2161,6 +2294,11 @@ impl SlotView {
                         self.render_field(field, &format!("{path}-field-{index}"))
                     }),
                 ))
+            })
+            .when(!card.items.is_empty(), |this| {
+                let mut items = card.items.clone();
+                expand_item_actions(&mut items, &|text| expand_card_prompt(text, card));
+                this.children(self.render_items(&items, &format!("{path}-items"), cx))
             })
             .when(!card.actions.is_empty(), |this| {
                 this.child(h_flex().gap_1().flex_wrap().children(
@@ -2188,14 +2326,16 @@ impl RenderOnce for SlotView {
                 .id(self.element_id("band"))
                 .w_full()
                 .min_w_0()
-                .px_2()
-                .py_1()
                 .gap_2()
                 .flex_wrap()
-                .rounded_md()
-                .border_1()
-                .border_color(colors.border_variant)
-                .bg(colors.elevated_surface_background)
+                .when(!self.content.plain, |this| {
+                    this.px_2()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(colors.border_variant)
+                        .bg(colors.elevated_surface_background)
+                })
                 .tooltip(Tooltip::text(self.mod_name))
                 .children(heading)
                 .children(items)
@@ -2388,19 +2528,68 @@ fn icon_for(name: Option<&str>) -> Option<IconName> {
     name.and_then(|name| parse_icon(name).ok())
 }
 
-fn render_text(text: &str, tone: Tone, style: TextStyle, cx: &App) -> AnyElement {
-    let label = Label::new(text.to_string())
-        .size(if style == TextStyle::Small {
-            LabelSize::XSmall
-        } else {
-            LabelSize::Small
+fn render_text(text: &TextData, cx: &App) -> AnyElement {
+    let size = text.size.map(label_size).unwrap_or(match text.style {
+        TextStyle::Small => LabelSize::XSmall,
+        _ => LabelSize::Small,
+    });
+    let weight = match text.weight {
+        Some(Weight::Normal) | None if text.style != TextStyle::Bold => None,
+        Some(Weight::Medium) => Some(FontWeight::MEDIUM),
+        Some(Weight::Bold) => Some(FontWeight::BOLD),
+        _ => Some(FontWeight::SEMIBOLD),
+    };
+    Label::new(text.text.clone())
+        .size(size)
+        .color(custom_or_tone(text.color.as_deref(), text.tone))
+        .when_some(weight, |label, weight| label.weight(weight))
+        .when(text.italic || text.style == TextStyle::Italic, |label| {
+            label.italic()
         })
-        .color(tone_color(tone));
-    match style {
-        TextStyle::Normal | TextStyle::Small => label.into_any_element(),
-        TextStyle::Bold => label.weight(FontWeight::SEMIBOLD).into_any_element(),
-        TextStyle::Italic => label.italic().into_any_element(),
-        TextStyle::Mono => label.buffer_font(cx).into_any_element(),
+        .when(text.mono || text.style == TextStyle::Mono, |label| {
+            label.buffer_font(cx)
+        })
+        .when(text.truncate, |label| label.truncate())
+        .into_any_element()
+}
+
+fn label_size(size: Size) -> LabelSize {
+    match size {
+        Size::Xs => LabelSize::XSmall,
+        Size::Sm => LabelSize::Small,
+        Size::Md => LabelSize::Default,
+        Size::Lg => LabelSize::Large,
+        Size::Xl => LabelSize::Custom(rems(1.375)),
+    }
+}
+
+fn icon_size(size: Size) -> IconSize {
+    match size {
+        Size::Xs => IconSize::XSmall,
+        Size::Sm => IconSize::Small,
+        Size::Md => IconSize::Medium,
+        Size::Lg => IconSize::Custom(rems(1.25)),
+        Size::Xl => IconSize::Custom(rems(1.75)),
+    }
+}
+
+fn space(space: Space) -> gpui::Pixels {
+    px(match space {
+        Space::None => 0.,
+        Space::Xs => 2.,
+        Space::Sm => 4.,
+        Space::Md => 8.,
+        Space::Lg => 12.,
+        Space::Xl => 16.,
+    })
+}
+
+/// A named or hex color when one is given, else the tone's. Colors were checked when the
+/// content arrived.
+fn custom_or_tone(color: Option<&str>, tone: Tone) -> Color {
+    match color.and_then(|color| parse_color(color).ok()) {
+        Some(color) => Color::Custom(color),
+        None => tone_color(tone),
     }
 }
 
@@ -2409,7 +2598,11 @@ fn render_pill(pill: &PillData, cx: &App) -> AnyElement {
         .label_size(LabelSize::XSmall)
         .when_some(icon_for(pill.icon.as_deref()), |chip, icon| chip.icon(icon));
     // The color was checked when the content arrived, so a parse failure can't happen here.
-    match pill.color.as_deref().and_then(|color| parse_color(color).ok()) {
+    match pill
+        .color
+        .as_deref()
+        .and_then(|color| parse_color(color).ok())
+    {
         Some(color) => chip
             .label_color(Color::Custom(color))
             .icon_color(Color::Custom(color))
@@ -2654,6 +2847,47 @@ pub fn mock_decision_inbox() -> SlotContent {
     }))
 }
 
+/// A panel laid out entirely with boxes, text, icons and spacers.
+pub fn mock_layout() -> SlotContent {
+    mock(serde_json::json!({
+        "plain": true,
+        "items": [
+            {"type": "box", "padding": "md", "gap": "md", "items": [
+                {"type": "box", "direction": "row", "gap": "sm", "items": [
+                    {"type": "icon", "name": "sparkle", "tone": "accent"},
+                    {"type": "text", "text": "Run: commissions", "weight": "semibold", "size": "md"},
+                    {"type": "spacer"},
+                    {"type": "pill", "label": "Fixing", "tone": "accent"}
+                ]},
+                {"type": "box", "id": "kr-715", "direction": "row", "padding": "sm", "gap": "md",
+                 "border": true, "rounded": true, "background": "editor",
+                 "action": {"label": "Open KR-715", "url": "https://example.com/reviews/715"},
+                 "items": [
+                    {"type": "text", "text": "KR-715", "mono": true},
+                    {"type": "box", "grow": true, "gap": "none", "items": [
+                        {"type": "text", "text": "MyCommissionPlans.vue, TmlyApi.ts", "truncate": true},
+                        {"type": "text", "text": "2 of 4 fixed", "size": "xs", "tone": "muted"}
+                    ]},
+                    {"type": "pill", "label": "fixing", "tone": "accent"}
+                ]},
+                {"type": "box", "id": "kr-716", "direction": "row", "padding": "sm", "gap": "md",
+                 "border": "warning", "rounded": true, "background": "warning",
+                 "items": [
+                    {"type": "text", "text": "KR-716", "mono": true},
+                    {"type": "text", "text": "waits: shares Ledger.cs", "grow": true, "tone": "warning"},
+                    {"type": "spacer"},
+                    {"type": "pill", "label": "queued", "tone": "warning"}
+                ]},
+                {"type": "box", "direction": "row", "justify": "end", "gap": "sm", "items": [
+                    {"type": "button", "label": "View diff", "diff": true},
+                    {"type": "button", "label": "Commit and push", "style": "primary",
+                     "prompt": "Commit and push the run.", "confirm": "Commit and push the run?"}
+                ]}
+            ]}
+        ]
+    }))
+}
+
 /// A panel that uses most kinds of item, for previews and docs.
 pub fn mock_release_checklist() -> SlotContent {
     mock(serde_json::json!({
@@ -2775,6 +3009,16 @@ impl Component for ModSlotPreview {
                             "My Work",
                             SlotName::Panel,
                             mock_work_items(),
+                        ),
+                    )
+                    .width(px(340.)),
+                    single_example(
+                        "Laid out with boxes",
+                        view(
+                            "preview-layout",
+                            "Review Run",
+                            SlotName::Panel,
+                            mock_layout(),
                         ),
                     )
                     .width(px(340.)),

@@ -6,12 +6,15 @@ tool calls, so it belongs to this conversation and comes back when the user reop
 
 ## Where things show
 
-- **band**: a slim strip above the message box. Use it for the few facts that matter on every
-  turn: the ticket you're on and its status, a build state, a count. Keep it to one line. Big
-  components (tabs, lists, tables, checklists, cards) turn into compact dropdowns here.
-- **panel**: the side panel on the right of the conversation. The user can collapse it, and when
-  several mods use it they pick one from its header. Use it for anything bigger: lists of work,
-  dashboards, cards that track work in progress, checklists.
+Both slots are containers: what goes in them, and how it's laid out, is up to you.
+
+- **band**: a strip above the message box. Use it for the few facts that matter on every turn:
+  the ticket you're on and its status, a build state, a count. Keep it short. Big ready-made
+  components (tabs, lists, tables, checklists, cards) turn into compact dropdowns here; boxes keep
+  the layout you give them.
+- **panel**: the side panel beside the conversation. The user can resize it, move it to the other
+  side and collapse it, and when several mods use it they pick one from its header. Use it for
+  anything bigger: boards, lists of work, dashboards, cards that track work in progress.
 
 A mod may only use the slots its manifest lists. The installed mods and their instructions are in
 the server instructions; follow each mod's instructions.
@@ -59,17 +62,78 @@ A slot's content has an optional header and a list of items:
   `folder`, `flame`, `person`, `star`, `terminal`, `rotate_cw`, `magnifying_glass`. An unknown name
   is an error.
 - `actions`: buttons for the whole slot, at the end of the band or in the panel's header.
+- `plain: true` drops Graft's frame (the band's border, background and padding, and the panel's
+  padding), so your own boxes decide the whole look.
 - Tones, used by most items: `neutral` (default), `muted`, `accent`, `success`, `warning`,
   `error`. Use them consistently: success for done or passing, warning for in progress or at
   risk, error for failed or blocked, accent for active or new, muted for unimportant.
 
-Limits: 400 nodes per slot (items, rows, cards, tabs and menu entries all count), 4 levels of
-nesting, 300 characters per label, 4000 per text or card body, 8000 per prompt. Links must be
-http or https.
+Limits: 800 nodes per slot (items, rows, cards, tabs and menu entries all count), 8 levels of
+nesting (boxes, groups, tabs, cards and rows each add one), 300 characters per label, 4000 per
+text or card body, 8000 per prompt. Links must be http or https.
+
+## Layout: box, text, icon, spacer
+
+Every item has a `type`. Four of them are layout primitives that let you build any arrangement;
+the rest (below) are ready-made components you can mix in anywhere, including inside boxes.
+
+- `box`: lays out its `items` in a `direction` (`column`, the default, or `row`), with a `gap`
+  and `padding` from `none`, `xs` (2 px), `sm` (4 px, the default gap), `md` (8), `lg` (12) or
+  `xl` (16). `align` places items across the direction (`start`, `center`, `end`, `stretch`;
+  rows default to `center`, columns to `stretch`) and `justify` along it (`start`, `center`,
+  `end`, `between`). `wrap` lets a row flow onto more lines, `grow` takes the space left in the
+  parent, and `width` is `"full"` or a number of pixels. `border` is `true` or a tone or color,
+  `background` is `surface`, `elevated`, `editor`, a tone or a color, and `rounded` rounds the
+  corners. An `action` (the same shape as a button) makes the whole box clickable, with a hover
+  highlight; `tooltip` shows on hover. Give boxes that the user clicks an `id`.
+- `text`: `size` (`xs`, `sm` default, `md`, `lg`, `xl`), `weight` (`normal`, `medium`,
+  `semibold`, `bold`), `italic`, `mono`, `truncate` (one line, ending in "…"), and a `tone` or a
+  `color` (a named or hex color, as for pills). The older `style` presets still work.
+- `icon`: a Graft icon `name`, with `size` and a `tone` or `color`.
+- `spacer`: grows to push the items after it to the far end of a row or column.
+
+Cards and list rows take `items` too, drawn inside them, so a card's or row's body can be any
+layout; actions in those items can use the card's or row's placeholders.
+
+A review lane, built from primitives:
+
+```json
+{
+  "mod_id": "my-mod",
+  "slot": "panel",
+  "content": {
+    "plain": true,
+    "items": [
+      {"type": "box", "padding": "md", "gap": "md", "items": [
+        {"type": "box", "direction": "row", "gap": "sm", "items": [
+          {"type": "icon", "name": "sparkle", "tone": "accent"},
+          {"type": "text", "text": "Run: commissions", "weight": "semibold", "size": "md"},
+          {"type": "spacer"},
+          {"type": "pill", "label": "Fixing", "tone": "accent"}
+        ]},
+        {"type": "box", "id": "kr-715", "direction": "row", "padding": "sm", "gap": "md",
+         "border": true, "rounded": true, "background": "editor",
+         "action": {"label": "Open KR-715", "url": "https://example.com/reviews/715"},
+         "items": [
+          {"type": "text", "text": "KR-715", "mono": true},
+          {"type": "box", "grow": true, "gap": "none", "items": [
+            {"type": "text", "text": "MyCommissionPlans.vue, TmlyApi.ts", "truncate": true},
+            {"type": "text", "text": "2 of 4 fixed", "size": "xs", "tone": "muted"}
+          ]},
+          {"type": "pill", "label": "fixing", "tone": "accent"}
+        ]},
+        {"type": "box", "direction": "row", "justify": "end", "gap": "sm", "items": [
+          {"type": "button", "label": "View diff", "diff": true},
+          {"type": "button", "label": "Commit and push", "style": "primary",
+           "prompt": "Commit and push the run.", "confirm": "Commit and push the run?"}
+        ]}
+      ]}
+    ]
+  }
+}
+```
 
 ## Components
-
-Every item has a `type`.
 
 ### Basic
 
@@ -94,7 +158,8 @@ Every item has a `type`.
 }
 ```
 
-- `text` styles: `normal`, `bold`, `italic`, `small`, `mono`. Line breaks are kept.
+- `text` presets: `normal`, `bold`, `italic`, `small`, `mono` (see "Layout" for full styling).
+  Line breaks are kept.
 - `stat` shows a big number in the panel and `label value` in the band. Put a few in a row group.
 - A `pill` (and a card's `status`) can take a `color` instead of a tone: `gray`, `brown`, `red`,
   `orange`, `yellow`, `green`, `teal`, `blue`, `indigo`, `purple`, `pink`, or a hex color such as
@@ -220,8 +285,8 @@ the user has to do, never for progress, and clear it once they've acted, so a ba
 
 ### Group
 
-Keeps items together. `layout` is `column` (default) or `row` (the band always uses a row). With
-`collapsible`, the user can fold it; `collapsed` sets the starting state. Give it an `id` so the
+A ready-made box: keeps items together under an optional title. `layout` is `column`
+(default) or `row` (the band always uses a row). With `collapsible`, the user can fold it; `collapsed` sets the starting state. Give it an `id` so the
 folded state survives your updates.
 
 ```json

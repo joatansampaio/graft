@@ -157,8 +157,12 @@ impl Server {
         let mut instructions = String::from(
             "Graft, the editor the user is chatting in, has mods: UI around this conversation \
              that you fill. The `band` slot is a strip above the message box for a few facts \
-             that matter on every turn; the `panel` slot is a collapsible side panel on the \
-             right for richer content. Components: text, heading, field, pill, stat, link, \
+             that matter on every turn; the `panel` slot is a side panel beside the \
+             conversation for richer content. Both are containers: lay them out however you \
+             want with the primitives box (rows and columns with gap, padding, alignment, \
+             width, border, background and a click action), text (size, weight, color, mono), \
+             icon and spacer, and mix in ready-made components anywhere, cards and list rows \
+             included: heading, field, pill, stat, link, \
              button, progress, divider, group (foldable), tabs (switch instantly), menu \
              (dropdown), list, table, checklist and cards (pieces of work with status, \
              progress and their own actions, plus actions for all of them), input and select \

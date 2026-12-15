@@ -10,8 +10,8 @@ pub use mcp_server::{MCP_SERVER_FLAG, run_mcp_server_if_invoked};
 pub use project_slots::*;
 pub use slot_view::{
     ModEvent, ModInputs, ModUiState, SlotView, mock_code_review, mock_decision_inbox, mock_issue,
-    mock_release_checklist, mock_review_board, mock_work_items, pending_questions, slot_attention,
-    slot_view_key,
+    mock_layout, mock_release_checklist, mock_review_board, mock_work_items, pending_questions,
+    slot_attention, slot_view_key,
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -796,6 +796,7 @@ mod tests {
             mock_review_board(),
             mock_work_items(),
             mock_decision_inbox(),
+            mock_layout(),
         ] {
             content.validate().expect("mock content should be valid");
         }
@@ -893,12 +894,100 @@ mod tests {
         ]}]}));
         assert!(duplicate_cards.validate().is_err());
 
-        let deep = parse(
-            json!({"items": [{"type": "group", "items": [{"type": "group", "items": [
-                {"type": "group", "items": [{"type": "group", "items": [{"type": "group", "items": []}]}]}
-            ]}]}]}),
+        let nested = |levels: usize| {
+            let mut item = json!({"type": "box", "items": []});
+            for _ in 1..levels {
+                item = json!({"type": "box", "items": [item]});
+            }
+            parse(json!({ "items": [item] }))
+        };
+        assert!(nested(8).validate().is_ok());
+        assert!(nested(9).validate().is_err());
+    }
+
+    #[test]
+    fn layout_primitives_are_checked() {
+        let content = |items: serde_json::Value| {
+            serde_json::from_value::<SlotContent>(json!({ "plain": true, "items": items }))
+                .expect("content parses")
+        };
+        let valid = content(json!([
+            {"type": "box", "id": "lane", "direction": "row", "gap": "md", "padding": "sm",
+             "align": "center", "justify": "between", "wrap": true, "grow": true, "width": 240,
+             "border": "warning", "background": "surface", "rounded": true,
+             "action": {"label": "Open", "url": "https://example.com"}, "tooltip": "Open it",
+             "items": [
+                {"type": "icon", "name": "sparkle", "size": "lg", "color": "#8b5a2b"},
+                {"type": "text", "text": "KR-715", "size": "xl", "weight": "bold", "mono": true,
+                 "truncate": true, "color": "teal"},
+                {"type": "spacer"},
+                {"type": "box", "width": "full", "border": true, "background": "#123456", "items": []}
+             ]},
+            {"type": "text", "text": "Old style still works", "style": "mono", "tone": "muted"}
+        ]));
+        valid.validate().expect("layout is valid");
+        assert!(valid.plain);
+
+        for bad in [
+            json!([{"type": "box", "width": 0, "items": []}]),
+            json!([{"type": "box", "width": 5000, "items": []}]),
+            json!([{"type": "box", "background": "plaid", "items": []}]),
+            json!([{"type": "box", "border": "plaid", "items": []}]),
+            json!([{"type": "box", "action": {"label": "Go", "url": "file:///etc"}, "items": []}]),
+            json!([{"type": "icon", "name": "no_such_icon"}]),
+            json!([{"type": "text", "text": "x", "color": "plaid"}]),
+            json!([{"type": "cards", "id": "c", "cards": [{"id": "a", "title": "A",
+                    "items": [{"type": "icon", "name": "no_such_icon"}]}]}]),
+            json!([{"type": "list", "rows": [{"title": "A",
+                    "items": [{"type": "text", "text": "x", "color": "plaid"}]}]}]),
+        ] {
+            let description = bad.to_string();
+            assert!(
+                serde_json::from_value::<SlotContent>(json!({ "items": bad }))
+                    .map_or(true, |content| content.validate().is_err()),
+                "{description}"
+            );
+        }
+    }
+
+    #[test]
+    fn items_inside_cards_and_rows_get_their_placeholders() {
+        let mut items = serde_json::from_value::<Vec<SlotItem>>(json!([
+            {"type": "box", "action": {"label": "Open", "prompt": "Open {{card.id}}"}, "items": [
+                {"type": "button", "label": "Fix", "run": "run-{{card.id}}", "prompt": "Fix {{card.title}}"},
+                {"type": "menu", "label": "More", "entries": [
+                    {"label": "Show", "open": {"path": "src/{{card.id}}.rs", "line": 3}}
+                ]}
+            ]}
+        ]))
+        .expect("items parse");
+        let card = Card {
+            id: "kr-715".into(),
+            title: "KR-715".into(),
+            ..Card::default()
+        };
+        expand_item_actions(&mut items, &|text| expand_card_prompt(text, &card));
+        let SlotItem::Box(data) = &items[0] else {
+            panic!("expected a box");
+        };
+        assert_eq!(
+            data.action
+                .as_ref()
+                .and_then(|action| action.prompt.as_deref()),
+            Some("Open kr-715")
         );
-        assert!(deep.validate().is_err());
+        let SlotItem::Button(button) = &data.items[0] else {
+            panic!("expected a button");
+        };
+        assert_eq!(button.run.as_deref(), Some("run-kr-715"));
+        assert_eq!(button.prompt.as_deref(), Some("Fix KR-715"));
+        let SlotItem::Menu { entries, .. } = &data.items[1] else {
+            panic!("expected a menu");
+        };
+        assert_eq!(
+            entries[0].open.as_ref().map(|open| open.path.as_str()),
+            Some("src/kr-715.rs")
+        );
     }
 
     #[test]
