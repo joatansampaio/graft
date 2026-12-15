@@ -64,6 +64,27 @@ impl QuickActionBar {
         this
     }
 
+    fn render_sql_run_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let editor = self.active_editor()?;
+        if !mssql::is_sql_editor(&editor, cx) {
+            return None;
+        }
+        let focus_handle = editor.focus_handle(cx);
+        Some(
+            IconButton::new("run-sql-query", IconName::PlayFilled)
+                .icon_size(IconSize::Small)
+                .icon_color(Color::Success)
+                .style(ButtonStyle::Subtle)
+                .tooltip(move |_window, cx| {
+                    Tooltip::for_action_in("Run Query", &mssql::RunQuery, &focus_handle, cx)
+                })
+                .on_click(move |_, window, cx| {
+                    mssql::run_query_in_editor(editor.clone(), window, cx);
+                })
+                .into_any_element(),
+        )
+    }
+
     fn active_editor(&self) -> Option<Entity<Editor>> {
         self.active_item
             .as_ref()
@@ -682,6 +703,7 @@ impl Render for QuickActionBar {
         h_flex()
             .id("quick action bar")
             .gap(DynamicSpacing::Base01.rems(cx))
+            .children(self.render_sql_run_button(cx))
             .children(self.render_repl_menu(cx))
             .children(self.render_preview_button(cx))
             .children(search_button)

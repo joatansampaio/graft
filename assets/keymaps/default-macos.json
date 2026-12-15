@@ -651,7 +651,7 @@
     "context": "Editor && (extension == sql || mssql_query)",
     "use_key_equivalents": true,
     "bindings": {
-      "cmd-shift-e": "mssql::RunQuery",
+      "cmd-enter": "mssql::RunQuery",
     },
   },
   {

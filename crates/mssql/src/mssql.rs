@@ -1,12 +1,13 @@
+mod completions;
 mod connection_store;
 mod connections_panel;
 mod entra_auth;
 mod query_runner;
 mod results_view;
 
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use collections::HashMap;
 use editor::{Addon, Editor, MultiBufferOffset};
 use gpui::{
@@ -113,6 +114,8 @@ pub struct QueryManager {
     sessions: HashMap<EntityId, QuerySession>,
     /// Passwords typed for connections that do not save them, kept until Graft quits.
     session_passwords: HashMap<ConnectionId, String>,
+    /// Tables, views and columns per connection, loaded after the first query that connects.
+    schemas: HashMap<ConnectionId, Arc<completions::SqlSchema>>,
 }
 
 struct QuerySession {
@@ -126,6 +129,11 @@ struct QuerySession {
 impl QueryManager {
     pub fn global(cx: &App) -> Entity<Self> {
         cx.global::<GlobalQueryManager>().0.clone()
+    }
+
+    pub fn schema_for_editor(&self, editor_id: EntityId) -> Option<Arc<completions::SqlSchema>> {
+        let connection_id = self.connection_for(editor_id)?;
+        self.schemas.get(&connection_id).cloned()
     }
 
     pub fn connection_for(&self, editor_id: EntityId) -> Option<ConnectionId> {
@@ -172,6 +180,7 @@ impl QueryManager {
 
     fn forget_connection(&mut self, connection_id: ConnectionId) {
         self.session_passwords.remove(&connection_id);
+        self.schemas.remove(&connection_id);
         for session in self.sessions.values_mut() {
             if session.connection_id == connection_id {
                 session.client.lock().take();
@@ -198,8 +207,38 @@ fn set_editor_connection(editor: &Entity<Editor>, connection_id: ConnectionId, c
     });
     editor.update(cx, |editor, cx| {
         editor.register_addon(SqlQueryAddon);
+        editor.set_completion_provider(Some(Rc::new(completions::SqlCompletionProvider)));
         cx.notify();
     });
+}
+
+/// Whether the editor holds SQL that `RunQuery` can run: a `.sql` file, a SQL buffer, or an
+/// editor that already has a connection.
+pub fn is_sql_editor(editor: &Entity<Editor>, cx: &App) -> bool {
+    if QueryManager::global(cx)
+        .read(cx)
+        .connection_for(editor.entity_id())
+        .is_some()
+    {
+        return true;
+    }
+    let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() else {
+        return false;
+    };
+    let buffer = buffer.read(cx);
+    buffer
+        .language()
+        .is_some_and(|language| language.name().as_ref() == "SQL")
+        || buffer.file().is_some_and(|file| {
+            file.path()
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("sql"))
+        })
+}
+
+/// Runs the editor's selection, or its whole text, like the `RunQuery` action.
+pub fn run_query_in_editor(editor: Entity<Editor>, window: &mut Window, cx: &mut App) {
+    run_query(editor, window, cx);
 }
 
 fn disconnect(editor: &Entity<Editor>, cx: &mut App) {
@@ -291,6 +330,7 @@ fn execute(
         return;
     };
     let is_entra_id = matches!(profile.authentication, Authentication::EntraId { .. });
+    let needs_schema = !manager.read(cx).schemas.contains_key(&connection_id);
     // An open client is reused, so it needs no password or token.
     let secret_task = if client_slot.lock().is_some() {
         None
@@ -371,7 +411,8 @@ fn execute(
             let parameters = secret.map(|secret| ConnectionParameters::new(&profile, secret));
             #[cfg(test)]
             if let Some(fake_backend) = fake_backend {
-                let result = fake_backend(parameters.as_ref(), &batches);
+                let result =
+                    fake_backend(parameters.as_ref(), &batches).map(|outcome| (outcome, None));
                 finish_run(&manager, &results, connection_id, result, cx);
                 return;
             }
@@ -383,10 +424,17 @@ fn execute(
                     (None, None) => anyhow::bail!("The connection closed. Run the query again."),
                 };
                 let (outcome, connection_usable) = run_batches(&mut client, &batches).await;
+                let mut schema = None;
                 if connection_usable {
+                    if needs_schema {
+                        schema = completions::load_schema(&mut client)
+                            .await
+                            .context("could not load the schema for completions")
+                            .log_err();
+                    }
                     *client_slot.lock() = Some(client);
                 }
-                anyhow::Ok(outcome)
+                anyhow::Ok((outcome, schema))
             })
             .await;
             finish_run(&manager, &results, connection_id, result, cx);
@@ -432,11 +480,16 @@ fn finish_run(
     manager: &Entity<QueryManager>,
     results: &Entity<ResultsView>,
     connection_id: ConnectionId,
-    result: Result<query_runner::QueryOutcome>,
+    result: Result<(query_runner::QueryOutcome, Option<completions::SqlSchema>)>,
     cx: &mut gpui::AsyncWindowContext,
 ) {
     match result {
-        Ok(outcome) => {
+        Ok((outcome, schema)) => {
+            if let Some(schema) = schema {
+                manager.update(cx, |manager, _| {
+                    manager.schemas.insert(connection_id, Arc::new(schema));
+                });
+            }
             results.update(cx, |results, cx| results.finish(outcome, cx));
         }
         Err(error) => {
@@ -485,11 +538,36 @@ fn ensure_results_view(
         return results;
     }
 
-    let results = cx.new(|cx| ResultsView::new(editor_id, window, cx));
-    let origin_pane = workspace
-        .pane_for(editor)
-        .unwrap_or_else(|| workspace.active_pane().clone());
-    let target_pane = workspace.adjacent_pane_of(&origin_pane, window, cx);
+    let results = cx.new(|cx| {
+        ResultsView::new(
+            editor.downgrade(),
+            workspace.weak_handle(),
+            workspace.project().clone(),
+            window,
+            cx,
+        )
+    });
+    // All results share one pane, below the editors: the first one splits it off, and later
+    // ones join whichever pane holds results now, also after the user moves it.
+    let results_pane = workspace
+        .panes()
+        .iter()
+        .find(|pane| {
+            pane.read(cx)
+                .items_of_type::<ResultsView>()
+                .next()
+                .is_some()
+        })
+        .cloned();
+    let target_pane = match results_pane {
+        Some(pane) => pane,
+        None => {
+            let origin_pane = workspace
+                .pane_for(editor)
+                .unwrap_or_else(|| workspace.active_pane().clone());
+            workspace.split_pane(origin_pane, workspace::SplitDirection::Down, window, cx)
+        }
+    };
     target_pane.update(cx, |pane, cx| {
         pane.add_item(Box::new(results.clone()), false, false, None, window, cx);
     });

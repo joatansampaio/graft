@@ -1549,6 +1549,61 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(rows, [[["SELECT 1"]], [["SELECT 2"]]]);
         });
+        assert!(cx.update(|_, cx| crate::is_sql_editor(&editor, cx)));
+
+        let (editor_pane, results_pane) = workspace.read_with(cx, |workspace, _| {
+            (
+                workspace.pane_for(&editor).expect("the editor has a pane"),
+                workspace
+                    .pane_for(&results)
+                    .expect("the results have a pane"),
+            )
+        });
+        assert_ne!(editor_pane, results_pane, "results open in their own pane");
+        let (editor_bounds, results_bounds) = workspace.read_with(cx, |workspace, _| {
+            (
+                workspace.bounding_box_for_pane(&editor_pane),
+                workspace.bounding_box_for_pane(&results_pane),
+            )
+        });
+        let (Some(editor_bounds), Some(results_bounds)) = (editor_bounds, results_bounds) else {
+            panic!("both panes are laid out");
+        };
+        assert!(
+            results_bounds.top() >= editor_bounds.bottom() - px(1.),
+            "results open below the editor: {editor_bounds:?} {results_bounds:?}"
+        );
+
+        cx.update(|window, cx| {
+            crate::results_view::open_json_viewer(
+                r#"{"b":[1,2],"a":"x"}"#.to_string(),
+                workspace.downgrade(),
+                project.clone(),
+                editor.downgrade(),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let viewer = workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_modal::<crate::results_view::JsonViewer>(cx)
+            })
+            .expect("a JSON cell opens the viewer");
+        let pretty = "{\n  \"b\": [\n    1,\n    2\n  ],\n  \"a\": \"x\"\n}";
+        assert_eq!(
+            viewer.read_with(cx, |viewer, cx| viewer.editor.read(cx).text(cx)),
+            pretty
+        );
+        viewer.update_in(cx, |viewer, window, cx| viewer.open_in_tab(window, cx));
+        cx.run_until_parked();
+        assert!(!has_modal::<crate::results_view::JsonViewer>(
+            &workspace, cx
+        ));
+        let json_tab = editor_pane
+            .read_with(cx, |pane, _| pane.active_item()?.downcast::<Editor>())
+            .expect("Open in Tab adds an editor next to the query");
+        assert_eq!(json_tab.read_with(cx, |tab, cx| tab.text(cx)), pretty);
 
         // An editor without a connection asks for one, then uses the remembered password.
         let second_editor = workspace.update_in(cx, |workspace, window, cx| {
@@ -1577,5 +1632,10 @@ mod tests {
         second_results.read_with(cx, |results, _| {
             assert_eq!(results.result_sets()[0].rows, [["SELECT 4"]]);
         });
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.pane_for(&second_results)),
+            Some(results_pane),
+            "every editor's results share one pane"
+        );
     }
 }
