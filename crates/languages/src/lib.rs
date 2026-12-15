@@ -199,6 +199,11 @@ pub fn init(
             ..Default::default()
         },
         LanguageInfo {
+            name: "sql",
+            adapters: vec![],
+            ..Default::default()
+        },
+        LanguageInfo {
             name: "yaml",
             adapters: vec![yaml_lsp_adapter],
             ..Default::default()
@@ -395,6 +400,48 @@ mod tests {
     use settings::SettingsStore;
     use std::sync::Arc;
     use util::rel_path::rel_path;
+
+    #[test]
+    fn test_sql_highlights_t_sql() {
+        use tree_sitter::StreamingIterator as _;
+
+        let language = crate::language("sql", tree_sitter_sequel::LANGUAGE.into());
+        assert_eq!(language.name().as_ref(), "SQL");
+
+        let grammar: tree_sitter::Language = tree_sitter_sequel::LANGUAGE.into();
+        let query = tree_sitter::Query::new(
+            &grammar,
+            include_str!("../../grammars/src/sql/highlights.scm"),
+        )
+        .expect("SQL highlights query compiles");
+        let source = "SELECT TOP 20 g.Name, 42 FROM dbo.TmlyGroup AS g WHERE g.Id = 'x' -- note";
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&grammar).expect("grammar loads");
+        let tree = parser.parse(source, None).expect("SQL parses");
+        let mut cursor = tree_sitter::QueryCursor::new();
+        let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+        let mut captures = Vec::new();
+        while let Some(query_match) = matches.next() {
+            for capture in query_match.captures() {
+                captures.push((
+                    source[capture.node.byte_range()].to_string(),
+                    query.capture_names()[capture.index as usize].to_string(),
+                ));
+            }
+        }
+        for expected in [
+            ("SELECT", "keyword"),
+            ("FROM", "keyword"),
+            ("'x'", "string"),
+            ("42", "number"),
+            ("-- note", "comment"),
+        ] {
+            assert!(
+                captures.contains(&(expected.0.to_string(), expected.1.to_string())),
+                "missing {expected:?} in {captures:?}"
+            );
+        }
+    }
 
     #[gpui::test]
     fn test_env_files_are_not_shell_scripts(cx: &mut App) {
