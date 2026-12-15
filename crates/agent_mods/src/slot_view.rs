@@ -12,10 +12,10 @@ use crate::{
 use collections::{BTreeSet, HashMap};
 use component::{Component, ComponentScope, example_group_with_title, single_example};
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, FontWeight, Hsla,
-    SharedString, Window, px,
+    AnyElement, App, AppContext as _, ClickEvent, Context, DismissEvent, ElementId, Entity,
+    FontWeight, Hsla, SharedString, WeakEntity, Window, px, rems,
 };
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 use ui::{
     Button, ButtonLike, ButtonStyle, Checkbox, Chip, Color, ContextMenu, ContextMenuItem,
     Disclosure, Divider, Icon, IconName, IconSize, Label, LabelSize, PopoverMenu, ProgressBar,
@@ -931,42 +931,17 @@ impl SlotView {
                         values: toggled(option.value()),
                     }))
                 }))
-                .into_any_element(),
-            _ => {
-                let picked = select
-                    .options
-                    .iter()
-                    .filter(|option| values.iter().any(|value| value == option.value()))
-                    .map(|option| option.label.clone())
-                    .collect::<Vec<_>>();
-                let trigger_label = if picked.is_empty() {
-                    select
-                        .label
-                        .clone()
-                        .unwrap_or_else(|| "Choose…".to_string())
-                } else {
-                    picked.join(", ")
-                };
-                let entries = select
-                    .options
-                    .iter()
-                    .map(|option| {
-                        let is_picked = values.iter().any(|value| value == option.value());
-                        DropdownEntry {
-                            kind: MenuEntryKind::Entry,
-                            label: option.label.clone(),
-                            detail: option.detail.clone(),
-                            icon: is_picked.then_some(IconName::Check),
-                            event: Some(ModEvent::SetSelect {
-                                key: key.clone(),
-                                values: toggled(option.value()),
-                            }),
-                            ..DropdownEntry::default()
-                        }
+                .children(select.actions.iter().enumerate().map(|(index, action)| {
+                    let picks = values.join(", ");
+                    let id = select.id.clone();
+                    self.render_action(action, &format!("{path}-action-{index}"), &|text| {
+                        expand_input_placeholders(text, |input| {
+                            (input == id).then(|| picks.clone())
+                        })
                     })
-                    .collect();
-                self.render_dropdown(path, trigger_label, None, entries)
-            }
+                }))
+                .into_any_element(),
+            _ => self.render_select_dropdown(select, &key, values, path),
         };
         if self.is_band() {
             return picker;
@@ -975,6 +950,170 @@ impl SlotView {
             .gap_0p5()
             .children(label)
             .child(picker)
+            .into_any_element()
+    }
+
+    /// A select's dropdown. It reads the picks from a cell it shares with its entries, so a
+    /// `multiple` dropdown can stay open and show each tick right away.
+    fn render_select_dropdown(
+        &self,
+        select: &SelectData,
+        key: &str,
+        values: Vec<String>,
+        path: &str,
+    ) -> AnyElement {
+        let picked_labels = select
+            .options
+            .iter()
+            .filter(|option| values.contains(&option.value().to_string()))
+            .map(|option| option.label.clone())
+            .collect::<Vec<_>>();
+        let trigger_label = match (&select.label, picked_labels.as_slice()) {
+            (Some(label), []) => label.clone(),
+            (None, []) => "Choose…".to_string(),
+            (Some(label), picks) if select.multiple => format!("{label} ({})", picks.len()),
+            (_, picks) => picks.join(", "),
+        };
+        let picked = Rc::new(RefCell::new(values));
+        let options = Rc::new(select.options.clone());
+        let actions = Rc::new(select.actions.clone());
+        let multiple = select.multiple;
+        let select_id = select.id.clone();
+        let key = key.to_string();
+        let on_event = self.on_event.clone();
+        let form = self.form.clone();
+        let anchor = if self.is_band() {
+            gpui::Anchor::BottomLeft
+        } else {
+            gpui::Anchor::TopLeft
+        };
+        PopoverMenu::new(self.element_id(&format!("{path}-menu")))
+            .trigger(
+                Button::new(self.element_id(&format!("{path}-trigger")), trigger_label)
+                    .style(ButtonStyle::Outlined)
+                    .label_size(LabelSize::Small)
+                    .end_icon(
+                        Icon::new(IconName::ChevronDown)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    ),
+            )
+            .anchor(anchor)
+            .menu(move |window, cx| {
+                let handle: Rc<RefCell<Option<WeakEntity<ContextMenu>>>> = Rc::default();
+                let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+                    menu = menu.keep_open_on_confirm(multiple);
+                    for option in options.iter() {
+                        let value = option.value().to_string();
+                        let render_value = value.clone();
+                        let render_picked = picked.clone();
+                        let label = option.label.clone();
+                        let detail = option.detail.clone();
+                        let picked = picked.clone();
+                        let options = options.clone();
+                        let handle = handle.clone();
+                        let on_event = on_event.clone();
+                        let key = key.clone();
+                        menu = menu.custom_entry(
+                            move |_, _| {
+                                let is_picked = render_picked.borrow().contains(&render_value);
+                                render_option(&label, detail.as_deref(), is_picked)
+                            },
+                            move |window, cx| {
+                                let values = {
+                                    let mut picked = picked.borrow_mut();
+                                    if multiple {
+                                        if !picked.contains(&value) {
+                                            picked.push(value.clone());
+                                        } else {
+                                            picked.retain(|picked| *picked != value);
+                                        }
+                                    } else {
+                                        *picked = vec![value.clone()];
+                                    }
+                                    let ordered = options
+                                        .iter()
+                                        .map(|option| option.value().to_string())
+                                        .filter(|option| picked.contains(option))
+                                        .collect::<Vec<_>>();
+                                    *picked = ordered.clone();
+                                    ordered
+                                };
+                                if let Some(on_event) = &on_event {
+                                    on_event(
+                                        ModEvent::SetSelect {
+                                            key: key.clone(),
+                                            values,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                if let Some(menu) = handle.borrow().as_ref() {
+                                    menu.update(cx, |_, cx| cx.notify()).ok();
+                                }
+                            },
+                        );
+                    }
+                    if !actions.is_empty() {
+                        menu = menu.separator();
+                    }
+                    for action in actions.iter() {
+                        let placeholder = format!("{{{{input.{select_id}}}}}");
+                        let needs_picks = [&action.prompt, &action.input, &action.run]
+                            .into_iter()
+                            .flatten()
+                            .any(|text| text.contains(&placeholder));
+                        let render_action = action.clone();
+                        let render_picked = picked.clone();
+                        let action = action.clone();
+                        let picked = picked.clone();
+                        let handle = handle.clone();
+                        let on_event = on_event.clone();
+                        let form = form.clone();
+                        let select_id = select_id.clone();
+                        menu = menu.custom_entry(
+                            move |_, _| {
+                                let enabled = !needs_picks || !render_picked.borrow().is_empty();
+                                render_menu_action(&render_action, enabled)
+                            },
+                            move |window, cx| {
+                                let picks = picked.borrow().join(", ");
+                                if needs_picks && picks.is_empty() {
+                                    return;
+                                }
+                                let Some(on_event) = &on_event else {
+                                    return;
+                                };
+                                let Some(event) = SlotView::action_event(&action, &|text| {
+                                    expand_input_placeholders(text, |input| {
+                                        (input == select_id).then(|| picks.clone())
+                                    })
+                                }) else {
+                                    return;
+                                };
+                                if let Some(menu) = handle.borrow().as_ref() {
+                                    menu.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
+                                }
+                                let event = form.fill_event(event, cx);
+                                match Confirmation::new(
+                                    &action.label,
+                                    &action.confirm,
+                                    &action.confirm_detail,
+                                ) {
+                                    Some(confirmation) => {
+                                        confirmation.ask(event, on_event.clone(), window, cx)
+                                    }
+                                    None => on_event(event, window, cx),
+                                }
+                            },
+                        );
+                    }
+                    menu
+                });
+                *handle.borrow_mut() = Some(menu.downgrade());
+                Some(menu)
+            })
             .into_any_element()
     }
 
@@ -2421,6 +2560,54 @@ pub fn slot_attention(
         1 => Some("1 question".to_string()),
         count => Some(format!("{count} questions")),
     }
+}
+
+fn render_option(label: &str, detail: Option<&str>, is_picked: bool) -> AnyElement {
+    h_flex()
+        .w_full()
+        .min_w(px(180.))
+        .gap_1p5()
+        .child(div().w(px(14.)).when(is_picked, |this| {
+            this.child(
+                Icon::new(IconName::Check)
+                    .size(IconSize::Small)
+                    .color(Color::Accent),
+            )
+        }))
+        .child(Label::new(label.to_string()))
+        .when_some(detail, |this, detail| {
+            this.child(div().flex_1()).child(
+                Label::new(detail.to_string())
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_menu_action(action: &Action, enabled: bool) -> AnyElement {
+    let color = if !enabled {
+        Color::Disabled
+    } else if action.style == ActionStyle::Primary {
+        Color::Accent
+    } else if action.style == ActionStyle::Danger {
+        Color::Error
+    } else {
+        Color::Default
+    };
+    h_flex()
+        .w_full()
+        .min_w(px(180.))
+        .gap_1p5()
+        .child(
+            div()
+                .w(px(14.))
+                .when_some(icon_for(action.icon.as_deref()), |this, icon| {
+                    this.child(Icon::new(icon).size(IconSize::Small).color(color))
+                }),
+        )
+        .child(Label::new(action.label.clone()).color(color))
+        .into_any_element()
 }
 
 #[derive(Clone, Copy)]

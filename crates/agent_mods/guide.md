@@ -452,6 +452,34 @@ the user typed, so leave it unchanged to keep their edits.
 }
 ```
 
+A select's `actions` act on what was picked: they sit at the end of its dropdown, after a line,
+or after its toggle buttons, and read the picks with `{{input.<id>}}`. An action that uses that
+placeholder stays disabled until something is picked. A `multiple` dropdown stays open while the
+user ticks options, and closes when one of its actions runs. This makes a compact
+"pick some, then act" control that fits in the band:
+
+```json
+{
+  "mod_id": "my-mod",
+  "slot": "band",
+  "content": {
+    "plain": true,
+    "items": [
+      {"type": "select", "id": "reviews", "label": "Karen", "style": "dropdown", "multiple": true,
+       "options": [
+         {"value": "KR-715", "label": "KR-715 · NMO-2825", "detail": "Medium"},
+         {"value": "KR-714", "label": "KR-714 · NMO-2826", "detail": "Low"}
+       ],
+       "actions": [
+         {"label": "Address selected", "icon": "sparkle", "style": "primary",
+          "prompt": "Address these Karen reviews as one review run: {{input.reviews}}"},
+         {"label": "Address all", "prompt": "Address all my unresolved Karen reviews as one review run."}
+       ]}
+    ]
+  }
+}
+```
+
 ### Question
 
 Ask the user something without stopping your work. A `question` shows the text, its `options` as

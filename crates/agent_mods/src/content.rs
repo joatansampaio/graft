@@ -477,6 +477,12 @@ pub struct SelectData {
     pub selected: Vec<String>,
     #[serde(default)]
     pub style: SelectStyle,
+    /// Buttons for what was picked: at the end of the dropdown (after a line), or after the
+    /// toggle buttons. They read the picks with `{{input.<id>}}`; one that uses it stays
+    /// disabled until something is picked. A `multiple` dropdown stays open while the user
+    /// picks, and closes when one of these runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Action>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1244,6 +1250,10 @@ impl Validator {
                         select.id
                     );
                 }
+                for action in &select.actions {
+                    self.count()?;
+                    self.action(action)?;
+                }
             }
             SlotItem::Question(question) => {
                 validate_id(&question.id)?;
@@ -1850,6 +1860,11 @@ pub fn expand_item_actions(items: &mut [SlotItem], expand: &dyn Fn(&str) -> Stri
             SlotItem::Pill(pill) => {
                 for menu_entry in &mut pill.menu {
                     entry(menu_entry, expand);
+                }
+            }
+            SlotItem::Select(select) => {
+                for select_action in &mut select.actions {
+                    action(select_action, expand);
                 }
             }
             SlotItem::List { actions, rows, .. } => {

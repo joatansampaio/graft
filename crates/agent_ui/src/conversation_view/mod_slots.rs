@@ -492,10 +492,14 @@ impl ThreadView {
             return;
         };
         let key = (mod_id.to_string(), slot);
-        self.mod_commands
-            .last_runs
-            .insert(key.clone(), (name.to_string(), input.clone()));
-        self.mod_commands.refresh_timers.remove(&key);
+        // Only a command that refreshes takes over the slot's refresh, so a one-off action (such
+        // as changing a status) doesn't stop the slot from refreshing.
+        if command.refresh_seconds.is_some() {
+            self.mod_commands
+                .last_runs
+                .insert(key.clone(), (name.to_string(), input.clone()));
+            self.mod_commands.refresh_timers.remove(&key);
+        }
         let slots = self.mod_slots(cx);
         let run = CommandRun {
             mods_dir: agent_mods::mods_dir(),

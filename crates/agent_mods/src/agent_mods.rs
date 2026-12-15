@@ -951,6 +951,34 @@ mod tests {
     }
 
     #[test]
+    fn select_actions_are_checked() {
+        let content = |actions: serde_json::Value| {
+            serde_json::from_value::<SlotContent>(json!({"items": [
+                {"type": "select", "id": "reviews", "style": "dropdown", "multiple": true,
+                 "options": [{"label": "KR-715"}], "actions": actions}
+            ]}))
+            .expect("content parses")
+        };
+        let valid = content(json!([
+            {"label": "Address", "prompt": "Address {{input.reviews}}"},
+            {"label": "Resolve", "command": "resolve", "input": "{{input.reviews}}"}
+        ]));
+        assert_eq!(
+            valid
+                .validated_commands()
+                .expect("valid")
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["resolve"]
+        );
+        assert!(
+            content(json!([{"label": "Bad", "url": "file:///etc"}]))
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
     fn items_inside_cards_and_rows_get_their_placeholders() {
         let mut items = serde_json::from_value::<Vec<SlotItem>>(json!([
             {"type": "box", "action": {"label": "Open", "prompt": "Open {{card.id}}"}, "items": [
