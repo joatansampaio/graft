@@ -3,7 +3,11 @@
 use gpui::{AnyElement, ClipboardItem, ElementId, MouseButton, StatefulInteractiveElement};
 use ui::{Color, Divider, Label, LabelSize, SharedString, Tooltip, div, prelude::*};
 
-use crate::{TableView, settings::VerticalAlignment, types::DisplayCellId};
+use crate::{
+    CellClick, TableView,
+    settings::VerticalAlignment,
+    types::{DataCellId, DisplayCellId},
+};
 
 /// Adds a right-click-to-copy handler and a tooltip showing `text` plus `hint`
 /// (e.g. "Right click to copy content") to a `Stateful` element.
@@ -33,13 +37,29 @@ pub(crate) fn with_copy_on_right_click<E: StatefulInteractiveElement>(
 impl TableView {
     /// Create selectable table cell with mouse event handlers.
     pub fn create_selectable_cell(
+        &self,
         display_cell_id: DisplayCellId,
+        data_cell_id: DataCellId,
         cell_content: SharedString,
         vertical_alignment: VerticalAlignment,
         cx: &Context<TableView>,
     ) -> AnyElement {
+        let click_handler = self
+            .cell_click
+            .as_ref()
+            .filter(|(is_clickable, _)| is_clickable(&cell_content))
+            .map(|(_, handler)| handler.clone());
+        let click = CellClick {
+            row: *data_cell_id.row,
+            column: *data_cell_id.col,
+            value: cell_content.clone(),
+        };
         create_table_cell(display_cell_id, cell_content, vertical_alignment, cx)
-            // Mouse events handlers will be here
+            .when_some(click_handler, |cell, handler| {
+                cell.cursor_pointer()
+                    .text_color(cx.theme().colors().text_accent)
+                    .on_click(move |_, window, cx| handler(&click, window, cx))
+            })
             .into_any_element()
     }
 }

@@ -10,6 +10,7 @@
 use std::{
     collections::HashMap,
     ops::RangeInclusive,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -104,8 +105,20 @@ impl PerformanceMetrics {
     }
 }
 
+/// The data cell under a left click, as passed to [`TableView::set_cell_click_handler`].
+pub struct CellClick {
+    pub row: usize,
+    pub column: usize,
+    pub value: SharedString,
+}
+
+pub type CellClickHandler = Rc<dyn Fn(&CellClick, &mut Window, &mut App)>;
+pub type CellClickablePredicate = Rc<dyn Fn(&str) -> bool>;
+
 pub struct TableView {
     pub(crate) engine: TableDataEngine,
+    /// Cells whose value matches the predicate show a pointer and call the handler when clicked.
+    pub(crate) cell_click: Option<(CellClickablePredicate, CellClickHandler)>,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) table_interaction_state: Entity<TableInteractionState>,
     pub(crate) column_widths: Entity<ResizableColumnsState>,
@@ -139,6 +152,7 @@ impl TableView {
 
         Self {
             engine: TableDataEngine::default(),
+            cell_click: None,
             focus_handle: cx.focus_handle(),
             table_interaction_state,
             column_widths: cx.new(|_cx| {
@@ -171,6 +185,17 @@ impl TableView {
         self.sync_column_widths(cx);
         self.is_loading = false;
         self.apply_filter_sort(cx);
+    }
+
+    /// Makes cells whose value satisfies `is_clickable` clickable with the left button.
+    pub fn set_cell_click_handler(
+        &mut self,
+        is_clickable: impl Fn(&str) -> bool + 'static,
+        handler: impl Fn(&CellClick, &mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.cell_click = Some((Rc::new(is_clickable), Rc::new(handler)));
+        cx.notify();
     }
 
     /// Toggle the loading indicator (shown while a producer computes new content).
@@ -512,6 +537,93 @@ mod tests {
             ));
             view
         })
+    }
+
+    #[gpui::test]
+    fn test_dragging_a_header_divider_resizes_the_column(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, point};
+
+        let (view, cx) = setup_test_view(cx, 5, 3);
+        cx.run_until_parked();
+        let measure = |cx: &mut VisualTestContext| {
+            view.update_in(cx, |view, window, cx| {
+                let rem_size = window.rem_size();
+                let state = view.column_widths.read(cx);
+                (
+                    state.pinned_width(1, rem_size),
+                    state.scrollable_width(1, rem_size),
+                )
+            })
+        };
+        let (pinned_width, scrollable_width) = measure(cx);
+
+        let drag = |start: Point<Pixels>, cx: &mut VisualTestContext| {
+            let end = point(start.x + px(90.), start.y);
+            cx.simulate_mouse_move(start, None, Modifiers::none());
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(
+                point(start.x + px(10.), start.y),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            measure(cx).1
+        };
+
+        // The first data column ends 150px after the pinned row-number column. Its right edge
+        // can be dragged in the header row and in the rows below it.
+        let header_edge = point(pinned_width + px(150.) - px(2.), px(8.));
+        let widened_from_header = drag(header_edge, cx);
+        assert!(
+            widened_from_header > scrollable_width + px(50.),
+            "dragging the header edge must widen the column: \
+             {scrollable_width:?} -> {widened_from_header:?}"
+        );
+        let widened_from_rows = drag(point(header_edge.x + px(90.), px(60.)), cx);
+        assert!(
+            widened_from_rows > widened_from_header + px(50.),
+            "dragging the divider in the rows must widen the column: \
+             {widened_from_header:?} -> {widened_from_rows:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn test_clicking_a_clickable_cell_calls_the_handler(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, point};
+        use std::{cell::RefCell, rc::Rc};
+
+        let (view, cx) = setup_test_view(cx, 3, 2);
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        view.update(cx, |view, cx| {
+            let clicks = clicks.clone();
+            view.set_cell_click_handler(
+                |value| value == "val",
+                move |click, _, _| {
+                    clicks
+                        .borrow_mut()
+                        .push((click.row, click.column, click.value.to_string()));
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let pinned_width = view.update_in(cx, |view, window, cx| {
+            view.column_widths
+                .read(cx)
+                .pinned_width(1, window.rem_size())
+        });
+
+        let position = point(pinned_width + px(150.) + px(40.), px(40.));
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        let clicks = clicks.borrow();
+        assert_eq!(clicks.len(), 1, "{clicks:?}");
+        assert_eq!(clicks[0].1, 1, "the click lands in the second data column");
+        assert_eq!(clicks[0].2, "val");
     }
 
     fn dispatch<A: Action>(view: &Entity<TableView>, action: &A, cx: &mut VisualTestContext) {

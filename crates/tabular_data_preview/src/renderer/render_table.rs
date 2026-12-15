@@ -155,8 +155,9 @@ impl TableView {
                             .overflow_hidden()
                     },
                 )
-                .child(TableView::create_selectable_cell(
+                .child(this.create_selectable_cell(
                     display_cell_id,
+                    data_cell_id,
                     cell_content,
                     this.settings.vertical_alignment,
                     cx,
