@@ -78,6 +78,14 @@ impl HeaderResizeInfo {
         }
     }
 
+    /// The column state that header drag grips resize, for independently resizable columns.
+    pub(crate) fn resizable_state_id(&self) -> Option<EntityId> {
+        match &self.columns_state {
+            ColumnsStateRef::Resizable(weak) => Some(weak.entity_id()),
+            ColumnsStateRef::Redistributable(_) => None,
+        }
+    }
+
     pub fn reset_column(&self, col_idx: usize, window: &mut Window, cx: &mut App) {
         match &self.columns_state {
             ColumnsStateRef::Redistributable(weak) => {

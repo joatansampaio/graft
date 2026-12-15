@@ -4,11 +4,12 @@ use crate::{
     ActiveTheme as _, AnyElement, App, Button, ButtonCommon as _, ButtonStyle, Color, Component,
     ComponentScope, Context, Div, DraggedColumn, ElementId, FixedWidth as _, FluentBuilder as _,
     HeaderResizeInfo, Indicator, InteractiveElement, IntoElement, ParentElement, Pixels,
-    RESIZE_DIVIDER_WIDTH, RedistributableColumnsState, RegisterComponent, RenderOnce, ScrollAxes,
-    ScrollableHandle, Scrollbars, SharedString, StatefulInteractiveElement, Styled, StyledExt as _,
-    StyledTypography, TableResizeBehavior, Window, WithScrollbar, bind_redistributable_columns,
-    div, example_group_with_title, h_flex, px, redistribute_hidden_widths,
-    render_column_resize_divider, render_redistributable_columns_resize_handles, single_example,
+    RESIZE_COLUMN_WIDTH, RESIZE_DIVIDER_WIDTH, RedistributableColumnsState, RegisterComponent,
+    RenderOnce, ScrollAxes, ScrollableHandle, Scrollbars, SharedString, StatefulInteractiveElement,
+    Styled, StyledExt as _, StyledTypography, TableResizeBehavior, Window, WithScrollbar,
+    bind_redistributable_columns, div, example_group_with_title, h_flex, px,
+    redistribute_hidden_widths, render_column_resize_divider,
+    render_redistributable_columns_resize_handles, single_example,
     table_row::{IntoTableRow as _, TableRow},
     v_flex,
 };
@@ -611,11 +612,35 @@ fn render_header_cell(
         ))
         .when_some(resize_info.cloned(), |this, info| {
             if info.resize_behavior[header_idx].is_resizable() {
-                this.on_click(move |event, window, cx| {
-                    if event.click_count() > 1 {
-                        info.reset_column(header_idx, window, cx);
-                    }
-                })
+                let state_id = info.resizable_state_id();
+                this.relative()
+                    .on_click(move |event, window, cx| {
+                        if event.click_count() > 1 {
+                            info.reset_column(header_idx, window, cx);
+                        }
+                    })
+                    // The dividers that resize columns live in the rows area, but users reach for
+                    // the header edge first.
+                    .when_some(state_id, |this, state_id| {
+                        this.child(
+                            div()
+                                .id("header-resize-grip")
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .h_full()
+                                .w(px(RESIZE_COLUMN_WIDTH))
+                                .cursor_col_resize()
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .on_drag(
+                                    DraggedColumn {
+                                        col_idx: header_idx,
+                                        state_id,
+                                    },
+                                    |_, _, _, cx| gpui::AppContext::new(cx, |_| gpui::Empty),
+                                ),
+                        )
+                    })
             } else {
                 this
             }
