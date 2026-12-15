@@ -11,7 +11,7 @@ use tiberius::{
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt as _};
 
-use crate::connection_store::ConnectionProfile;
+use crate::connection_store::{Authentication, ConnectionProfile};
 
 pub type SqlClient = Client<Compat<TcpStream>>;
 
@@ -22,24 +22,36 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_ROWS_PER_RESULT_SET: usize = 100_000;
 
 #[derive(Clone)]
+pub enum Credential {
+    SqlLogin { user: String, password: String },
+    AccessToken(String),
+}
+
+#[derive(Clone)]
 pub struct ConnectionParameters {
     pub server: String,
     pub port: Option<u16>,
     pub database: Option<String>,
-    pub user: String,
-    pub password: String,
+    pub credential: Credential,
     pub encrypt: bool,
     pub trust_server_certificate: bool,
 }
 
 impl ConnectionParameters {
-    pub fn new(profile: &ConnectionProfile, password: String) -> Self {
+    /// `secret` is the password for a SQL login and the access token for Entra ID.
+    pub fn new(profile: &ConnectionProfile, secret: String) -> Self {
+        let credential = match profile.authentication {
+            Authentication::SqlLogin => Credential::SqlLogin {
+                user: profile.user.clone(),
+                password: secret,
+            },
+            Authentication::EntraId { .. } => Credential::AccessToken(secret),
+        };
         Self {
             server: profile.server.clone(),
             port: profile.port,
             database: profile.database.clone(),
-            user: profile.user.clone(),
-            password,
+            credential,
             encrypt: profile.encrypt,
             trust_server_certificate: profile.trust_server_certificate,
         }
@@ -64,7 +76,10 @@ impl ConnectionParameters {
             config.database(database);
         }
         config.application_name("Graft");
-        config.authentication(AuthMethod::sql_server(&self.user, &self.password));
+        config.authentication(match &self.credential {
+            Credential::SqlLogin { user, password } => AuthMethod::sql_server(user, password),
+            Credential::AccessToken(token) => AuthMethod::aad_token(token),
+        });
         config.encryption(if self.encrypt {
             EncryptionLevel::Required
         } else {
@@ -489,8 +504,11 @@ mod tests {
             server: std::env::var("MSSQL_TEST_SERVER").unwrap_or_else(|_| "localhost".into()),
             port: None,
             database: None,
-            user: std::env::var("MSSQL_TEST_USER").unwrap_or_else(|_| "sa".into()),
-            password: std::env::var("MSSQL_TEST_PASSWORD").context("set MSSQL_TEST_PASSWORD")?,
+            credential: Credential::SqlLogin {
+                user: std::env::var("MSSQL_TEST_USER").unwrap_or_else(|_| "sa".into()),
+                password: std::env::var("MSSQL_TEST_PASSWORD")
+                    .context("set MSSQL_TEST_PASSWORD")?,
+            },
             encrypt: true,
             trust_server_certificate: true,
         };

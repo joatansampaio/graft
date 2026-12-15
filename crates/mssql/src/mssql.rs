@@ -1,5 +1,6 @@
 mod connection_store;
 mod connections_panel;
+mod entra_auth;
 mod query_runner;
 mod results_view;
 
@@ -20,7 +21,9 @@ use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace, notifications::DetachAndPromptErr as _};
 
-pub use connection_store::{ConnectionId, ConnectionProfile, ConnectionStore, FolderId};
+pub use connection_store::{
+    Authentication, ConnectionId, ConnectionProfile, ConnectionStore, FolderId,
+};
 pub use connections_panel::ConnectionsPanel;
 use query_runner::{ConnectionParameters, SqlClient, connect, run_batches, split_batches};
 use results_view::ResultsView;
@@ -47,6 +50,7 @@ actions!(
 
 pub fn init(cx: &mut App) {
     ConnectionStore::init(cx);
+    entra_auth::EntraAuth::init(cx);
     let manager = cx.new(|_| QueryManager::default());
     cx.set_global(GlobalQueryManager(manager));
 
@@ -286,13 +290,26 @@ fn execute(
     else {
         return;
     };
-    let has_open_client = client_slot.lock().is_some();
-    let password_task = match manager.read(cx).session_passwords.get(&connection_id) {
-        Some(password) => Task::ready(Ok(Some(password.clone()))),
-        // An open client needs no password; the empty value is never used.
-        None if has_open_client => Task::ready(Ok(Some(String::new()))),
-        None if profile.save_password => connection_store::read_password(connection_id, cx),
-        None => Task::ready(Ok(None)),
+    let is_entra_id = matches!(profile.authentication, Authentication::EntraId { .. });
+    // An open client is reused, so it needs no password or token.
+    let secret_task = if client_slot.lock().is_some() {
+        None
+    } else {
+        Some(match &profile.authentication {
+            Authentication::EntraId { tenant } => {
+                let token = entra_auth::access_token(tenant.as_deref(), Some(&profile.user), cx);
+                cx.background_spawn(async move { token.await.map(Some) })
+            }
+            Authentication::SqlLogin => {
+                match manager.read(cx).session_passwords.get(&connection_id) {
+                    Some(password) => Task::ready(Ok(Some(password.clone()))),
+                    None if profile.save_password => {
+                        connection_store::read_password(connection_id, cx)
+                    }
+                    None => Task::ready(Ok(None)),
+                }
+            }
+        })
     };
 
     #[cfg(test)]
@@ -301,61 +318,69 @@ fn execute(
     let task = window.spawn(cx, {
         let manager = manager.clone();
         async move |cx| {
-            let password = match password_task.await {
-                Ok(password) => password,
-                Err(error) => {
-                    log::error!("failed to read the saved SQL Server password: {error:#}");
-                    None
-                }
-            };
-            let Some(password) = password else {
-                let editor = editor.clone();
+            let start_results = |cx: &mut gpui::AsyncWindowContext| {
                 workspace
                     .update_in(cx, |workspace, window, cx| {
-                        let title = format!("Password for {}", profile.name);
-                        workspace.toggle_modal(window, cx, move |window, cx| {
-                            PasswordPrompt::new(
-                                title,
-                                Box::new(move |password, window, cx| {
-                                    QueryManager::global(cx).update(cx, |manager, _| {
-                                        manager.session_passwords.insert(connection_id, password);
-                                    });
-                                    execute(editor, connection_id, batches, window, cx);
-                                }),
-                                window,
-                                cx,
-                            )
+                        let results = ensure_results_view(workspace, &editor, window, cx);
+                        results.update(cx, |results, cx| {
+                            results.start(profile.name.clone().into(), cx);
                         });
+                        results
                     })
-                    .log_err();
-                return;
+                    .log_err()
             };
 
-            let Some(results) = workspace
-                .update_in(cx, |workspace, window, cx| {
-                    let results = ensure_results_view(workspace, &editor, window, cx);
-                    results.update(cx, |results, cx| {
-                        results.start(profile.name.clone().into(), cx);
-                    });
-                    results
-                })
-                .log_err()
-            else {
-                return;
+            let (results, secret) = if is_entra_id {
+                // The results view shows "Running…" while the browser sign-in happens.
+                let Some(results) = start_results(cx) else {
+                    return;
+                };
+                let token = match secret_task {
+                    Some(task) => match task.await {
+                        Ok(token) => token,
+                        Err(error) => {
+                            results
+                                .update(cx, |results, cx| results.fail(format!("{error:#}"), cx));
+                            return;
+                        }
+                    },
+                    None => None,
+                };
+                (results, token)
+            } else {
+                let password = match secret_task {
+                    Some(task) => {
+                        let password = task.await.unwrap_or_else(|error| {
+                            log::error!("failed to read the saved SQL Server password: {error:#}");
+                            None
+                        });
+                        let Some(password) = password else {
+                            prompt_for_password(&workspace, editor.clone(), &profile, batches, cx);
+                            return;
+                        };
+                        Some(password)
+                    }
+                    None => None,
+                };
+                let Some(results) = start_results(cx) else {
+                    return;
+                };
+                (results, password)
             };
 
-            let parameters = ConnectionParameters::new(&profile, password);
+            let parameters = secret.map(|secret| ConnectionParameters::new(&profile, secret));
             #[cfg(test)]
             if let Some(fake_backend) = fake_backend {
-                let result = fake_backend(&parameters, &batches);
+                let result = fake_backend(parameters.as_ref(), &batches);
                 finish_run(&manager, &results, connection_id, result, cx);
                 return;
             }
             let result = Tokio::spawn_result(cx, async move {
                 let existing_client = client_slot.lock().take();
-                let mut client = match existing_client {
-                    Some(client) => client,
-                    None => connect(parameters).await?,
+                let mut client = match (existing_client, parameters) {
+                    (Some(client), _) => client,
+                    (None, Some(parameters)) => connect(parameters).await?,
+                    (None, None) => anyhow::bail!("The connection closed. Run the query again."),
                 };
                 let (outcome, connection_usable) = run_batches(&mut client, &batches).await;
                 if connection_usable {
@@ -373,6 +398,34 @@ fn execute(
             session.run_task = Some(task);
         }
     });
+}
+
+fn prompt_for_password(
+    workspace: &Entity<Workspace>,
+    editor: Entity<Editor>,
+    profile: &ConnectionProfile,
+    batches: Vec<query_runner::Batch>,
+    cx: &mut gpui::AsyncWindowContext,
+) {
+    let connection_id = profile.id;
+    let title = format!("Password for {}", profile.name);
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.toggle_modal(window, cx, move |window, cx| {
+                PasswordPrompt::new(
+                    title,
+                    Box::new(move |password, window, cx| {
+                        QueryManager::global(cx).update(cx, |manager, _| {
+                            manager.session_passwords.insert(connection_id, password);
+                        });
+                        execute(editor, connection_id, batches, window, cx);
+                    }),
+                    window,
+                    cx,
+                )
+            });
+        })
+        .log_err();
 }
 
 fn finish_run(
@@ -399,7 +452,10 @@ fn finish_run(
 /// Replaces the server in UI tests: the GPUI test scheduler rejects wakeups from Tokio threads.
 #[cfg(test)]
 pub(crate) struct FakeQueryBackend(
-    pub fn(&ConnectionParameters, &[query_runner::Batch]) -> Result<query_runner::QueryOutcome>,
+    pub  fn(
+        Option<&ConnectionParameters>,
+        &[query_runner::Batch],
+    ) -> Result<query_runner::QueryOutcome>,
 );
 
 #[cfg(test)]
@@ -726,10 +782,10 @@ impl ModalView for PasswordPrompt {}
 /// Runs a short query with the given profile, to check the details before they are saved.
 pub(crate) fn test_connection(
     profile: &ConnectionProfile,
-    password: String,
+    secret: String,
     cx: &App,
 ) -> Task<Result<String>> {
-    let parameters = ConnectionParameters::new(profile, password);
+    let parameters = ConnectionParameters::new(profile, secret);
     Tokio::spawn_result(cx, async move {
         let mut client = connect(parameters).await?;
         let version = query_runner::server_version(&mut client).await?;

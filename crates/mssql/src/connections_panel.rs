@@ -16,9 +16,9 @@ use workspace::{
 use crate::{
     NewConnection, NewFolder, ToggleFocus,
     connection_store::{
-        self, ConnectionId, ConnectionProfile, ConnectionStore, FolderId, TreeEntry,
+        self, Authentication, ConnectionId, ConnectionProfile, ConnectionStore, FolderId, TreeEntry,
     },
-    forget_connection, open_query_editor, test_connection,
+    entra_auth, forget_connection, open_query_editor, test_connection,
 };
 
 const PANEL_KEY: &str = "MssqlConnectionsPanel";
@@ -234,6 +234,23 @@ impl ConnectionsPanel {
         });
     }
 
+    fn sign_out(&mut self, id: ConnectionId, cx: &mut Context<Self>) {
+        let Some(connection) = self.store.read(cx).connection(id).cloned() else {
+            return;
+        };
+        let Authentication::EntraId { tenant } = &connection.authentication else {
+            return;
+        };
+        let user = Some(connection.user.as_str()).filter(|user| !user.is_empty());
+        entra_auth::sign_out(tenant.as_deref(), user, cx).detach_and_log_err(cx);
+        // Open sessions keep their login until they close.
+        for other in self.store.read(cx).connections().to_vec() {
+            if other.authentication == connection.authentication && other.user == connection.user {
+                forget_connection(other.id, cx);
+            }
+        }
+    }
+
     fn duplicate_connection(&mut self, id: ConnectionId, cx: &mut Context<Self>) {
         let Some(mut profile) = self.store.read(cx).connection(id).cloned() else {
             return;
@@ -316,6 +333,17 @@ impl ConnectionsPanel {
         cx: &mut Context<Self>,
     ) {
         self.selected = entry;
+        let is_entra_id = match entry {
+            Some(TreeEntry::Connection(id)) => {
+                self.store
+                    .read(cx)
+                    .connection(id)
+                    .is_some_and(|connection| {
+                        matches!(connection.authentication, Authentication::EntraId { .. })
+                    })
+            }
+            _ => false,
+        };
         let this = cx.weak_entity();
         let menu = ContextMenu::build(window, cx, move |menu, _, _| {
             let action = move |callback: fn(&mut Self, &mut Window, &mut Context<Self>)| {
@@ -374,6 +402,15 @@ impl ConnectionsPanel {
                             if let Some(TreeEntry::Connection(id)) = this.selected {
                                 this.edit_connection(id, window, cx);
                             }
+                        })
+                    })
+                    .when(is_entra_id, |menu| {
+                        menu.entry("Sign Out of Microsoft", None, {
+                            action(|this, _, cx| {
+                                if let Some(TreeEntry::Connection(id)) = this.selected {
+                                    this.sign_out(id, cx);
+                                }
+                            })
                         })
                     })
                     .entry("Duplicate", None, {
@@ -797,6 +834,8 @@ struct ConnectionModal {
     database: Entity<InputField>,
     user: Entity<InputField>,
     password: Entity<InputField>,
+    tenant: Entity<InputField>,
+    entra_id: bool,
     save_password: bool,
     encrypt: bool,
     trust_server_certificate: bool,
@@ -868,7 +907,22 @@ impl ConnectionModal {
             "Password"
         };
         let password = field("Password", password_placeholder, "", true);
+        let tenant_text = match profile.map(|profile| &profile.authentication) {
+            Some(Authentication::EntraId {
+                tenant: Some(tenant),
+            }) => tenant.clone(),
+            _ => String::new(),
+        };
+        let tenant = field(
+            "Tenant",
+            "organizations, or a tenant ID or domain",
+            &tenant_text,
+            false,
+        );
 
+        let entra_id = profile.is_some_and(|profile| {
+            matches!(profile.authentication, Authentication::EntraId { .. })
+        });
         Self {
             save_password: profile.is_none_or(|profile| profile.save_password),
             encrypt: profile.is_none_or(|profile| profile.encrypt),
@@ -882,6 +936,8 @@ impl ConnectionModal {
             database,
             user,
             password,
+            tenant,
+            entra_id,
             status: ModalStatus::Idle,
             task: None,
         }
@@ -892,7 +948,14 @@ impl ConnectionModal {
         let server = text(&self.server);
         anyhow::ensure!(!server.is_empty(), "Enter a server.");
         let user = text(&self.user);
-        anyhow::ensure!(!user.is_empty(), "Enter a user.");
+        anyhow::ensure!(self.entra_id || !user.is_empty(), "Enter a user.");
+        let authentication = if self.entra_id {
+            Authentication::EntraId {
+                tenant: Some(text(&self.tenant)).filter(|tenant| !tenant.is_empty()),
+            }
+        } else {
+            Authentication::SqlLogin
+        };
         let port_text = text(&self.port);
         let port = if port_text.is_empty() {
             None
@@ -918,15 +981,20 @@ impl ConnectionModal {
             server,
             port,
             database,
+            authentication,
             user,
-            save_password: self.save_password,
+            save_password: self.save_password && !self.entra_id,
             encrypt: self.encrypt,
             trust_server_certificate: self.trust_server_certificate,
         })
     }
 
-    /// The typed password, or the saved one when the field is empty while editing.
-    fn resolve_password(&self, cx: &App) -> Task<Result<String>> {
+    /// The access token for Entra ID; otherwise the typed password, or the saved one when the
+    /// field is empty while editing.
+    fn resolve_secret(&self, profile: &ConnectionProfile, cx: &mut App) -> Task<Result<String>> {
+        if let Authentication::EntraId { tenant } = &profile.authentication {
+            return entra_auth::access_token(tenant.as_deref(), Some(&profile.user), cx);
+        }
         let typed = self.password.read(cx).text(cx);
         match &self.existing {
             Some(existing) if typed.is_empty() && existing.save_password => {
@@ -946,8 +1014,12 @@ impl ConnectionModal {
                 return;
             }
         };
-        let password = self.resolve_password(cx);
-        self.status = ModalStatus::Busy("Connecting…".into());
+        let password = self.resolve_secret(&profile, cx);
+        self.status = ModalStatus::Busy(if self.entra_id {
+            "Signing in with Microsoft in your browser…".into()
+        } else {
+            "Connecting…".into()
+        });
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = async {
                 let password = password.await?;
@@ -1108,21 +1180,63 @@ impl Render for ConnectionModal {
             .child(self.database.clone())
             .child(
                 h_flex()
-                    .gap_2()
-                    .child(div().flex_1().child(self.user.clone()))
-                    .child(div().flex_1().child(self.password.clone())),
-            )
-            .child(
-                v_flex()
                     .gap_1()
                     .child(
-                        Checkbox::new("save-password", toggle_state(self.save_password))
-                            .label("Save password in the system keychain")
-                            .on_click(cx.listener(|this, state: &ToggleState, _, cx| {
-                                this.save_password = state.selected();
+                        Button::new("auth-sql-login", "SQL Login")
+                            .label_size(LabelSize::Small)
+                            .toggle_state(!self.entra_id)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.entra_id = false;
                                 cx.notify();
                             })),
                     )
+                    .child(
+                        Button::new("auth-entra-id", "Microsoft Entra ID (MFA)")
+                            .label_size(LabelSize::Small)
+                            .toggle_state(self.entra_id)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.entra_id = true;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(!self.entra_id, |this| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().child(self.user.clone()))
+                        .child(div().flex_1().child(self.password.clone())),
+                )
+            })
+            .when(self.entra_id, |this| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().child(self.user.clone()))
+                        .child(div().flex_1().child(self.tenant.clone())),
+                )
+                .child(
+                    Label::new(
+                        "Graft signs in through your browser. The user is the account to \
+                         suggest, and can stay empty.",
+                    )
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+                )
+            })
+            .child(
+                v_flex()
+                    .gap_1()
+                    .when(!self.entra_id, |this| {
+                        this.child(
+                            Checkbox::new("save-password", toggle_state(self.save_password))
+                                .label("Save password in the system keychain")
+                                .on_click(cx.listener(|this, state: &ToggleState, _, cx| {
+                                    this.save_password = state.selected();
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
                         Checkbox::new("encrypt", toggle_state(self.encrypt))
                             .label("Encrypt the connection")
@@ -1196,18 +1310,25 @@ mod tests {
     use super::*;
     use crate::{
         ConnectionPicker, FakeQueryBackend, PasswordPrompt, QueryManager, RunQuery,
-        query_runner::{Batch, ConnectionParameters, MessageKind, QueryOutcome, ResultSet},
+        query_runner::{
+            Batch, ConnectionParameters, Credential, MessageKind, QueryOutcome, ResultSet,
+        },
         results_view::ResultsView,
     };
 
     /// Answers every batch with one row that holds the batch text, and rejects the password
     /// "wrong" like a failed login.
-    fn fake_backend(parameters: &ConnectionParameters, batches: &[Batch]) -> Result<QueryOutcome> {
-        anyhow::ensure!(
-            parameters.password != "wrong",
-            "Login failed for user '{}'",
-            parameters.user
-        );
+    fn fake_backend(
+        parameters: Option<&ConnectionParameters>,
+        batches: &[Batch],
+    ) -> Result<QueryOutcome> {
+        if let Some(ConnectionParameters {
+            credential: Credential::SqlLogin { user, password },
+            ..
+        }) = parameters
+        {
+            anyhow::ensure!(password != "wrong", "Login failed for user '{user}'");
+        }
         Ok(QueryOutcome {
             result_sets: batches
                 .iter()

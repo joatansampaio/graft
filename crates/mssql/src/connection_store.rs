@@ -35,6 +35,19 @@ pub struct Folder {
     pub parent: Option<FolderId>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Authentication {
+    #[default]
+    SqlLogin,
+    /// Microsoft Entra ID with MFA: Graft signs in through the browser and connects with an
+    /// access token. `user` is then the account to suggest at sign-in, and may be empty.
+    EntraId {
+        #[serde(default)]
+        tenant: Option<String>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConnectionProfile {
     pub id: ConnectionId,
@@ -47,6 +60,9 @@ pub struct ConnectionProfile {
     pub port: Option<u16>,
     #[serde(default)]
     pub database: Option<String>,
+    #[serde(default)]
+    pub authentication: Authentication,
+    #[serde(default)]
     pub user: String,
     #[serde(default)]
     pub save_password: bool,
@@ -477,6 +493,7 @@ mod tests {
             server: "localhost".to_string(),
             port: None,
             database: None,
+            authentication: Authentication::SqlLogin,
             user: "sa".to_string(),
             save_password: false,
             encrypt: true,
