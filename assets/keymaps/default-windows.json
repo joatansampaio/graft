@@ -608,6 +608,13 @@
     },
   },
   {
+    "context": "Editor && (extension == sql || mssql_query)",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-shift-e": "mssql::RunQuery",
+    },
+  },
+  {
     "context": "Editor && extension == svg",
     "use_key_equivalents": true,
     "bindings": {

@@ -1,0 +1,716 @@
+mod connection_store;
+mod connections_panel;
+mod query_runner;
+mod results_view;
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use collections::HashMap;
+use editor::{Addon, Editor, MultiBufferOffset};
+use gpui::{
+    App, AppContext as _, Context, DismissEvent, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable, Global, KeyContext, Subscription, Task, WeakEntity, Window, actions,
+};
+use gpui_tokio::Tokio;
+use parking_lot::Mutex;
+use picker::{Picker, PickerDelegate};
+use ui::{ListItem, ListItemSpacing, prelude::*};
+use ui_input::InputField;
+use util::ResultExt as _;
+use workspace::{ModalView, Workspace, notifications::DetachAndPromptErr as _};
+
+pub use connection_store::{ConnectionId, ConnectionProfile, ConnectionStore, FolderId};
+pub use connections_panel::ConnectionsPanel;
+use query_runner::{ConnectionParameters, SqlClient, connect, run_batches, split_batches};
+use results_view::ResultsView;
+
+actions!(
+    mssql,
+    [
+        /// Toggles focus on the SQL Server connections panel.
+        ToggleFocus,
+        /// Runs the selected text, or the whole file, against the editor's SQL Server connection.
+        RunQuery,
+        /// Cancels the query that runs for the active editor.
+        CancelQuery,
+        /// Chooses the SQL Server connection that the active editor uses.
+        ChangeConnection,
+        /// Closes the SQL Server connection of the active editor.
+        Disconnect,
+        /// Adds a new SQL Server connection.
+        NewConnection,
+        /// Adds a new folder for SQL Server connections.
+        NewFolder,
+    ]
+);
+
+pub fn init(cx: &mut App) {
+    ConnectionStore::init(cx);
+    let manager = cx.new(|_| QueryManager::default());
+    cx.set_global(GlobalQueryManager(manager));
+
+    cx.observe_new(|editor: &mut Editor, _, cx| {
+        let editor_handle = cx.weak_entity();
+        editor
+            .register_action({
+                let editor_handle = editor_handle.clone();
+                move |_: &RunQuery, window, cx| {
+                    if let Some(editor) = editor_handle.upgrade() {
+                        run_query(editor, window, cx);
+                    }
+                }
+            })
+            .detach();
+        editor
+            .register_action({
+                let editor_handle = editor_handle.clone();
+                move |_: &CancelQuery, _, cx| {
+                    if let Some(editor) = editor_handle.upgrade() {
+                        cancel_query(editor.entity_id(), cx);
+                    }
+                }
+            })
+            .detach();
+        editor
+            .register_action({
+                let editor_handle = editor_handle.clone();
+                move |_: &ChangeConnection, window, cx| {
+                    if let Some(editor) = editor_handle.upgrade() {
+                        pick_connection(editor, false, window, cx);
+                    }
+                }
+            })
+            .detach();
+        editor
+            .register_action(move |_: &Disconnect, _, cx| {
+                if let Some(editor) = editor_handle.upgrade() {
+                    disconnect(&editor, cx);
+                }
+            })
+            .detach();
+    })
+    .detach();
+
+    cx.observe_new(|workspace: &mut Workspace, _, _| {
+        ConnectionsPanel::register(workspace);
+    })
+    .detach();
+}
+
+struct GlobalQueryManager(Entity<QueryManager>);
+
+impl Global for GlobalQueryManager {}
+
+/// Tracks which connection each query editor uses and keeps its SQL Server session open between
+/// runs, so `USE`, temporary tables and open transactions persist like they do in SSMS.
+#[derive(Default)]
+pub struct QueryManager {
+    sessions: HashMap<EntityId, QuerySession>,
+    /// Passwords typed for connections that do not save them, kept until Graft quits.
+    session_passwords: HashMap<ConnectionId, String>,
+}
+
+struct QuerySession {
+    connection_id: ConnectionId,
+    client: Arc<Mutex<Option<SqlClient>>>,
+    results: Option<WeakEntity<ResultsView>>,
+    run_task: Option<Task<()>>,
+    _editor_release: Subscription,
+}
+
+impl QueryManager {
+    pub fn global(cx: &App) -> Entity<Self> {
+        cx.global::<GlobalQueryManager>().0.clone()
+    }
+
+    pub fn connection_for(&self, editor_id: EntityId) -> Option<ConnectionId> {
+        self.sessions
+            .get(&editor_id)
+            .map(|session| session.connection_id)
+    }
+
+    fn set_connection(
+        &mut self,
+        editor: &Entity<Editor>,
+        connection_id: ConnectionId,
+        cx: &mut Context<Self>,
+    ) {
+        let editor_id = editor.entity_id();
+        let results = self
+            .sessions
+            .remove(&editor_id)
+            .and_then(|session| session.results);
+        let release = cx.observe_release(editor, move |this, _, _| {
+            this.sessions.remove(&editor_id);
+        });
+        self.sessions.insert(
+            editor_id,
+            QuerySession {
+                connection_id,
+                client: Arc::new(Mutex::new(None)),
+                results,
+                run_task: None,
+                _editor_release: release,
+            },
+        );
+        cx.notify();
+    }
+
+    /// Drops the running task. Its Tokio future is aborted with it, and the client it holds is
+    /// closed, because a half-read TDS stream cannot be reused.
+    pub fn stop(&mut self, editor_id: EntityId) -> Option<WeakEntity<ResultsView>> {
+        let session = self.sessions.get_mut(&editor_id)?;
+        let run_task = session.run_task.take()?;
+        drop(run_task);
+        session.results.clone()
+    }
+
+    fn forget_connection(&mut self, connection_id: ConnectionId) {
+        self.session_passwords.remove(&connection_id);
+        for session in self.sessions.values_mut() {
+            if session.connection_id == connection_id {
+                session.client.lock().take();
+            }
+        }
+    }
+}
+
+struct SqlQueryAddon;
+
+impl Addon for SqlQueryAddon {
+    fn extend_key_context(&self, key_context: &mut KeyContext, _: &App) {
+        key_context.add("mssql_query");
+    }
+
+    fn to_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+fn set_editor_connection(editor: &Entity<Editor>, connection_id: ConnectionId, cx: &mut App) {
+    QueryManager::global(cx).update(cx, |manager, cx| {
+        manager.set_connection(editor, connection_id, cx);
+    });
+    editor.update(cx, |editor, cx| {
+        editor.register_addon(SqlQueryAddon);
+        cx.notify();
+    });
+}
+
+fn disconnect(editor: &Entity<Editor>, cx: &mut App) {
+    let removed = QueryManager::global(cx).update(cx, |manager, cx| {
+        let removed = manager.sessions.remove(&editor.entity_id());
+        cx.notify();
+        removed
+    });
+    if let Some(results) = removed
+        .and_then(|session| session.results)
+        .and_then(|results| results.upgrade())
+    {
+        results.update(cx, |results, cx| results.cancel(cx));
+    }
+    editor.update(cx, |editor, cx| {
+        editor.unregister_addon::<SqlQueryAddon>();
+        cx.notify();
+    });
+}
+
+fn cancel_query(editor_id: EntityId, cx: &mut App) {
+    let results = QueryManager::global(cx).update(cx, |manager, _| manager.stop(editor_id));
+    if let Some(results) = results.and_then(|results| results.upgrade()) {
+        results.update(cx, |results, cx| results.cancel(cx));
+    }
+}
+
+fn query_text(editor: &Entity<Editor>, cx: &mut App) -> (String, usize) {
+    editor.update(cx, |editor, cx| {
+        let display_snapshot = editor.display_snapshot(cx);
+        let selection = editor
+            .selections
+            .newest::<MultiBufferOffset>(&display_snapshot);
+        let buffer = display_snapshot.buffer_snapshot();
+        if selection.is_empty() {
+            (buffer.text(), 0)
+        } else {
+            let first_line = buffer.offset_to_point(selection.start).row as usize;
+            (
+                buffer.text_for_range(selection.range()).collect(),
+                first_line,
+            )
+        }
+    })
+}
+
+fn run_query(editor: Entity<Editor>, window: &mut Window, cx: &mut App) {
+    let (script, first_line) = query_text(&editor, cx);
+    let batches = split_batches(&script, first_line);
+    if batches.is_empty() {
+        return;
+    }
+    let store = ConnectionStore::global(cx);
+    let connection_id = QueryManager::global(cx)
+        .read(cx)
+        .connection_for(editor.entity_id())
+        .filter(|id| store.read(cx).connection(*id).is_some());
+    match connection_id {
+        Some(connection_id) => execute(editor, connection_id, batches, window, cx),
+        None => pick_connection(editor, true, window, cx),
+    }
+}
+
+fn execute(
+    editor: Entity<Editor>,
+    connection_id: ConnectionId,
+    batches: Vec<query_runner::Batch>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(workspace) = editor.read(cx).workspace() else {
+        return;
+    };
+    let Some(profile) = ConnectionStore::global(cx)
+        .read(cx)
+        .connection(connection_id)
+        .cloned()
+    else {
+        return;
+    };
+    let manager = QueryManager::global(cx);
+    let editor_id = editor.entity_id();
+    let Some(client_slot) = manager
+        .read(cx)
+        .sessions
+        .get(&editor_id)
+        .map(|session| session.client.clone())
+    else {
+        return;
+    };
+    let has_open_client = client_slot.lock().is_some();
+    let password_task = match manager.read(cx).session_passwords.get(&connection_id) {
+        Some(password) => Task::ready(Ok(Some(password.clone()))),
+        // An open client needs no password; the empty value is never used.
+        None if has_open_client => Task::ready(Ok(Some(String::new()))),
+        None if profile.save_password => connection_store::read_password(connection_id, cx),
+        None => Task::ready(Ok(None)),
+    };
+
+    let task = window.spawn(cx, {
+        let manager = manager.clone();
+        async move |cx| {
+            let password = match password_task.await {
+                Ok(password) => password,
+                Err(error) => {
+                    log::error!("failed to read the saved SQL Server password: {error:#}");
+                    None
+                }
+            };
+            let Some(password) = password else {
+                let editor = editor.clone();
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        let title = format!("Password for {}", profile.name);
+                        workspace.toggle_modal(window, cx, move |window, cx| {
+                            PasswordPrompt::new(
+                                title,
+                                Box::new(move |password, window, cx| {
+                                    QueryManager::global(cx).update(cx, |manager, _| {
+                                        manager.session_passwords.insert(connection_id, password);
+                                    });
+                                    execute(editor, connection_id, batches, window, cx);
+                                }),
+                                window,
+                                cx,
+                            )
+                        });
+                    })
+                    .log_err();
+                return;
+            };
+
+            let Some(results) = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    let results = ensure_results_view(workspace, &editor, window, cx);
+                    results.update(cx, |results, cx| {
+                        results.start(profile.name.clone().into(), cx);
+                    });
+                    results
+                })
+                .log_err()
+            else {
+                return;
+            };
+
+            let parameters = ConnectionParameters::new(&profile, password);
+            let result = Tokio::spawn_result(cx, async move {
+                let existing_client = client_slot.lock().take();
+                let mut client = match existing_client {
+                    Some(client) => client,
+                    None => connect(parameters).await?,
+                };
+                let (outcome, connection_usable) = run_batches(&mut client, &batches).await;
+                if connection_usable {
+                    *client_slot.lock() = Some(client);
+                }
+                anyhow::Ok(outcome)
+            })
+            .await;
+
+            match result {
+                Ok(outcome) => {
+                    results.update(cx, |results, cx| results.finish(outcome, cx));
+                }
+                Err(error) => {
+                    // A failed login must ask for the password again on the next run.
+                    manager.update(cx, |manager, _| {
+                        manager.session_passwords.remove(&connection_id);
+                    });
+                    results.update(cx, |results, cx| results.fail(format!("{error:#}"), cx));
+                }
+            }
+        }
+    });
+
+    manager.update(cx, |manager, _| {
+        if let Some(session) = manager.sessions.get_mut(&editor_id) {
+            session.run_task = Some(task);
+        }
+    });
+}
+
+fn ensure_results_view(
+    workspace: &mut Workspace,
+    editor: &Entity<Editor>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Entity<ResultsView> {
+    let manager = QueryManager::global(cx);
+    let editor_id = editor.entity_id();
+    let existing = manager
+        .read(cx)
+        .sessions
+        .get(&editor_id)
+        .and_then(|session| session.results.as_ref()?.upgrade());
+    if let Some(results) = existing
+        && let Some(pane) = workspace.pane_for(&results)
+    {
+        pane.update(cx, |pane, cx| {
+            if let Some(index) = pane.index_for_item(&results) {
+                pane.activate_item(index, false, false, window, cx);
+            }
+        });
+        return results;
+    }
+
+    let results = cx.new(|cx| ResultsView::new(editor_id, window, cx));
+    let origin_pane = workspace
+        .pane_for(editor)
+        .unwrap_or_else(|| workspace.active_pane().clone());
+    let target_pane = workspace.adjacent_pane_of(&origin_pane, window, cx);
+    target_pane.update(cx, |pane, cx| {
+        pane.add_item(Box::new(results.clone()), false, false, None, window, cx);
+    });
+    manager.update(cx, |manager, _| {
+        if let Some(session) = manager.sessions.get_mut(&editor_id) {
+            session.results = Some(results.downgrade());
+        }
+    });
+    results
+}
+
+fn pick_connection(editor: Entity<Editor>, run_after: bool, window: &mut Window, cx: &mut App) {
+    let Some(workspace) = editor.read(cx).workspace() else {
+        return;
+    };
+    workspace.update(cx, |workspace, cx| {
+        workspace.toggle_modal(window, cx, move |window, cx| {
+            ConnectionPicker::new(
+                Box::new(move |connection_id, window, cx| {
+                    set_editor_connection(&editor, connection_id, cx);
+                    if run_after {
+                        run_query(editor, window, cx);
+                    }
+                }),
+                window,
+                cx,
+            )
+        });
+    });
+}
+
+/// Opens an empty SQL editor that already uses the given connection.
+pub fn open_query_editor(
+    workspace: &mut Workspace,
+    connection_id: ConnectionId,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let project = workspace.project().clone();
+    let language = project.read(cx).languages().language_for_name("SQL");
+    cx.spawn_in(window, async move |workspace, cx| {
+        let language = language.await.log_err();
+        let buffer = project
+            .update(cx, |project, cx| project.create_buffer(language, true, cx))
+            .await?;
+        workspace.update_in(cx, |workspace, window, cx| {
+            let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            set_editor_connection(&editor, connection_id, cx);
+        })
+    })
+    .detach_and_prompt_err("Failed to open a query editor", window, cx, |_, _, _| None);
+}
+
+type OnConnectionPicked = Box<dyn FnOnce(ConnectionId, &mut Window, &mut App)>;
+
+struct ConnectionPicker {
+    picker: Entity<Picker<ConnectionPickerDelegate>>,
+}
+
+impl ConnectionPicker {
+    fn new(on_pick: OnConnectionPicked, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let store = ConnectionStore::global(cx);
+        let candidates = store
+            .read(cx)
+            .connections()
+            .iter()
+            .map(|connection| ConnectionCandidate {
+                id: connection.id,
+                name: connection.name.clone(),
+                detail: {
+                    let folder = store.read(cx).folder_path(connection.folder);
+                    if folder.is_empty() {
+                        connection.target_description()
+                    } else {
+                        format!("{folder} · {}", connection.target_description())
+                    }
+                },
+            })
+            .collect::<Vec<_>>();
+        let delegate = ConnectionPickerDelegate {
+            picker: cx.entity().downgrade(),
+            matches: (0..candidates.len()).collect(),
+            candidates,
+            selected_index: 0,
+            on_pick: Some(on_pick),
+        };
+        let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx));
+        Self { picker }
+    }
+}
+
+impl Render for ConnectionPicker {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex().w(rems(34.)).child(self.picker.clone())
+    }
+}
+
+impl Focusable for ConnectionPicker {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.picker.focus_handle(cx)
+    }
+}
+
+impl EventEmitter<DismissEvent> for ConnectionPicker {}
+impl ModalView for ConnectionPicker {}
+
+struct ConnectionCandidate {
+    id: ConnectionId,
+    name: String,
+    detail: String,
+}
+
+struct ConnectionPickerDelegate {
+    picker: WeakEntity<ConnectionPicker>,
+    candidates: Vec<ConnectionCandidate>,
+    matches: Vec<usize>,
+    selected_index: usize,
+    on_pick: Option<OnConnectionPicked>,
+}
+
+impl PickerDelegate for ConnectionPickerDelegate {
+    type ListItem = ListItem;
+
+    fn name() -> &'static str {
+        "SQL Server connection picker"
+    }
+
+    fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
+        "Select a SQL Server connection…".into()
+    }
+
+    fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
+        Some(if self.candidates.is_empty() {
+            "No connections. Add one in the SQL Server panel.".into()
+        } else {
+            "No matching connections.".into()
+        })
+    }
+
+    fn match_count(&self) -> usize {
+        self.matches.len()
+    }
+
+    fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    fn set_selected_index(&mut self, index: usize, _: &mut Window, _: &mut Context<Picker<Self>>) {
+        self.selected_index = index;
+    }
+
+    fn update_matches(
+        &mut self,
+        query: String,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) -> Task<()> {
+        let query = query.to_lowercase();
+        self.matches = self
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| {
+                candidate.name.to_lowercase().contains(&query)
+                    || candidate.detail.to_lowercase().contains(&query)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        self.selected_index = 0;
+        Task::ready(())
+    }
+
+    fn confirm(&mut self, _secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let candidate = self
+            .matches
+            .get(self.selected_index)
+            .and_then(|index| self.candidates.get(*index));
+        if let Some(candidate) = candidate
+            && let Some(on_pick) = self.on_pick.take()
+        {
+            let connection_id = candidate.id;
+            window.defer(cx, move |window, cx| on_pick(connection_id, window, cx));
+        }
+        self.dismissed(window, cx);
+    }
+
+    fn dismissed(&mut self, _window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        self.picker.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
+    }
+
+    fn render_match(
+        &self,
+        index: usize,
+        selected: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) -> Option<Self::ListItem> {
+        let candidate = self.candidates.get(*self.matches.get(index)?)?;
+        Some(
+            ListItem::new(index)
+                .inset(true)
+                .spacing(ListItemSpacing::Sparse)
+                .toggle_state(selected)
+                .start_slot(
+                    Icon::new(IconName::Server)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(Label::new(candidate.name.clone()))
+                        .child(
+                            Label::new(candidate.detail.clone())
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate(),
+                        ),
+                ),
+        )
+    }
+}
+
+type OnPasswordEntered = Box<dyn FnOnce(String, &mut Window, &mut App)>;
+
+struct PasswordPrompt {
+    title: SharedString,
+    input: Entity<InputField>,
+    on_submit: Option<OnPasswordEntered>,
+}
+
+impl PasswordPrompt {
+    fn new(
+        title: String,
+        on_submit: OnPasswordEntered,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| InputField::new(window, cx, "Password").masked(true));
+        Self {
+            title: title.into(),
+            input,
+            on_submit: Some(on_submit),
+        }
+    }
+
+    fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        let password = self.input.read(cx).text(cx);
+        if let Some(on_submit) = self.on_submit.take() {
+            window.defer(cx, move |window, cx| on_submit(password, window, cx));
+        }
+        cx.emit(DismissEvent);
+    }
+
+    fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+}
+
+impl Render for PasswordPrompt {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .key_context("SqlPasswordPrompt")
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::cancel))
+            .elevation_3(cx)
+            .w_96()
+            .p_3()
+            .gap_2()
+            .child(Headline::new(self.title.clone()).size(HeadlineSize::XSmall))
+            .child(self.input.clone())
+            .child(
+                Label::new("Press Enter to connect. Graft keeps this password until it quits.")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+    }
+}
+
+impl Focusable for PasswordPrompt {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.focus_handle(cx)
+    }
+}
+
+impl EventEmitter<DismissEvent> for PasswordPrompt {}
+impl ModalView for PasswordPrompt {}
+
+/// Runs a short query with the given profile, to check the details before they are saved.
+pub(crate) fn test_connection(
+    profile: &ConnectionProfile,
+    password: String,
+    cx: &App,
+) -> Task<Result<String>> {
+    let parameters = ConnectionParameters::new(profile, password);
+    Tokio::spawn_result(cx, async move {
+        let mut client = connect(parameters).await?;
+        let version = query_runner::server_version(&mut client).await?;
+        client.close().await.log_err();
+        Ok(version)
+    })
+}
+
+pub(crate) fn forget_connection(connection_id: ConnectionId, cx: &mut App) {
+    QueryManager::global(cx).update(cx, |manager, _| manager.forget_connection(connection_id));
+}
