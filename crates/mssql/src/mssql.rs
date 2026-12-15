@@ -201,7 +201,14 @@ impl Addon for SqlQueryAddon {
     }
 }
 
-fn set_editor_connection(editor: &Entity<Editor>, connection_id: ConnectionId, cx: &mut App) {
+/// With `connect_in`, the editor also connects at once in that workspace.
+fn set_editor_connection(
+    editor: &Entity<Editor>,
+    connection_id: ConnectionId,
+    connect_in: Option<WeakEntity<Workspace>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     QueryManager::global(cx).update(cx, |manager, cx| {
         manager.set_connection(editor, connection_id, cx);
     });
@@ -209,6 +216,167 @@ fn set_editor_connection(editor: &Entity<Editor>, connection_id: ConnectionId, c
         editor.register_addon(SqlQueryAddon);
         editor.set_completion_provider(Some(Rc::new(completions::SqlCompletionProvider)));
         cx.notify();
+    });
+    if let Some(workspace) = connect_in {
+        connect_editor(editor.clone(), workspace, connection_id, window, cx);
+    }
+}
+
+struct ConnectErrorToast;
+
+/// Opens the editor's session as soon as it gets a connection, like SSMS does: the sign-in or
+/// password prompt comes first, the first query reuses the connection, and completions load.
+fn connect_editor(
+    editor: Entity<Editor>,
+    workspace: WeakEntity<Workspace>,
+    connection_id: ConnectionId,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let manager = QueryManager::global(cx);
+    let editor_id = editor.entity_id();
+    let Some(client_slot) = manager
+        .read(cx)
+        .sessions
+        .get(&editor_id)
+        .filter(|session| session.connection_id == connection_id)
+        .map(|session| session.client.clone())
+    else {
+        return;
+    };
+    let Some(profile) = ConnectionStore::global(cx)
+        .read(cx)
+        .connection(connection_id)
+        .cloned()
+    else {
+        return;
+    };
+    let Some(workspace) = workspace.upgrade() else {
+        return;
+    };
+    let needs_schema = !manager.read(cx).schemas.contains_key(&connection_id);
+    #[cfg(test)]
+    let fake_backend = cx.try_global::<FakeQueryBackend>().map(|backend| backend.0);
+    let secret_task: Task<Result<Option<String>>> = match &profile.authentication {
+        Authentication::EntraId { tenant } => {
+            let token = entra_auth::access_token(tenant.as_deref(), Some(&profile.user), cx);
+            cx.background_spawn(async move { token.await.map(Some) })
+        }
+        Authentication::SqlLogin => match manager.read(cx).session_passwords.get(&connection_id) {
+            Some(password) => Task::ready(Ok(Some(password.clone()))),
+            None if profile.save_password => connection_store::read_password(connection_id, cx),
+            None => Task::ready(Ok(None)),
+        },
+    };
+
+    window
+        .spawn(cx, async move |cx| {
+            let secret = match secret_task.await {
+                Ok(Some(secret)) => secret,
+                Ok(None) => {
+                    workspace
+                        .update_in(cx, |workspace, window, cx| {
+                            let workspace_handle = workspace.weak_handle();
+                            let title = format!("Password for {}", profile.name);
+                            workspace.toggle_modal(window, cx, move |window, cx| {
+                                PasswordPrompt::new(
+                                    title,
+                                    Box::new(move |password, window, cx| {
+                                        QueryManager::global(cx).update(cx, |manager, _| {
+                                            manager
+                                                .session_passwords
+                                                .insert(connection_id, password);
+                                        });
+                                        connect_editor(
+                                            editor,
+                                            workspace_handle,
+                                            connection_id,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                    window,
+                                    cx,
+                                )
+                            });
+                        })
+                        .log_err();
+                    return;
+                }
+                Err(error) => {
+                    show_connect_error(&workspace, &profile, &error, cx);
+                    return;
+                }
+            };
+
+            let parameters = ConnectionParameters::new(&profile, secret);
+            // UI tests replace the server: a real connection would reach Tokio threads.
+            #[cfg(test)]
+            if let Some(fake_backend) = fake_backend {
+                if let Err(error) = fake_backend(Some(&parameters), &[]) {
+                    manager.update(cx, |manager, _| {
+                        manager.session_passwords.remove(&connection_id);
+                    });
+                    show_connect_error(&workspace, &profile, &error, cx);
+                }
+                return;
+            }
+            let result = Tokio::spawn_result(cx, async move {
+                let mut client = connect(parameters).await?;
+                let schema = if needs_schema {
+                    completions::load_schema(&mut client)
+                        .await
+                        .context("could not load the schema for completions")
+                        .log_err()
+                } else {
+                    None
+                };
+                let mut slot = client_slot.lock();
+                // A query that started meanwhile already opened its own session.
+                if slot.is_none() {
+                    *slot = Some(client);
+                }
+                anyhow::Ok(schema)
+            })
+            .await;
+
+            match result {
+                Ok(schema) => {
+                    if let Some(schema) = schema {
+                        manager.update(cx, |manager, _| {
+                            manager.schemas.insert(connection_id, Arc::new(schema));
+                        });
+                    }
+                }
+                Err(error) => {
+                    manager.update(cx, |manager, _| {
+                        manager.session_passwords.remove(&connection_id);
+                    });
+                    show_connect_error(&workspace, &profile, &error, cx);
+                }
+            }
+        })
+        .detach();
+}
+
+fn show_connect_error(
+    workspace: &Entity<Workspace>,
+    profile: &ConnectionProfile,
+    error: &anyhow::Error,
+    cx: &mut gpui::AsyncWindowContext,
+) {
+    let message = format!("Could not connect to {}: {error:#}", profile.name);
+    log::warn!("{message}");
+    workspace.update(cx, |workspace, cx| {
+        workspace.show_toast(
+            workspace::Toast::new(
+                workspace::notifications::NotificationId::composite::<ConnectErrorToast>(
+                    SharedString::from(profile.id.0.to_string()),
+                ),
+                message,
+            ),
+            cx,
+        );
     });
 }
 
@@ -583,11 +751,14 @@ fn pick_connection(editor: Entity<Editor>, run_after: bool, window: &mut Window,
     let Some(workspace) = editor.read(cx).workspace() else {
         return;
     };
+    let workspace_handle = workspace.downgrade();
     workspace.update(cx, |workspace, cx| {
         workspace.toggle_modal(window, cx, move |window, cx| {
             ConnectionPicker::new(
                 Box::new(move |connection_id, window, cx| {
-                    set_editor_connection(&editor, connection_id, cx);
+                    // When a query runs right away, it signs in itself.
+                    let connect_in = (!run_after).then(|| workspace_handle.clone());
+                    set_editor_connection(&editor, connection_id, connect_in, window, cx);
                     if run_after {
                         run_query(editor, window, cx);
                     }
@@ -616,7 +787,8 @@ pub fn open_query_editor(
         workspace.update_in(cx, |workspace, window, cx| {
             let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
             workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
-            set_editor_connection(&editor, connection_id, cx);
+            let workspace_handle = workspace.weak_handle();
+            set_editor_connection(&editor, connection_id, Some(workspace_handle), window, cx);
         })
     })
     .detach_and_prompt_err("Failed to open a query editor", window, cx, |_, _, _| None);

@@ -1504,6 +1504,18 @@ mod tests {
                 .connection_for(editor.entity_id())),
             Some(connection.id)
         );
+        // New Query signs in before any query runs, and a failed login asks again at the run.
+        assert!(
+            has_modal::<PasswordPrompt>(&workspace, cx),
+            "New Query asks for the password at once"
+        );
+        cx.simulate_input("wrong");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!has_modal::<PasswordPrompt>(&workspace, cx));
+        editor.update_in(cx, |editor, window, cx| {
+            editor.focus_handle(cx).focus(window, cx)
+        });
         cx.simulate_input("SELECT 1\nGO\nSELECT 2");
 
         cx.dispatch_action(RunQuery);
