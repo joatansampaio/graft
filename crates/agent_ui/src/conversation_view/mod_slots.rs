@@ -1078,13 +1078,18 @@ impl ThreadView {
                 )
                 .child(header)
                 .child(
-                    div()
-                        .id("mod-panel-content")
-                        .flex_1()
-                        .min_h_0()
-                        .when(!plain, |this| this.p_2())
-                        .overflow_y_scroll()
-                        .child(view),
+                    // The scrolling content is placed absolutely so that its height never counts
+                    // toward the panel's: a long panel would otherwise grow the conversation past
+                    // the window and push the composer's toolbar out of view.
+                    div().flex_1().min_h_0().relative().child(
+                        div()
+                            .id("mod-panel-content")
+                            .absolute()
+                            .inset_0()
+                            .when(!plain, |this| this.p_2())
+                            .overflow_y_scroll()
+                            .child(view),
+                    ),
                 )
                 .into_any_element(),
         )

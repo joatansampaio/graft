@@ -5726,6 +5726,7 @@ impl ThreadView {
         });
 
         h_flex()
+            .debug_selector(|| "message-editor-container".into())
             .py_2()
             .bg(editor_bg_color)
             .justify_center()
