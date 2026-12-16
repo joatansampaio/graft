@@ -1461,6 +1461,7 @@ mod tests {
         for valid in [
             json!({"label": "Show code", "open": {"path": "src/ledger.rs", "line": 88}}),
             json!({"label": "View diff", "diff": true}),
+            json!({"label": "Watch", "subagent": "KR-776 #2"}),
             json!({"label": "Commit and push", "prompt": "Commit and push.",
                    "confirm": "Commit 3 work items and push?",
                    "confirm_detail": "3 commits, 8 files to origin/main"}),
@@ -1473,6 +1474,9 @@ mod tests {
             json!({"label": "Both", "open": {"path": "a.rs"}, "diff": true}),
             json!({"label": "Both", "open": {"path": "a.rs"}, "prompt": "Go."}),
             json!({"label": "Both", "diff": true, "url": "https://example.com"}),
+            json!({"label": "Both", "subagent": "KR-776 #2", "prompt": "Go."}),
+            json!({"label": "Both", "subagent": "KR-776 #2", "diff": true}),
+            json!({"label": "No title", "subagent": " "}),
             json!({"label": "No path", "open": {"path": " "}}),
             json!({"label": "Line zero", "open": {"path": "a.rs", "line": 0}}),
             json!({"label": "Detail only", "prompt": "Go.", "confirm_detail": "Why"}),

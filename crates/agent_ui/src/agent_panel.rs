@@ -14538,6 +14538,89 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    async fn test_a_mod_subagent_action_opens_that_subagents_view(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        connection.set_next_prompt_updates(vec![
+            agent_client_protocol::v1::schema::SessionUpdate::AgentMessageChunk(
+                agent_client_protocol::v1::schema::ContentChunk::new("Started".into()),
+            ),
+        ]);
+        crate::test_support::open_thread_with_connection(&panel, connection, &mut cx);
+        crate::test_support::send_message(&panel, &mut cx);
+        let thread_view = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).unwrap());
+
+        let parent_thread = thread_view.read_with(&cx, |view, _| view.thread.clone());
+        let mut subagents = Vec::new();
+        for (session_id, title) in [("first", "KR-776 #1"), ("second", "KR-776 #2")] {
+            let subagent = cx
+                .update(|_, cx| {
+                    let parent = parent_thread.read(cx);
+                    parent.connection().clone().load_session(
+                        acp_v2::SessionId::new(session_id),
+                        parent.project().clone(),
+                        PathList::default(),
+                        None,
+                        cx,
+                    )
+                })
+                .await
+                .expect("subagent session");
+            subagent
+                .update(&mut cx, |subagent, cx| subagent.set_title(title.into(), cx))
+                .await
+                .expect("title set");
+            parent_thread.update(&mut cx, |thread, cx| {
+                thread.register_subagent(subagent.clone(), cx)
+            });
+            subagents.push(subagent);
+        }
+        cx.run_until_parked();
+
+        let active_session = |cx: &mut VisualTestContext| {
+            panel.read_with(cx, |panel, cx| {
+                panel
+                    .active_conversation_view()
+                    .and_then(|conversation| conversation.read(cx).active_thread().cloned())
+                    .map(|view| view.read(cx).thread.read(cx).session_id().clone())
+            })
+        };
+        let parent_session = active_session(&mut cx);
+        let open = |title: &str, cx: &mut VisualTestContext| {
+            thread_view.update_in(cx, |view, window, cx| {
+                view.handle_mod_event(
+                    "work",
+                    agent_mods::SlotName::Panel,
+                    agent_mods::ModEvent::OpenSubagent(title.to_string()),
+                    window,
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+        };
+
+        open("kr-776 #2", &mut cx);
+        assert_eq!(
+            active_session(&mut cx),
+            Some(acp_v2::SessionId::new("second"))
+        );
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            if let Some(conversation) = panel.active_conversation_view().cloned() {
+                conversation.update(cx, |conversation, cx| {
+                    conversation.navigate_to_thread(
+                        parent_session.clone().expect("a parent session"),
+                        window,
+                        cx,
+                    )
+                });
+            }
+        });
+        open("KR-404", &mut cx);
+        assert_eq!(active_session(&mut cx), parent_session);
+    }
+
     async fn setup_workspace_panel(
         cx: &mut TestAppContext,
     ) -> (Entity<Workspace>, Entity<AgentPanel>, VisualTestContext) {

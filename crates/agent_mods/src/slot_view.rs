@@ -35,6 +35,8 @@ pub enum ModEvent {
     },
     /// Opens the project's uncommitted changes.
     OpenDiff,
+    /// Opens the view of the conversation's subagent with this title.
+    OpenSubagent(String),
     /// A prompt for another conversation: the one that coordinates `run`, or a new one. Without a
     /// prompt, it opens the run's conversation.
     Route {
@@ -97,6 +99,7 @@ impl ModUiState {
             ModEvent::Prompt(_)
             | ModEvent::OpenFile { .. }
             | ModEvent::OpenDiff
+            | ModEvent::OpenSubagent(_)
             | ModEvent::Route { .. }
             | ModEvent::OpenUrl(_)
             | ModEvent::RunCommand { .. } => {}
@@ -441,8 +444,12 @@ impl SlotView {
     fn open_event(
         open: Option<&OpenFile>,
         diff: bool,
+        subagent: Option<&String>,
         expand: &dyn Fn(&str) -> String,
     ) -> Option<ModEvent> {
+        if let Some(subagent) = subagent {
+            return Some(ModEvent::OpenSubagent(expand(subagent)));
+        }
         if diff {
             return Some(ModEvent::OpenDiff);
         }
@@ -542,22 +549,27 @@ impl SlotView {
 
     /// What clicking `action` does, with its placeholders filled by `expand`.
     fn action_event(action: &Action, expand: &dyn Fn(&str) -> String) -> Option<ModEvent> {
-        Self::open_event(action.open.as_ref(), action.diff, expand)
-            .or_else(|| {
-                Self::route_event(
-                    action.prompt.as_ref(),
-                    action.run.as_ref(),
-                    action.new_conversation,
-                    expand,
-                )
-            })
-            .or_else(|| Self::command_event(action.command.as_ref(), action.input.as_ref(), expand))
-            .or_else(|| {
-                Self::target_event(
-                    action.prompt.as_deref().map(|prompt| expand(prompt)),
-                    action.url.clone(),
-                )
-            })
+        Self::open_event(
+            action.open.as_ref(),
+            action.diff,
+            action.subagent.as_ref(),
+            expand,
+        )
+        .or_else(|| {
+            Self::route_event(
+                action.prompt.as_ref(),
+                action.run.as_ref(),
+                action.new_conversation,
+                expand,
+            )
+        })
+        .or_else(|| Self::command_event(action.command.as_ref(), action.input.as_ref(), expand))
+        .or_else(|| {
+            Self::target_event(
+                action.prompt.as_deref().map(|prompt| expand(prompt)),
+                action.url.clone(),
+            )
+        })
     }
 
     fn render_action(
@@ -1646,24 +1658,29 @@ impl SlotView {
                     &entry.confirm,
                     &entry.confirm_detail,
                 ),
-                event: Self::open_event(entry.open.as_ref(), entry.diff, expand)
-                    .or_else(|| {
-                        Self::route_event(
-                            entry.prompt.as_ref(),
-                            entry.run.as_ref(),
-                            entry.new_conversation,
-                            expand,
-                        )
-                    })
-                    .or_else(|| {
-                        Self::command_event(entry.command.as_ref(), entry.input.as_ref(), expand)
-                    })
-                    .or_else(|| {
-                        Self::target_event(
-                            entry.prompt.as_deref().map(|prompt| expand(prompt)),
-                            entry.url.clone(),
-                        )
-                    }),
+                event: Self::open_event(
+                    entry.open.as_ref(),
+                    entry.diff,
+                    entry.subagent.as_ref(),
+                    expand,
+                )
+                .or_else(|| {
+                    Self::route_event(
+                        entry.prompt.as_ref(),
+                        entry.run.as_ref(),
+                        entry.new_conversation,
+                        expand,
+                    )
+                })
+                .or_else(|| {
+                    Self::command_event(entry.command.as_ref(), entry.input.as_ref(), expand)
+                })
+                .or_else(|| {
+                    Self::target_event(
+                        entry.prompt.as_deref().map(|prompt| expand(prompt)),
+                        entry.url.clone(),
+                    )
+                }),
             })
             .collect()
     }

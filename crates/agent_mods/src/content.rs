@@ -664,6 +664,11 @@ pub struct Action {
     /// Opens the project's uncommitted changes in the diff view instead.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub diff: bool,
+    /// Opens the view of this conversation's subagent with this title instead, so the user
+    /// can follow its work. An exact title (ignoring case) wins over one that contains it; among
+    /// several, the latest subagent wins. Give each subagent a unique description to match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<String>,
     /// Asks the user to confirm with this question in a dialog before the action runs. Use it
     /// for actions that are hard to undo, such as committing or pushing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -738,6 +743,11 @@ pub struct MenuEntry {
     /// Opens the project's uncommitted changes in the diff view instead.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub diff: bool,
+    /// Opens the view of this conversation's subagent with this title instead, so the user
+    /// can follow its work. An exact title (ignoring case) wins over one that contains it; among
+    /// several, the latest subagent wins. Give each subagent a unique description to match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<String>,
     /// Asks the user to confirm with this question before the entry runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm: Option<String>,
@@ -1380,6 +1390,7 @@ impl Validator {
                 new_conversation: action.new_conversation,
                 open: action.open.as_ref(),
                 diff: action.diff,
+                subagent: action.subagent.as_deref(),
             },
         )
     }
@@ -1414,6 +1425,7 @@ impl Validator {
                         new_conversation: entry.new_conversation,
                         open: entry.open.as_ref(),
                         diff: entry.diff,
+                        subagent: entry.subagent.as_deref(),
                     },
                 )
             }
@@ -1584,6 +1596,7 @@ struct Target<'a> {
     new_conversation: bool,
     open: Option<&'a OpenFile>,
     diff: bool,
+    subagent: Option<&'a str>,
 }
 
 fn validate_open_file(open: &OpenFile) -> Result<()> {
@@ -1598,6 +1611,25 @@ fn validate_open_file(open: &OpenFile) -> Result<()> {
 }
 
 fn validate_target(what: &str, target: Target) -> Result<()> {
+    if let Some(subagent) = target.subagent {
+        ensure!(
+            !subagent.trim().is_empty(),
+            "{what} opens a subagent, so it needs its title"
+        );
+        text_limit("subagent title", subagent, MAX_LABEL_CHARS)?;
+        ensure!(
+            target.open.is_none()
+                && !target.diff
+                && target.prompt.is_none()
+                && target.url.is_none()
+                && target.command.is_none()
+                && target.input.is_none()
+                && target.run.is_none()
+                && !target.new_conversation,
+            "{what} opens a subagent, so it can't also open a file or the diff, or have a prompt, url, command or run"
+        );
+        return Ok(());
+    }
     if target.open.is_some() || target.diff {
         ensure!(
             target.open.is_none() || !target.diff,

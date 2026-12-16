@@ -736,7 +736,7 @@ impl ThreadView {
         });
     }
 
-    fn handle_mod_event(
+    pub(crate) fn handle_mod_event(
         &mut self,
         mod_id: &str,
         slot: SlotName,
@@ -750,6 +750,35 @@ impl ThreadView {
             ModEvent::OpenFile { path, line } => self.open_mod_file(&path, line, window, cx),
             ModEvent::OpenDiff => {
                 window.dispatch_action(Box::new(zed_actions::git::ViewUncommittedChanges), cx)
+            }
+            ModEvent::OpenSubagent(title) => {
+                let server_view = self.server_view.clone();
+                let mod_id = mod_id.to_string();
+                // Finding the subagent reads the root thread's view, which can be this one, so
+                // it waits until this update is over.
+                let this = cx.weak_entity();
+                window.defer(cx, move |window, cx| {
+                    let navigated = server_view
+                        .update(cx, |server_view, cx| {
+                            let session_id = server_view.find_subagent(&title, cx)?;
+                            server_view.navigate_to_thread(session_id, window, cx);
+                            Some(())
+                        })
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if !navigated {
+                        this.update(cx, |this, cx| {
+                            this.set_mod_status(
+                                &mod_id,
+                                slot,
+                                CommandStatus::Message(format!("No subagent called {title:?} yet")),
+                                cx,
+                            );
+                        })
+                        .log_err();
+                    }
+                });
             }
             ModEvent::RunCommand { command, input } => {
                 self.run_mod_command(mod_id, Some(slot), &command, input, false, window, cx)
