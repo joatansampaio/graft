@@ -157,7 +157,7 @@ has "The mods side panel can be resized and moved to the left" crates/agent_ui/s
 has "Mods that need the user reveal the side panel" crates/agent_ui/src/conversation_view/mod_slots.rs 'fn reveal_mod_attention'
 has "SQL Server crate is in the workspace" Cargo.toml '"crates/mssql"'
 has "SQL Server connections panel loads with the workspace" crates/zed/src/zed.rs 'mssql::ConnectionsPanel::load'
-has "SQL files can run queries" assets/keymaps/default-linux.json '"mssql::RunQuery"'
+has "SQL files can run queries" assets/keymaps/specific-overrides.json '"ctrl-enter": "mssql::RunQuery"'
 
 if [[ -z "$since" ]] && git rev-parse -q --verify HEAD^2 >/dev/null; then
     since=$(git rev-parse HEAD^1)
