@@ -4,7 +4,7 @@ use agent::ThreadStore;
 use agent_client_protocol::{v1::schema as acp_v1, v2::schema as acp_v2};
 use agent_settings::AgentSettings;
 use agent_ui::{
-    ThreadId,
+    SubagentActivity, ThreadId,
     terminal_thread_metadata_store::{
         TerminalThreadMetadata, TerminalThreadMetadataStore, TestTerminalMetadataDbName,
     },
@@ -2418,6 +2418,7 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
             highlight_positions: Vec::new(),
             worktrees: Vec::new(),
             diff_stats: DiffStats::default(),
+            subagents: Vec::new(),
         }))
     };
 
@@ -2510,6 +2511,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                subagents: Vec::new(),
             })),
             // Active thread with Running status
             ListEntry::Thread(Arc::new(ThreadEntry {
@@ -2537,6 +2539,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                subagents: Vec::new(),
             })),
             // Active thread with Error status
             ListEntry::Thread(Arc::new(ThreadEntry {
@@ -2564,6 +2567,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                subagents: Vec::new(),
             })),
             // Thread with WaitingForConfirmation status, not active
             // remote_connection: None,
@@ -2592,6 +2596,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                subagents: Vec::new(),
             })),
             // Background thread that completed (should show notification)
             // remote_connection: None,
@@ -2620,6 +2625,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                subagents: Vec::new(),
             })),
             // Collapsed project header
             ListEntry::ProjectHeader {
@@ -5958,6 +5964,104 @@ async fn test_subagent_permission_request_marks_parent_sidebar_thread_waiting(
     });
 
     assert_eq!(parent_status, AgentThreadStatus::WaitingForConfirmation);
+}
+
+#[gpui::test]
+async fn test_live_subagents_show_under_their_thread_and_open_on_click(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let connection = StubAgentConnection::new().with_supports_load_session(true);
+    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+        acp_v1::ContentChunk::new("Done".into()),
+    )]);
+    open_thread_with_connection(&panel, connection.clone(), cx);
+    send_message(&panel, cx);
+    let parent_session_id = active_session_id(&panel, cx);
+    save_test_thread_metadata(&parent_session_id, &project, cx).await;
+
+    let subagent_session_id = acp::SessionId::new("kr-776-2");
+    let parent_thread = cx.update(|_, cx| panel.read(cx).active_agent_thread(cx).unwrap());
+    let subagent = cx
+        .update(|_, cx| {
+            let parent = parent_thread.read(cx);
+            parent.connection().clone().load_session(
+                subagent_session_id.clone(),
+                parent.project().clone(),
+                PathList::default(),
+                None,
+                cx,
+            )
+        })
+        .await
+        .expect("subagent session");
+    subagent
+        .update(cx, |subagent, cx| {
+            subagent.set_title("KR-776 #2".into(), cx)
+        })
+        .await
+        .expect("title set");
+    parent_thread.update(cx, |thread: &mut AcpThread, cx| {
+        thread.register_subagent(subagent.clone(), cx);
+    });
+    // The stub has no reply queued, so the subagent keeps working until its turn ends.
+    let _submission = subagent.update(cx, |subagent, cx| subagent.send(vec!["Fix it".into()], cx));
+    cx.run_until_parked();
+
+    let subagents = |cx: &mut VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, _cx| {
+            sidebar
+                .contents
+                .entries
+                .iter()
+                .find_map(|entry| match entry {
+                    ListEntry::Thread(thread)
+                        if thread.metadata.session_id.as_ref() == Some(&parent_session_id) =>
+                    {
+                        Some(
+                            thread
+                                .subagents
+                                .iter()
+                                .map(|subagent| (subagent.title.to_string(), subagent.activity))
+                                .collect::<Vec<_>>(),
+                        )
+                    }
+                    _ => None,
+                })
+                .expect("Expected parent thread entry in sidebar")
+        })
+    };
+    assert_eq!(
+        subagents(cx),
+        vec![("KR-776 #2".to_string(), SubagentActivity::Running)]
+    );
+
+    cx.draw(
+        gpui::point(px(0.), px(0.)),
+        gpui::size(px(400.), px(400.)),
+        |_, _| sidebar.clone().into_any_element(),
+    );
+    let row = cx
+        .debug_bounds("sidebar-subagent-KR-776 #2")
+        .expect("the subagent row is drawn under its thread");
+    cx.simulate_click(row.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    let active_session = panel.read_with(cx, |panel, cx| {
+        panel
+            .active_conversation_view()
+            .and_then(|conversation| conversation.read(cx).active_thread().cloned())
+            .map(|thread_view| thread_view.read(cx).thread.read(cx).session_id().clone())
+    });
+    assert_eq!(active_session, Some(subagent_session_id.clone()));
+
+    connection.end_turn(subagent_session_id.clone(), acp_v1::StopReason::EndTurn);
+    cx.run_until_parked();
+    assert_eq!(
+        subagents(cx),
+        vec![("KR-776 #2".to_string(), SubagentActivity::Done)]
+    );
 }
 
 #[gpui::test]

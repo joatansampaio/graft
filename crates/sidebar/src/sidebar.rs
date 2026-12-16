@@ -22,7 +22,9 @@ use agent_ui::{
     NewThread, RenameSelectedThread, TerminalId, ThreadId, ThreadImportModal,
     ThreadTitleRegenerationResult, channels_with_threads, import_threads_from_other_channels,
 };
-use agent_ui::{MessageEditorEvent, StateChange, thread_worktree_archive};
+use agent_ui::{
+    MessageEditorEvent, StateChange, SubagentActivity, SubagentSummary, thread_worktree_archive,
+};
 use chrono::{DateTime, Utc};
 use editor::Editor;
 use feature_flags::{
@@ -216,6 +218,7 @@ struct ActiveThreadInfo {
     is_background: bool,
     is_title_generating: bool,
     diff_stats: DiffStats,
+    subagents: Vec<SubagentSummary>,
 }
 
 #[derive(Clone)]
@@ -356,6 +359,8 @@ struct ThreadEntry {
     highlight_positions: Vec<usize>,
     worktrees: Vec<ThreadItemWorktreeInfo>,
     diff_stats: DiffStats,
+    /// The subagents of a live thread, drawn as child rows under it.
+    subagents: Vec<SubagentSummary>,
 }
 
 #[derive(Clone)]
@@ -382,6 +387,7 @@ impl ThreadEntry {
         self.is_background = info.is_background;
         self.is_title_generating = info.is_title_generating;
         self.diff_stats = info.diff_stats;
+        self.subagents = info.subagents.clone();
     }
 }
 
@@ -936,6 +942,8 @@ pub struct Sidebar {
     /// Tracks which sidebar entry is currently active (highlighted).
     active_entry: Option<ActiveEntry>,
     hovered_thread_index: Option<usize>,
+    /// Threads whose finished subagents are unfolded.
+    expanded_subagent_threads: HashSet<ThreadId>,
     rename_target: Option<RenameTarget>,
     /// Threads in the database-backed regeneration path need their own loading
     /// state because they do not have a live `agent::Thread` to report it.
@@ -1125,6 +1133,7 @@ impl Sidebar {
             selection: None,
             active_entry: None,
             hovered_thread_index: None,
+            expanded_subagent_threads: HashSet::default(),
             rename_target: None,
             regenerating_titles: HashMap::default(),
             suppress_next_rename_edit: false,
@@ -1835,6 +1844,7 @@ impl Sidebar {
                             highlight_positions: Vec::new(),
                             worktrees,
                             diff_stats: DiffStats::default(),
+                            subagents: Vec::new(),
                         })
                     };
 
@@ -2470,7 +2480,17 @@ impl Sidebar {
                     cx,
                 )
             }
-            ListEntry::Thread(thread) => self.render_thread(ix, thread, is_active, is_selected, cx),
+            ListEntry::Thread(thread) => {
+                let row = self.render_thread(ix, thread, is_active, is_selected, cx);
+                match self.render_subagents(thread, cx) {
+                    Some(subagents) => v_flex()
+                        .w_full()
+                        .child(row)
+                        .child(subagents)
+                        .into_any_element(),
+                    None => row,
+                }
+            }
             ListEntry::Terminal(terminal) => {
                 self.render_terminal(ix, terminal, is_active, is_selected, cx)
             }
@@ -6528,6 +6548,191 @@ impl Sidebar {
             .into_any_element()
     }
 
+    /// A live thread's subagents, as child rows under it. Finished ones fold into a single
+    /// row, so a long run doesn't push the other threads out of view.
+    fn render_subagents(&self, thread: &ThreadEntry, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if thread.subagents.is_empty() {
+            return None;
+        }
+        let ThreadEntryWorkspace::Open(workspace) = &thread.workspace else {
+            return None;
+        };
+        let parent_session_id = thread.metadata.session_id.clone()?;
+        let thread_id = thread.metadata.thread_id;
+        let expanded = self.expanded_subagent_threads.contains(&thread_id);
+        let done_count = thread
+            .subagents
+            .iter()
+            .filter(|subagent| subagent.activity == SubagentActivity::Done)
+            .count();
+        let hover_bg = cx.theme().colors().element_hover;
+
+        let rows = thread
+            .subagents
+            .iter()
+            .filter(|subagent| expanded || subagent.activity != SubagentActivity::Done)
+            .map(|subagent| {
+                let status_icon = match subagent.activity {
+                    SubagentActivity::Running => Icon::new(IconName::LoadCircle)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted)
+                        .with_rotate_animation(2)
+                        .into_any_element(),
+                    SubagentActivity::WaitingForConfirmation => Icon::new(IconName::Warning)
+                        .size(IconSize::XSmall)
+                        .color(Color::Warning)
+                        .into_any_element(),
+                    SubagentActivity::Done => Icon::new(IconName::Check)
+                        .size(IconSize::XSmall)
+                        .color(Color::Success)
+                        .into_any_element(),
+                    SubagentActivity::Failed => Icon::new(IconName::Close)
+                        .size(IconSize::XSmall)
+                        .color(Color::Error)
+                        .into_any_element(),
+                };
+                let metadata = thread.metadata.clone();
+                let workspace = workspace.clone();
+                let parent_session_id = parent_session_id.clone();
+                let subagent_session_id = subagent.session_id.clone();
+                let title = subagent.title.clone();
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "subagent-{parent_session_id}-{subagent_session_id}"
+                    )))
+                    .debug_selector(|| format!("sidebar-subagent-{}", subagent.title))
+                    .w_full()
+                    .min_w_0()
+                    .h_6()
+                    .pl_6()
+                    .pr_2()
+                    .gap_1p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover_bg))
+                    .child(status_icon)
+                    .child(
+                        Label::new(title.clone())
+                            .size(LabelSize::Small)
+                            .color(if subagent.activity == SubagentActivity::Done {
+                                Color::Muted
+                            } else {
+                                Color::Default
+                            })
+                            .truncate(),
+                    )
+                    .tooltip(Tooltip::text(title))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_subagent(
+                            metadata.clone(),
+                            &workspace,
+                            &parent_session_id,
+                            subagent_session_id.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+
+        let fold_row = (done_count > 0).then(|| {
+            h_flex()
+                .id(SharedString::from(format!(
+                    "subagents-done-{parent_session_id}"
+                )))
+                .w_full()
+                .h_6()
+                .pl_6()
+                .pr_2()
+                .gap_1p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover_bg))
+                .child(
+                    Icon::new(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+                )
+                .child(
+                    Label::new(if expanded {
+                        "Hide finished subagents".to_string()
+                    } else {
+                        format!("{done_count} done")
+                    })
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+                )
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    if !this.expanded_subagent_threads.remove(&thread_id) {
+                        this.expanded_subagent_threads.insert(thread_id);
+                    }
+                    cx.notify();
+                }))
+        });
+
+        Some(
+            v_flex()
+                .w_full()
+                .pb_1()
+                .children(rows)
+                .children(fold_row)
+                .into_any_element(),
+        )
+    }
+
+    /// Opens the parent thread, then shows the subagent's own view in it.
+    fn open_subagent(
+        &mut self,
+        metadata: ThreadMetadata,
+        workspace: &Entity<Workspace>,
+        parent_session_id: &acp::SessionId,
+        subagent_session_id: acp::SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selection = None;
+        self.activate_thread(metadata, workspace, false, window, cx);
+        // A thread in another window opens there, and that window's focus isn't ours to move.
+        let in_this_window = self
+            .multi_workspace
+            .upgrade()
+            .is_some_and(|multi_workspace| {
+                multi_workspace
+                    .read(cx)
+                    .workspaces()
+                    .any(|candidate| candidate == workspace)
+            });
+        if !in_this_window {
+            return;
+        }
+        let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) else {
+            return;
+        };
+        let conversation_view =
+            agent_panel
+                .read(cx)
+                .conversation_views()
+                .into_iter()
+                .find(|conversation_view| {
+                    conversation_view
+                        .read(cx)
+                        .root_thread_view()
+                        .is_some_and(|thread_view| {
+                            thread_view.read(cx).thread.read(cx).session_id() == parent_session_id
+                        })
+                });
+        if let Some(conversation_view) = conversation_view {
+            conversation_view.update(cx, |conversation_view, cx| {
+                conversation_view.navigate_to_thread(subagent_session_id, window, cx);
+            });
+        }
+    }
+
     fn render_thread(
         &self,
         ix: usize,
@@ -8497,6 +8702,7 @@ fn all_thread_infos_for_workspace(
             };
 
             let diff_stats = thread.action_log().read(cx).diff_stats(cx);
+            let subagents = conversation_view.read(cx).subagent_summaries(cx);
 
             Some(ActiveThreadInfo {
                 session_id,
@@ -8507,6 +8713,7 @@ fn all_thread_infos_for_workspace(
                 is_background,
                 is_title_generating,
                 diff_stats,
+                subagents,
             })
         });
 

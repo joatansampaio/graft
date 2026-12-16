@@ -993,6 +993,61 @@ impl ConversationView {
         cx.notify();
     }
 
+    /// The root thread's subagents, in the order they started.
+    pub fn subagent_summaries(&self, cx: &App) -> Vec<SubagentSummary> {
+        let Some(connected) = self.as_connected() else {
+            return Vec::new();
+        };
+        let Some(root_thread) = self.root_thread(cx) else {
+            return Vec::new();
+        };
+        let awaiting_permission = connected
+            .conversation
+            .read(cx)
+            .subagents_awaiting_permission(cx);
+        let root_thread = root_thread.read(cx);
+        root_thread
+            .subagents()
+            .map(|subagent| {
+                let subagent = subagent.read(cx);
+                let session_id = subagent.session_id().clone();
+                let activity = if awaiting_permission
+                    .iter()
+                    .any(|(waiting_session_id, _)| *waiting_session_id == session_id)
+                {
+                    SubagentActivity::WaitingForConfirmation
+                } else {
+                    subagent_activity(root_thread, subagent, cx)
+                };
+                SubagentSummary {
+                    title: thread_view::subagent_label(subagent),
+                    session_id,
+                    activity,
+                }
+            })
+            .collect()
+    }
+
+    /// Finds a subagent of the root thread by its title: an exact match (ignoring case) wins
+    /// over a title that contains `name`. Among several matches, the latest subagent wins.
+    pub fn find_subagent(&self, name: &str, cx: &App) -> Option<acp_v2::SessionId> {
+        let name = name.trim().to_lowercase();
+        if name.is_empty() {
+            return None;
+        }
+        let summaries = self.subagent_summaries(cx);
+        let titles = summaries
+            .iter()
+            .map(|summary| (summary, summary.title.to_lowercase()))
+            .collect::<Vec<_>>();
+        titles
+            .iter()
+            .rev()
+            .find(|(_, title)| *title == name)
+            .or_else(|| titles.iter().rev().find(|(_, title)| title.contains(&name)))
+            .map(|(summary, _)| summary.session_id.clone())
+    }
+
     pub fn set_work_dirs(&mut self, work_dirs: PathList, cx: &mut Context<Self>) {
         if let Some(connected) = self.as_connected() {
             connected.conversation.update(cx, |conversation, cx| {
@@ -1068,6 +1123,50 @@ impl std::fmt::Display for SessionCloseErrors {
 }
 
 impl std::error::Error for SessionCloseErrors {}
+
+/// A subagent that reports its own state shows that. Otherwise its parent's tool call that
+/// started it decides, and without one, whether its thread is generating.
+fn subagent_activity(parent: &AcpThread, subagent: &AcpThread, cx: &App) -> SubagentActivity {
+    use subagent_card::{SubagentCardState, SubagentStatus};
+    let status =
+        if subagent.subagent_association().is_some() && subagent.has_received_session_state() {
+            SubagentCardState::from_acp_subagent(subagent, None).status
+        } else if let Some(tool_call) = parent.tool_call_for_subagent(subagent.session_id()) {
+            SubagentStatus::from_tool_call(tool_call, cx)
+        } else if subagent.status() == ThreadStatus::Generating {
+            SubagentStatus::Running
+        } else {
+            SubagentStatus::Idle
+        };
+    match status {
+        SubagentStatus::Running => SubagentActivity::Running,
+        SubagentStatus::Failed | SubagentStatus::Canceled => SubagentActivity::Failed,
+        SubagentStatus::Completed | SubagentStatus::Idle | SubagentStatus::Unknown => {
+            if subagent.status() == ThreadStatus::Generating {
+                SubagentActivity::Running
+            } else {
+                SubagentActivity::Done
+            }
+        }
+    }
+}
+
+/// What a subagent is doing, for places outside its conversation that list it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubagentActivity {
+    Running,
+    /// It waits for the user to allow a tool call.
+    WaitingForConfirmation,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubagentSummary {
+    pub session_id: acp_v2::SessionId,
+    pub title: SharedString,
+    pub activity: SubagentActivity,
+}
 
 impl ConnectedServerState {
     pub fn active_view(&self) -> Option<&Entity<ThreadView>> {

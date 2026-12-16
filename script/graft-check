@@ -155,6 +155,7 @@ has "Mod commands can refresh on their own" crates/agent_mods/src/agent_mods.rs 
 has "Mod pills take colors and open menus" crates/agent_mods/src/content.rs 'pub fn parse_color'
 has "The mods side panel can be resized and moved to the left" crates/agent_ui/src/conversation_view/mod_slots.rs 'fn panel_width_for_drag'
 has "Mods that need the user reveal the side panel" crates/agent_ui/src/conversation_view/mod_slots.rs 'fn reveal_mod_attention'
+has "The sidebar lists a live thread's subagents under it" crates/sidebar/src/sidebar.rs 'fn render_subagents'
 has "SQL Server crate is in the workspace" Cargo.toml '"crates/mssql"'
 has "SQL Server connections panel loads with the workspace" crates/zed/src/zed.rs 'mssql::ConnectionsPanel::load'
 has "SQL files can run queries" assets/keymaps/specific-overrides.json '"ctrl-enter": "mssql::RunQuery"'
@@ -183,6 +184,7 @@ if $run_tests; then
         cargo test -p git_ui --lib test_single_file_mode_ &&
         cargo test -p agent_mods --lib &&
         cargo test -p mssql --lib &&
+        cargo test -p sidebar --lib test_live_subagents_show_under_their_thread_and_open_on_click &&
         cargo test -p agent_ui --lib -- test_mod_ test_project_scoped_mod_slots_are_shared_between_conversations; then
         pass "Graft feature tests pass"
     else
