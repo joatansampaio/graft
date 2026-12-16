@@ -14,7 +14,7 @@ use workspace::{
 };
 
 use crate::{
-    NewConnection, NewFolder, ToggleFocus,
+    NewConnection, NewFolder, ReloadConnections, ToggleFocus,
     connection_store::{
         self, Authentication, ConnectionId, ConnectionProfile, ConnectionStore, FolderId, TreeEntry,
     },
@@ -68,6 +68,9 @@ impl ConnectionsPanel {
                     .panel::<ConnectionsPanel>(cx)
                     .and_then(|panel| panel.read(cx).selected_folder(cx));
                 open_connection_modal(workspace, None, folder, window, cx);
+            })
+            .register_action(|_, _: &ReloadConnections, _, cx| {
+                ConnectionStore::global(cx).update(cx, |store, cx| store.reload(cx));
             })
             .register_action(|workspace, _: &NewFolder, window, cx| {
                 let parent = workspace
@@ -553,6 +556,15 @@ impl ConnectionsPanel {
             .child(
                 h_flex()
                     .gap_0p5()
+                    .child(
+                        IconButton::new("reload-connections", IconName::RotateCw)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text("Reload Connections"))
+                            .on_click(|_, _, cx| {
+                                ConnectionStore::global(cx)
+                                    .update(cx, |store, cx| store.reload(cx));
+                            }),
+                    )
                     .child(
                         IconButton::new("new-folder", IconName::FolderAdd)
                             .icon_size(IconSize::Small)

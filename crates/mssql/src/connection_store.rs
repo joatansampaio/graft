@@ -1,8 +1,9 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, anyhow};
 use collections::HashSet;
 use fs::Fs;
+use futures::StreamExt as _;
 use gpui::{App, AppContext as _, Context, Entity, Global, SharedString, Task};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -116,6 +117,7 @@ pub struct ConnectionStore {
     loaded: bool,
     error: Option<SharedString>,
     save_task: Option<Task<()>>,
+    _watch_task: Task<()>,
 }
 
 struct GlobalConnectionStore(Entity<ConnectionStore>);
@@ -137,31 +139,41 @@ impl ConnectionStore {
         cx.global::<GlobalConnectionStore>().0.clone()
     }
 
+    /// Loads the file, then reloads it whenever it changes on disk, so connections that an agent
+    /// or another program writes there show up without a restart.
     pub fn new(fs: Arc<dyn Fs>, path: PathBuf, cx: &mut Context<Self>) -> Self {
-        cx.spawn({
+        let watch_task = cx.spawn({
             let fs = fs.clone();
             let path = path.clone();
             async move |this, cx| {
-                let result = load_connections(fs, path).await;
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(stored) => {
-                            this.folders = stored.folders;
-                            this.connections = stored.connections;
-                            this.loaded = true;
-                        }
-                        Err(error) => {
-                            log::error!("failed to load SQL Server connections: {error:#}");
-                            this.error =
-                                Some(format!("Could not load connections: {error:#}").into());
-                        }
+                let result = load_connections(fs.clone(), path.clone()).await;
+                if this
+                    .update(cx, |this, cx| this.apply_loaded(result, cx))
+                    .is_err()
+                {
+                    return;
+                }
+                // Watching the folder instead of the file also catches a file that doesn't exist
+                // yet and editors or scripts that replace the file instead of writing into it.
+                let Some(folder) = path.parent() else {
+                    return;
+                };
+                let (events, _watcher) = fs.watch(folder, Duration::from_millis(100)).await;
+                futures::pin_mut!(events);
+                while let Some(events) = events.next().await {
+                    if !events.iter().any(|event| event.path == path) {
+                        continue;
                     }
-                    cx.notify();
-                })
-                .ok();
+                    let result = load_connections(fs.clone(), path.clone()).await;
+                    if this
+                        .update(cx, |this, cx| this.apply_loaded(result, cx))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
             }
-        })
-        .detach();
+        });
 
         Self {
             folders: Vec::new(),
@@ -171,7 +183,38 @@ impl ConnectionStore {
             loaded: false,
             error: None,
             save_task: None,
+            _watch_task: watch_task,
         }
+    }
+
+    /// Reads the file again now, for the panel's Reload button.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let fs = self.fs.clone();
+        let path = self.path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = load_connections(fs, path).await;
+            this.update(cx, |this, cx| this.apply_loaded(result, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn apply_loaded(&mut self, result: Result<StoredConnections>, cx: &mut Context<Self>) {
+        match result {
+            Ok(stored) => {
+                self.folders = stored.folders;
+                self.connections = stored.connections;
+                self.loaded = true;
+                self.error = None;
+            }
+            // Keep what was shown, but stop saving until the file reads again, so a half-written
+            // or broken file isn't overwritten with the old list.
+            Err(error) => {
+                log::error!("failed to load SQL Server connections: {error:#}");
+                self.error = Some(format!("Could not load connections: {error:#}").into());
+            }
+        }
+        cx.notify();
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -565,6 +608,42 @@ mod tests {
                 anyhow::Ok(())
             })
             .expect("moves behave");
+    }
+
+    #[gpui::test]
+    async fn test_reloads_when_the_file_changes(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        let path = PathBuf::from("/config/mssql_connections.json");
+        fs.insert_tree("/config", serde_json::json!({})).await;
+        let store = cx.new(|cx| ConnectionStore::new(fs.clone(), path.clone(), cx));
+        cx.run_until_parked();
+        store.read_with(cx, |store, _| assert!(store.connections().is_empty()));
+
+        let connection = profile("Written by an agent", None);
+        let text = serde_json::to_string(&StoredConnections {
+            folders: Vec::new(),
+            connections: vec![connection.clone()],
+        })
+        .expect("serializes");
+        fs.insert_file(&path, text.into_bytes()).await;
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.connection(connection.id), Some(&connection));
+        });
+
+        fs.insert_file(&path, b"{ half written".to_vec()).await;
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        store.update(cx, |store, cx| {
+            assert_eq!(store.connections().len(), 1, "a broken file keeps the list");
+            assert!(store.add_folder("New".into(), None, cx).is_err());
+        });
+        assert_eq!(
+            fs.load(&path).await.expect("file exists"),
+            "{ half written",
+            "nothing overwrites a broken file"
+        );
     }
 
     #[gpui::test]

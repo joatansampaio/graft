@@ -46,6 +46,9 @@ actions!(
         NewConnection,
         /// Adds a new folder for SQL Server connections.
         NewFolder,
+        /// Reads the SQL Server connections file again. Graft also reloads it on its own when
+        /// the file changes.
+        ReloadConnections,
     ]
 );
 
