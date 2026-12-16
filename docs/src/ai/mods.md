@@ -152,6 +152,7 @@ A button that sends a prompt starts an agent turn. For anything a button can do 
 | `slot`            | The slot its output changes. Defaults to the slot of the clicked button, or the mod's only slot.                                    |
 | `running_label`   | Shown at the top of the slot while the command runs.                                                                                |
 | `timeout_seconds` | 1 to 600; the default is 60. Graft stops the command after that.                                                                    |
+| `refresh_seconds` | 15 to 86400. Graft runs the command again this long after each run, with the same input, while the conversation is on screen.      |
 
 A button can pass text to its command with `"input"`, which takes the same placeholders as prompts, for example `{"label": "Resolve", "command": "resolve", "input": "{{card.id}}"}`. The command gets these environment variables: `GRAFT_MOD_ID`, `GRAFT_SLOT`, `GRAFT_INPUT`, `GRAFT_PROJECT_DIR` and `GRAFT_CONTENT` (the slot's current content as JSON).
 
@@ -162,6 +163,7 @@ The command prints nothing, or one JSON object with any of:
 - `message`: a short note shown at the top of the slot.
 - `url`: a link to open in your browser.
 - `prompt`: a message to send to the agent, for work only the agent can do.
+- `refresh_seconds`: run the slot's refreshing command again after this many seconds (15 to 86400) instead of its usual interval, for the next run only. A refresh can print it while something settles, such as a push in progress, and leave it out afterwards to go back to the usual pace.
 
 If the command fails, its error output shows at the top of the slot. A command's change stays until the agent changes that slot again.
 

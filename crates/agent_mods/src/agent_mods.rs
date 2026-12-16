@@ -384,8 +384,8 @@ pub struct ModCommand {
 
 pub const DEFAULT_COMMAND_TIMEOUT_SECONDS: u64 = 60;
 const MAX_COMMAND_TIMEOUT_SECONDS: u64 = 600;
-const MIN_REFRESH_SECONDS: u64 = 15;
-const MAX_REFRESH_SECONDS: u64 = 86_400;
+pub(crate) const MIN_REFRESH_SECONDS: u64 = 15;
+pub(crate) const MAX_REFRESH_SECONDS: u64 = 86_400;
 
 /// Content a mod shows in every conversation until the agent changes it. It's static: buttons in
 /// it send prompts that ask the agent for live data.

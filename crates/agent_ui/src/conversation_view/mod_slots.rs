@@ -549,7 +549,6 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) {
         self.mod_commands.tasks.remove(&key);
-        self.schedule_mod_refresh(&key, cx);
         let output = stdout.and_then(|stdout| {
             let mods = AgentMods::try_global(cx)
                 .ok_or_else(|| anyhow::anyhow!("mods aren't available"))?;
@@ -558,6 +557,11 @@ impl ThreadView {
                 .ok_or_else(|| anyhow::anyhow!("the mod was removed while its command ran"))?;
             CommandOutput::parse(&stdout, &installed.manifest)
         });
+        let refresh_override = output
+            .as_ref()
+            .ok()
+            .and_then(|output| output.refresh_seconds);
+        self.schedule_mod_refresh(&key, refresh_override, cx);
         let output = match output {
             Ok(output) => output,
             Err(error) => {
@@ -641,7 +645,29 @@ impl ThreadView {
         self.mod_commands
             .last_runs
             .insert(key.clone(), (command.to_string(), None));
-        self.schedule_mod_refresh(&key, cx);
+        self.schedule_mod_refresh(&key, None, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_mod_command_with_output(
+        &mut self,
+        mod_id: &str,
+        slot: SlotName,
+        stdout: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_mod_command(
+            (mod_id.to_string(), slot),
+            Ok(stdout.as_bytes().to_vec()),
+            window,
+            cx,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_due_mod_refreshes(&mut self) {
+        self.mod_commands.due_refreshes.clear();
     }
 
     #[cfg(test)]
@@ -653,7 +679,14 @@ impl ThreadView {
             .collect()
     }
 
-    fn schedule_mod_refresh(&mut self, key: &SlotKey, cx: &mut Context<Self>) {
+    /// Schedules the slot's refreshing command, after `override_seconds` when a command asked
+    /// for a different pace for the next run, else after the command's own `refresh_seconds`.
+    fn schedule_mod_refresh(
+        &mut self,
+        key: &SlotKey,
+        override_seconds: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let Some((name, input)) = self.mod_commands.last_runs.get(key).cloned() else {
             return;
         };
@@ -661,6 +694,7 @@ impl ThreadView {
             .and_then(|mods| mods.find(&key.0))
             .and_then(|installed| installed.manifest.commands.get(&name))
             .and_then(|command| command.refresh_seconds)
+            .map(|seconds| override_seconds.unwrap_or(seconds))
         else {
             return;
         };

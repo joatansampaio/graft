@@ -818,6 +818,7 @@ pub struct ThreadView {
     dismissed_skill_loading_issues: HashSet<SkillLoadingIssue>,
     pub(crate) thread_search_bar: Option<Entity<super::thread_search_bar::ThreadSearchBar>>,
     pub(crate) thread_search_visible: bool,
+    pub(crate) thread_question: Option<Entity<super::thread_question::ThreadQuestion>>,
 }
 impl Focusable for ThreadView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
@@ -1396,6 +1397,7 @@ impl ThreadView {
             dismissed_skill_loading_issues: HashSet::default(),
             thread_search_bar: None,
             thread_search_visible: false,
+            thread_question: None,
         };
 
         this.sync_reported_activity(cx);
@@ -9088,6 +9090,44 @@ impl ThreadView {
         }
     }
 
+    /// Opens the question box, or closes it when it's already open and focused.
+    pub(crate) fn toggle_thread_question(
+        &mut self,
+        _: &crate::AskAboutThread,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(question) = self.thread_question.clone() {
+            if question.focus_handle(cx).contains_focused(window, cx) {
+                self.thread_question = None;
+                self.message_editor.focus_handle(cx).focus(window, cx);
+                cx.notify();
+            } else {
+                question.update(cx, |question, cx| question.focus(window, cx));
+            }
+            return;
+        }
+        let question = cx.new(|cx| {
+            super::thread_question::ThreadQuestion::new(self.server_view.clone(), window, cx)
+        });
+        self._subscriptions.push(cx.subscribe_in(
+            &question,
+            window,
+            |this, question, event, window, cx| match event {
+                super::thread_question::ThreadQuestionEvent::Dismissed => {
+                    if this.thread_question.as_ref() == Some(question) {
+                        this.thread_question = None;
+                    }
+                    this.message_editor.focus_handle(cx).focus(window, cx);
+                    cx.notify();
+                }
+            },
+        ));
+        question.update(cx, |question, cx| question.focus(window, cx));
+        self.thread_question = Some(question);
+        cx.notify();
+    }
+
     pub fn open_thread_as_markdown(
         &self,
         workspace: Entity<Workspace>,
@@ -14706,6 +14746,7 @@ impl Render for ThreadView {
             .on_action(cx.listener(Self::scroll_output_to_previous_message))
             .on_action(cx.listener(Self::scroll_output_to_next_message))
             .on_action(cx.listener(Self::toggle_search))
+            .on_action(cx.listener(Self::toggle_thread_question))
             .on_action(cx.listener(|this, _: &ToggleFastMode, window, cx| {
                 this.toggle_fast_mode(window, cx);
             }))
@@ -14936,6 +14977,7 @@ impl Render for ThreadView {
             )
             .children(self.render_token_limit_callout(cx))
             .children(self.render_request_elicitations(cx))
+            .children(self.thread_question.clone())
             .children(self.render_mod_bands(&mod_slots, cx))
             .child(self.render_message_editor(window, cx));
 

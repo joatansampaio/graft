@@ -1,4 +1,7 @@
-use crate::{CardPatch, ModCommand, ModManifest, SlotContent, SlotName, validate_url};
+use crate::{
+    CardPatch, MAX_REFRESH_SECONDS, MIN_REFRESH_SECONDS, ModCommand, ModManifest, SlotContent,
+    SlotName, validate_url,
+};
 use anyhow::{Context as _, Result, bail, ensure};
 use futures::FutureExt as _;
 use schemars::JsonSchema;
@@ -33,6 +36,11 @@ pub struct CommandOutput {
     /// Sent to the agent as the user's next message, for work only the agent can do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Runs the slot's refreshing command again after this many seconds instead of its own
+    /// `refresh_seconds`, for the next run only, so a command can watch something closely while
+    /// it settles and then fall back to the usual pace. From 15 to 86400.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -53,8 +61,16 @@ impl CommandOutput {
         }
         let output: Self = serde_json::from_str(text).context(
             "the command's output should be empty or a JSON object with content, clear, cards, \
-             message, url or prompt",
+             message, url, prompt or refresh_seconds",
         )?;
+        ensure!(
+            output
+                .refresh_seconds
+                .is_none_or(
+                    |seconds| (MIN_REFRESH_SECONDS..=MAX_REFRESH_SECONDS).contains(&seconds)
+                ),
+            "the command's refresh_seconds must be from {MIN_REFRESH_SECONDS} to {MAX_REFRESH_SECONDS}"
+        );
         ensure!(
             !(output.clear && output.content.is_some()),
             "the command's output has both content and clear; give one"
@@ -198,12 +214,16 @@ mod tests {
         )
         .expect("valid output");
         assert_eq!(output.message.as_deref(), Some("Loaded"));
+        let output = CommandOutput::parse(br#"{"refresh_seconds": 20}"#, &manifest)
+            .expect("valid refresh override");
+        assert_eq!(output.refresh_seconds, Some(20));
 
         for bad in [
             json!({"title": "not wrapped in content"}),
             json!({"content": {"title": "Work"}, "clear": true}),
             json!({"content": {"actions": [{"label": "Go", "command": "missing"}]}}),
             json!({"url": "file:///etc/passwd"}),
+            json!({"refresh_seconds": 5}),
         ] {
             assert!(
                 CommandOutput::parse(bad.to_string().as_bytes(), &manifest).is_err(),

@@ -85,6 +85,12 @@ In long conversations, use the scroll arrow buttons at the bottom of the panel t
 
 When focus is in the message editor, you can also use {#kb agent::ScrollOutputPageUp}, {#kb agent::ScrollOutputPageDown}, {#kb agent::ScrollOutputToTop}, {#kb agent::ScrollOutputToBottom}, {#kb agent::ScrollOutputLineUp}, and {#kb agent::ScrollOutputLineDown} to navigate the thread, or {#kb agent::ScrollOutputToPreviousMessage} and {#kb agent::ScrollOutputToNextMessage} to jump between your prompts.
 
+### Asking About the Thread {#ask-about-thread}
+
+To ask what is happening in a thread without interrupting it, click the question mark button at the top of the panel, or run `agent: ask about thread` from the command palette. Type a question, such as "What is each subagent doing?", and press Enter.
+
+Graft sends a snapshot of the thread (its latest messages and tool calls, each subagent's status and latest output, and any mod panels beside it) to a separate, short-lived session of the same agent, which answers from the snapshot alone. The thread's own turn keeps running, the question doesn't become part of the thread, and Graft closes the extra session when the answer is in. It works with every agent, since it doesn't depend on the agent supporting forked sessions.
+
 ### Thread titles {#thread-titles}
 
 Thread titles are auto-generated based on the content of the conversation.

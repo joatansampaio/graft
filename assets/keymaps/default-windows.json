@@ -298,6 +298,14 @@
     },
   },
   {
+    "context": "AcpThreadQuestion",
+    "use_key_equivalents": true,
+    "bindings": {
+      "escape": "agent::DismissThreadQuestion",
+      "enter": "agent::AskThreadQuestion",
+    },
+  },
+  {
     "context": "AcpThreadSearchBar > Editor",
     "use_key_equivalents": true,
     "bindings": {

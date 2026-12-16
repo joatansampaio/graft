@@ -523,6 +523,9 @@ actions!(
         ScrollOutputToNextMessage,
         /// Toggles in-thread search over the current agent thread's contents.
         ToggleSearch,
+        /// Asks the thread's agent a question about what is happening in the thread, in a
+        /// separate session that doesn't interrupt the thread's own work.
+        AskAboutThread,
         /// Import agent threads from other Zed release channels (e.g. Preview, Nightly).
         ImportThreadsFromOtherChannels,
         /// Starts a new terminal thread.

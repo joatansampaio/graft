@@ -6316,6 +6316,27 @@ impl AgentPanel {
                 .with_handle(self.new_thread_menu_handle.clone())
                 .menu(move |window, cx| new_thread_menu_builder(window, cx));
 
+            let question_button = self
+                .active_conversation_view()
+                .and_then(|conversation_view| conversation_view.read(cx).active_thread().cloned())
+                .filter(|thread_view| !thread_view.read(cx).thread.read(cx).entries().is_empty())
+                .map(|thread_view| {
+                    IconButton::new("ask-about-thread", IconName::CircleHelp)
+                        .icon_size(IconSize::Small)
+                        .tooltip(move |_, cx| {
+                            Tooltip::for_action("Ask About This Thread", &crate::AskAboutThread, cx)
+                        })
+                        .on_click(move |_, window, cx| {
+                            thread_view.update(cx, |thread_view, cx| {
+                                thread_view.toggle_thread_question(
+                                    &crate::AskAboutThread,
+                                    window,
+                                    cx,
+                                )
+                            });
+                        })
+                });
+
             let sandbox_status = self
                 .active_conversation_view()
                 .and_then(|conversation_view| conversation_view.read(cx).root_thread_view())
@@ -6346,6 +6367,7 @@ impl AgentPanel {
                         .flex_none()
                         .gap_1()
                         .children(sandbox_status)
+                        .children(question_button)
                         .when(can_create_entries, |this| this.child(new_thread_menu))
                         .child(full_screen_button)
                         .child(self.render_panel_options_menu(window, cx)),
@@ -14553,7 +14575,11 @@ mod tests {
 
         let parent_thread = thread_view.read_with(&cx, |view, _| view.thread.clone());
         let mut subagents = Vec::new();
-        for (session_id, title) in [("first", "KR-776 #1"), ("second", "KR-776 #2")] {
+        for (session_id, title) in [
+            ("first", "KR-776 #1 Totals"),
+            ("second", "KR-776 #2"),
+            ("twelfth", "KR-776 #12 Rounding"),
+        ] {
             let subagent = cx
                 .update(|_, cx| {
                     let parent = parent_thread.read(cx);
@@ -14604,6 +14630,13 @@ mod tests {
         assert_eq!(
             active_session(&mut cx),
             Some(acp_v2::SessionId::new("second"))
+        );
+
+        // "#1" must not pick the later "#12" subagent, whose title also contains it.
+        open("KR-776 #1", &mut cx);
+        assert_eq!(
+            active_session(&mut cx),
+            Some(acp_v2::SessionId::new("first"))
         );
 
         panel.update_in(&mut cx, |panel, window, cx| {

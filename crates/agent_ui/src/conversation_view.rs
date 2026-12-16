@@ -111,6 +111,7 @@ pub(crate) mod elicitation;
 mod message_queue;
 mod mod_slots;
 mod subagent_card;
+mod thread_question;
 mod thread_search_bar;
 mod thread_view;
 pub use message_queue::*;
@@ -1029,7 +1030,8 @@ impl ConversationView {
     }
 
     /// Finds a subagent of the root thread by its title: an exact match (ignoring case) wins
-    /// over a title that contains `name`. Among several matches, the latest subagent wins.
+    /// over a title that contains `name` as whole words. Among several matches, the latest
+    /// subagent wins.
     pub fn find_subagent(&self, name: &str, cx: &App) -> Option<acp_v2::SessionId> {
         let name = name.trim().to_lowercase();
         if name.is_empty() {
@@ -1044,7 +1046,12 @@ impl ConversationView {
             .iter()
             .rev()
             .find(|(_, title)| *title == name)
-            .or_else(|| titles.iter().rev().find(|(_, title)| title.contains(&name)))
+            .or_else(|| {
+                titles
+                    .iter()
+                    .rev()
+                    .find(|(_, title)| contains_whole_words(title, &name))
+            })
             .map(|(summary, _)| summary.session_id.clone())
     }
 
@@ -1055,6 +1062,17 @@ impl ConversationView {
             });
         }
     }
+}
+
+/// Whether `text` contains `words` with no letter or digit right before or after it, so
+/// "kr-776 #1" matches "KR-776 #1: Totals" but not "KR-776 #12: Rounding".
+fn contains_whole_words(text: &str, words: &str) -> bool {
+    let is_word_char = |character: Option<char>| character.is_some_and(char::is_alphanumeric);
+    text.match_indices(words).any(|(start, matched)| {
+        let before = text[..start].chars().next_back();
+        let after = text[start + matched.len()..].chars().next();
+        !is_word_char(before) && !is_word_char(after)
+    })
 }
 
 enum ServerState {
@@ -7890,6 +7908,107 @@ pub(crate) mod tests {
                 )]
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_a_thread_question_is_answered_by_a_hidden_session(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("Started the review".into()),
+        )]);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Review KR-779", cx))
+            .await
+            .expect("prompt is sent");
+        cx.run_until_parked();
+        let entries_before = thread.read_with(cx, |thread, _| thread.entries().len());
+
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("Subagent #1 is reading the overlay query.".into()),
+        )]);
+        thread_view.update_in(cx, |view, window, cx| {
+            view.toggle_thread_question(&crate::AskAboutThread, window, cx)
+        });
+        let question = thread_view
+            .read_with(cx, |view, _| view.thread_question.clone())
+            .expect("the question box opens");
+        question.update_in(cx, |question, window, cx| {
+            question.ask_for_test("What is #1 doing?", window, cx)
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            question.read_with(cx, |question, cx| question.answer_source(cx)),
+            "Subagent #1 is reading the overlay query."
+        );
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.entries().len()),
+            entries_before,
+            "the question doesn't add anything to the thread"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_a_mod_command_can_ask_for_a_sooner_refresh_once(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let manifest = agent_mods::ModManifest::parse(
+                &serde_json::json!({
+                    "id": "reviews", "name": "Reviews", "slots": ["panel"],
+                    "instructions": "x",
+                    "commands": {
+                        "refresh": {"run": ["true"], "refresh_seconds": 300},
+                        "commit": {"run": ["true"]}
+                    }
+                })
+                .to_string(),
+            )
+            .expect("valid mod");
+            agent_mods::AgentMods::set_for_tests(vec![manifest], cx);
+        });
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let panel = agent_mods::SlotName::Panel;
+        thread_view.update(cx, |view, cx| {
+            view.note_mod_command_run("reviews", panel, "refresh", cx);
+        });
+        thread_view.update_in(cx, |view, window, cx| {
+            view.finish_mod_command_with_output(
+                "reviews",
+                panel,
+                r#"{"refresh_seconds": 20}"#,
+                window,
+                cx,
+            );
+        });
+
+        cx.executor().advance_clock(Duration::from_secs(20));
+        cx.run_until_parked();
+        thread_view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.due_mod_refreshes().len(),
+                1,
+                "the override comes due first"
+            );
+        });
+
+        // A run without the override goes back to the command's own interval.
+        thread_view.update_in(cx, |view, window, cx| {
+            view.clear_due_mod_refreshes();
+            view.finish_mod_command_with_output("reviews", panel, "", window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_secs(299));
+        cx.run_until_parked();
+        thread_view.read_with(cx, |view, _| assert!(view.due_mod_refreshes().is_empty()));
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        thread_view.read_with(cx, |view, _| assert_eq!(view.due_mod_refreshes().len(), 1));
     }
 
     #[gpui::test]

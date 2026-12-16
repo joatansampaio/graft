@@ -763,6 +763,10 @@ JSON) as environment variables. The command prints nothing, or one JSON object:
 - `message`: a short note shown at the top of the slot.
 - `url`: opened in the browser. `prompt`: sent to you as the user's next message, for work only
   you can do.
+- `refresh_seconds`: runs the slot's refreshing command again after that many seconds (15 to
+  86400) instead of its own `refresh_seconds`, for the next run only. Print it from a refresh
+  while something settles, such as a commit and push in progress, to watch it closely, and leave
+  it out once it has settled to go back to the usual pace.
 
 A non-zero exit shows the command's error output in the slot. A command's change stays until you
 change that slot again with `set_mod_slot` or `update_mod_cards`. Commands run with the user's
