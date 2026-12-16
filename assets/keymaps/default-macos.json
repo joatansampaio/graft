@@ -647,13 +647,7 @@
       "cmd-shift-v": "markdown::OpenPreview",
     },
   },
-  {
-    "context": "Editor && (extension == sql || mssql_query)",
-    "use_key_equivalents": true,
-    "bindings": {
-      "cmd-enter": "mssql::RunQuery",
-    },
-  },
+  // cmd-enter runs mssql::RunQuery in SQL editors: see specific-overrides-macos.json.
   {
     "context": "Editor && extension == svg",
     "use_key_equivalents": true,

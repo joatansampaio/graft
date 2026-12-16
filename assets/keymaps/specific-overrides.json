@@ -47,4 +47,12 @@
       "ctrl-shift-enter": "text_finder::ToggleFoldAll",
     },
   },
+  {
+    // The base keymaps (VS Code and others) bind ctrl-enter in every full editor.
+    "context": "Editor && (extension == sql || mssql_query)",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-enter": "mssql::RunQuery",
+    },
+  },
 ]

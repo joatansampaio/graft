@@ -5934,6 +5934,52 @@ mod tests {
         })
     }
 
+    #[gpui::test]
+    fn test_run_query_binding_wins_over_base_keymaps(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+        let os = cx.update(|cx| cx.platform_info().os);
+        let run_query_keystroke = if os == gpui::OperatingSystem::Mac {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        };
+        let keystroke = gpui::Keystroke::parse_with_os(run_query_keystroke, os).unwrap();
+        let contexts = [
+            gpui::KeyContext::parse("Workspace").unwrap(),
+            gpui::KeyContext::parse("Editor mode=full extension=sql").unwrap(),
+        ];
+
+        for base_keymap in [
+            settings::BaseKeymapContent::Zed,
+            settings::BaseKeymapContent::VSCode,
+            settings::BaseKeymapContent::JetBrains,
+            settings::BaseKeymapContent::SublimeText,
+            settings::BaseKeymapContent::Atom,
+            settings::BaseKeymapContent::TextMate,
+            settings::BaseKeymapContent::Emacs,
+            settings::BaseKeymapContent::Cursor,
+        ] {
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |settings_store, cx| {
+                    settings_store.update_user_settings(cx, |settings| {
+                        settings.base_keymap = Some(base_keymap);
+                    });
+                });
+                cx.clear_key_bindings();
+                load_default_keymap(cx);
+
+                let keymap = cx.key_bindings();
+                let keymap = keymap.borrow();
+                let (bindings, _) = keymap.bindings_for_input(&[keystroke.clone()], &contexts);
+                assert_eq!(
+                    bindings.first().map(|binding| binding.action().name()),
+                    Some("mssql::RunQuery"),
+                    "{run_query_keystroke} in a SQL editor with the {base_keymap:?} base keymap"
+                );
+            });
+        }
+    }
+
     /// `editor::MoveDown` and `editor::MoveUp` propagate when the cursor doesn't move, which at the
     /// ends of a buffer let `ctrl-n` and `ctrl-p` fall through to the default bindings and open a
     /// new file / the file finder.
