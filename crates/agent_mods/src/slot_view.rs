@@ -1818,6 +1818,7 @@ impl SlotView {
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
+                                .debug_selector(|| format!("mod-row-text-{}", row_key(row)))
                                 .child(Label::new(row.title.clone()).size(LabelSize::Small))
                                 .when_some(row.subtitle.clone(), |this, subtitle| {
                                     this.child(
@@ -1844,7 +1845,14 @@ impl SlotView {
                             row.pills
                                 .iter()
                                 .filter(|pill| pill.menu.is_empty())
-                                .map(|pill| render_pill(pill, cx)),
+                                // Without a cap, a long pill takes the row's width and squeezes
+                                // the title into one character per line.
+                                .map(|pill| {
+                                    h_flex()
+                                        .min_w_0()
+                                        .max_w(relative(0.5))
+                                        .child(render_pill(pill, cx))
+                                }),
                         )
                 };
                 let row_element = if row.menu.is_empty() {
@@ -2780,9 +2788,16 @@ fn custom_or_tone(color: Option<&str>, tone: Tone) -> Color {
     }
 }
 
+/// Pills longer than this get a tooltip, because a narrow row can truncate them.
+const PILL_TOOLTIP_CHARS: usize = 24;
+
 fn render_pill(pill: &PillData, cx: &App) -> AnyElement {
     let chip = Chip::new(pill.label.clone())
         .label_size(LabelSize::XSmall)
+        .truncate()
+        .when(pill.label.chars().count() > PILL_TOOLTIP_CHARS, |chip| {
+            chip.tooltip(Tooltip::text(pill.label.clone()))
+        })
         .when_some(icon_for(pill.icon.as_deref()), |chip, icon| chip.icon(icon));
     // The color was checked when the content arrived, so a parse failure can't happen here.
     match pill

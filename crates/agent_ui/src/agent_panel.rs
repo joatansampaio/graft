@@ -14493,6 +14493,51 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    async fn test_a_long_list_row_pill_leaves_room_for_the_row_title(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        cx.update(|_, cx| {
+            let manifest = agent_mods::ModManifest::parse(
+                &json!({
+                    "id": "work", "name": "Work", "slots": ["panel"], "instructions": "x",
+                    "startup": {"panel": {"items": [{"type": "list", "rows": [{
+                        "id": "commit",
+                        "title": "cy: wait for focus in PO group-rule spec",
+                        "pills": [{
+                            "label": "Cypress: 11 passed (purchaseOrder.cy.ts, Chrome), Types: clean, Lint: clean, Unit: 214 passed",
+                            "tone": "success"
+                        }]
+                    }]}]}}
+                })
+                .to_string(),
+            )
+            .expect("valid mod");
+            agent_mods::AgentMods::set_for_tests(vec![manifest], cx);
+        });
+        let connection = StubAgentConnection::new();
+        let _stub_connection = crate::test_support::set_stub_agent_connection(connection);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.selected_agent = Agent::Stub;
+            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
+        });
+        cx.run_until_parked();
+        crate::test_support::type_draft_prompt(&panel, "hi", &mut cx);
+        let thread_view = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).unwrap());
+        thread_view.update_in(&mut cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let text = cx
+            .debug_bounds("mod-row-text-commit")
+            .expect("the row is drawn");
+        assert!(
+            text.size.width >= px(100.),
+            "the row title is only {:?} wide",
+            text.size.width
+        );
+    }
+
     async fn setup_workspace_panel(
         cx: &mut TestAppContext,
     ) -> (Entity<Workspace>, Entity<AgentPanel>, VisualTestContext) {
