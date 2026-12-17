@@ -54,7 +54,10 @@ pub(crate) struct ModCommands {
     results: HashMap<SlotKey, CommandResult>,
     status: HashMap<SlotKey, CommandStatus>,
     /// Dropping a task stops its command, so a new run of a slot's command replaces the old one.
-    tasks: HashMap<SlotKey, Task<()>>,
+    tasks: HashMap<SlotKey, RunningCommand>,
+    /// Refreshes that came due while a command the user started was running; each runs once
+    /// that command finishes.
+    refreshes_after_command: HashMap<SlotKey, (String, Option<String>)>,
     startup_commands_started: HashSet<String>,
     /// The command each slot last ran, and its input, for refreshing.
     last_runs: HashMap<SlotKey, (String, Option<String>)>,
@@ -68,6 +71,13 @@ pub(crate) struct ModCommands {
     watches_started: HashSet<String>,
     /// Dropping these stops watching.
     watch_tasks: Vec<Task<()>>,
+}
+
+struct RunningCommand {
+    _task: Task<()>,
+    /// Whether it's a refresh (from a timer, a watched file or startup) rather than a command
+    /// the user started.
+    quiet: bool,
 }
 
 struct CommandResult {
@@ -600,6 +610,20 @@ impl ThreadView {
             return;
         };
         let key = (mod_id.to_string(), slot);
+        // A refresh must not stop a command the user started, such as one that creates a review
+        // run, so it waits for that command to finish.
+        if quiet
+            && self
+                .mod_commands
+                .tasks
+                .get(&key)
+                .is_some_and(|running| !running.quiet)
+        {
+            self.mod_commands
+                .refreshes_after_command
+                .insert(key, (name.to_string(), input));
+            return;
+        }
         // Only a command that refreshes takes over the slot's refresh, so a one-off action (such
         // as changing a status) doesn't stop the slot from refreshing.
         if command.refresh_seconds.is_some() {
@@ -645,7 +669,9 @@ impl ThreadView {
                 .log_err();
             }
         });
-        self.mod_commands.tasks.insert(key, task);
+        self.mod_commands
+            .tasks
+            .insert(key, RunningCommand { _task: task, quiet });
         cx.notify();
     }
 
@@ -657,6 +683,9 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) {
         self.mod_commands.tasks.remove(&key);
+        if let Some(refresh) = self.mod_commands.refreshes_after_command.remove(&key) {
+            self.mod_commands.due_refreshes.insert(key.clone(), refresh);
+        }
         let output = stdout.and_then(|stdout| {
             let mods = AgentMods::try_global(cx)
                 .ok_or_else(|| anyhow::anyhow!("mods aren't available"))?;
@@ -771,6 +800,36 @@ impl ThreadView {
             window,
             cx,
         );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pretend_mod_command_running(&mut self, mod_id: &str, slot: SlotName) {
+        self.mod_commands.tasks.insert(
+            (mod_id.to_string(), slot),
+            RunningCommand {
+                _task: Task::ready(()),
+                quiet: false,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_mod_refresh_for_test(
+        &mut self,
+        mod_id: &str,
+        slot: SlotName,
+        command: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_mod_command(mod_id, Some(slot), command, None, true, window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_mod_command_running(&self, mod_id: &str, slot: SlotName) -> bool {
+        self.mod_commands
+            .tasks
+            .contains_key(&(mod_id.to_string(), slot))
     }
 
     #[cfg(test)]

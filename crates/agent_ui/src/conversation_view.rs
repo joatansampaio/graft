@@ -8007,6 +8007,53 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_a_refresh_waits_for_a_command_the_user_started(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let manifest = agent_mods::ModManifest::parse(
+                &serde_json::json!({
+                    "id": "reviews", "name": "Reviews", "slots": ["panel"],
+                    "instructions": "x",
+                    "commands": {
+                        "refresh": {"run": ["true"], "refresh_seconds": 300},
+                        "start-run": {"run": ["true"]}
+                    }
+                })
+                .to_string(),
+            )
+            .expect("valid mod");
+            agent_mods::AgentMods::set_for_tests(vec![manifest], cx);
+        });
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let panel = agent_mods::SlotName::Panel;
+
+        thread_view.update_in(cx, |view, window, cx| {
+            view.pretend_mod_command_running("reviews", panel);
+            view.run_mod_refresh_for_test("reviews", panel, "refresh", window, cx);
+        });
+        thread_view.read_with(cx, |view, _| {
+            assert!(
+                view.is_mod_command_running("reviews", panel),
+                "the refresh doesn't stop the user's command"
+            );
+            assert!(view.due_mod_refreshes().is_empty(), "nor does it run yet");
+        });
+
+        thread_view.update_in(cx, |view, window, cx| {
+            view.finish_mod_command_with_output("reviews", panel, "", window, cx);
+        });
+        thread_view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.due_mod_refreshes(),
+                [("reviews".to_string(), panel, "refresh".to_string())],
+                "the refresh runs once the command is done"
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_a_mod_command_can_ask_for_a_sooner_refresh_once(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
