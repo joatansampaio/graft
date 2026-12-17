@@ -45,6 +45,7 @@ The side panel appears on the right of the conversation once a mod puts somethin
 - **Collapse it** with the button at the right of its header. It shrinks to a strip of icons, one per mod; click an icon to open that mod's page, or the top button to expand the panel again.
 - **Switch between mods** from the header. With up to three mods, each has a button; with more, the header shows a dropdown.
 - Each mod gets one page. Its title, actions and content come from the mod.
+- **Zoom it on its own**: click in the panel, then use {#kb zed::IncreaseBufferFontSize}, {#kb zed::DecreaseBufferFontSize} and {#kb zed::ResetBufferFontSize}. Zooming the conversation doesn't change the panel's size, and Graft keeps the panel's size across restarts.
 
 The panel remembers which mod you picked, what you folded, which tabs you chose and which cards you ticked for the conversation while Graft is running. Agent updates keep those choices as long as the mod keeps its ids stable.
 
@@ -92,7 +93,7 @@ A mod is a `*.json` file in your mods folder:
 | `version`      | No       | Free-form.                                                                                                                                |
 | `author`       | No       | Free-form.                                                                                                                                |
 | `slots`        | Yes      | The slots the mod may fill: `band`, `panel` or both. The server rejects calls for other slots.                                            |
-| `instructions` | Yes      | Tells the agent when to fill the slots, where the data comes from, which components to show, and when to update or clear them.           |
+| `instructions` | Yes      | Tells the agent when to fill the slots, where the data comes from, which components to show, and when to update or clear them. Start with one paragraph that says when to use the mod: agents see only that paragraph until they ask for the rest. |
 | `startup`      | No       | Content shown in every conversation as soon as it opens, before the agent does anything: `{"band": …, "panel": …, "command": …}`. See [Startup content](#startup-content). |
 | `commands`     | No       | Programs the mod's buttons run directly, without the agent. See [Commands](#commands).                                                   |
 
@@ -153,6 +154,7 @@ A button that sends a prompt starts an agent turn. For anything a button can do 
 | `running_label`   | Shown at the top of the slot while the command runs.                                                                                |
 | `timeout_seconds` | 1 to 600; the default is 60. Graft stops the command after that.                                                                    |
 | `refresh_seconds` | 15 to 86400. Graft runs the command again this long after each run, with the same input, while the conversation is on screen.      |
+| `watch`           | Up to 8 files or folders, relative to the mods folder or starting with `~/`. Graft runs the command again when one of them changes, so a slot that shows a script's state redraws itself. The command must not write to what it watches. |
 
 A button can pass text to its command with `"input"`, which takes the same placeholders as prompts, for example `{"label": "Resolve", "command": "resolve", "input": "{{card.id}}"}`. The command gets these environment variables: `GRAFT_MOD_ID`, `GRAFT_SLOT`, `GRAFT_INPUT`, `GRAFT_PROJECT_DIR` and `GRAFT_CONTENT` (the slot's current content as JSON).
 
@@ -164,6 +166,8 @@ The command prints nothing, or one JSON object with any of:
 - `url`: a link to open in your browser.
 - `prompt`: a message to send to the agent, for work only the agent can do.
 - `refresh_seconds`: run the slot's refreshing command again after this many seconds (15 to 86400) instead of its usual interval, for the next run only. A refresh can print it while something settles, such as a push in progress, and leave it out afterwards to go back to the usual pace.
+
+Graft cuts display text that is longer than its limit, such as a long row subtitle, and adds an ellipsis, so one long field doesn't hide the whole slot. Ids, prompts and URLs that are too long still fail.
 
 If the command fails, its error output shows at the top of the slot. A command's change stays until the agent changes that slot again.
 

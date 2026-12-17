@@ -59,7 +59,10 @@ impl CommandOutput {
         if text.trim().is_empty() {
             return Ok(Self::default());
         }
-        let output: Self = serde_json::from_str(text).context(
+        let mut raw: serde_json::Value =
+            serde_json::from_str(text).context("the command's output isn't JSON")?;
+        crate::fit_text_limits(&mut raw);
+        let output: Self = serde_json::from_value(raw).context(
             "the command's output should be empty or a JSON object with content, clear, cards, \
              message, url, prompt or refresh_seconds",
         )?;
@@ -104,10 +107,7 @@ pub struct CommandRun {
 
 impl CommandRun {
     fn resolve(&self, arg: &str) -> PathBuf {
-        match arg.strip_prefix("~/") {
-            Some(rest) => util::paths::home_dir().join(rest),
-            None => self.mods_dir.join(arg),
-        }
+        crate::resolve_mod_path(&self.mods_dir, arg)
     }
 
     /// Runs the command and returns its raw standard output, or fails with its error output.
@@ -214,6 +214,42 @@ mod tests {
         )
         .expect("valid output");
         assert_eq!(output.message.as_deref(), Some("Loaded"));
+        let long = "file.cs, ".repeat(40);
+        let output = CommandOutput::parse(
+            json!({"content": {"items": [
+                {"type": "list", "rows": [{"title": "Commit", "subtitle": long}]},
+                {"type": "heading", "text": long},
+                {"type": "text", "text": long}
+            ]}})
+            .to_string()
+            .as_bytes(),
+            &manifest,
+        )
+        .expect("long display text is cut, not refused");
+        let content = serde_json::to_value(output.content).expect("serializes");
+        let subtitle = content["items"][0]["rows"][0]["subtitle"]
+            .as_str()
+            .unwrap_or_default();
+        assert_eq!(subtitle.chars().count(), 300);
+        assert!(subtitle.ends_with('…'));
+        assert_eq!(
+            content["items"][2]["text"].as_str().map(str::len),
+            Some(long.len()),
+            "a text item allows longer text than a heading"
+        );
+        assert!(
+            CommandOutput::parse(
+                json!({"content": {"items": [{"type": "list", "rows": [
+                    {"id": "x".repeat(200), "title": "Too long an id"}
+                ]}]}})
+                .to_string()
+                .as_bytes(),
+                &manifest,
+            )
+            .is_err(),
+            "ids aren't cut"
+        );
+
         let output = CommandOutput::parse(br#"{"refresh_seconds": 20}"#, &manifest)
             .expect("valid refresh override");
         assert_eq!(output.refresh_seconds, Some(20));
@@ -247,6 +283,7 @@ mod tests {
                 running_label: None,
                 timeout_seconds: None,
                 refresh_seconds: None,
+                watch: Vec::new(),
             },
             input: Some("KR-1".into()),
             project_dir: None,

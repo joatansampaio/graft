@@ -91,6 +91,14 @@ To ask what is happening in a thread without interrupting it, click the question
 
 Graft sends a snapshot of the thread (its latest messages and tool calls, each subagent's status and latest output, and any mod panels beside it) to a separate, short-lived session of the same agent, which answers from the snapshot alone. The thread's own turn keeps running, the question doesn't become part of the thread, and Graft closes the extra session when the answer is in. It works with every agent, since it doesn't depend on the agent supporting forked sessions.
 
+### Zooming the Panel {#zoom}
+
+To change the size of the agent panel's text, use {#kb zed::IncreaseBufferFontSize}, {#kb zed::DecreaseBufferFontSize} and {#kb zed::ResetBufferFontSize} while the panel has focus. Graft saves the size to `agent_ui_font_size` and `agent_buffer_font_size` in your settings, so it stays after a restart. The mods side panel keeps its own size; see [Mods](./mods.md#side-panel).
+
+### Images in the Thread {#images}
+
+When the agent reads, takes or names an image, the thread shows it. If the agent shows an image in its reply, the tool call that read the same image folds, so each image shows once; expand the tool call to see it there too. Click an image to open it in a dialog: scroll with Ctrl (Cmd on macOS) or press `+` and `-` to zoom, drag to move it, press `0` to fit it again, and use **Open in New Tab** to open it in Graft's image viewer.
+
 ### Thread titles {#thread-titles}
 
 Thread titles are auto-generated based on the content of the conversation.

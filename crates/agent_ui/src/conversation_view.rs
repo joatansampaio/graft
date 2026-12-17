@@ -109,7 +109,7 @@ pub(crate) const DRAFT_PROMPT_PERSIST_DEBOUNCE: Duration = Duration::from_millis
 
 pub(crate) mod elicitation;
 mod message_queue;
-mod mod_slots;
+pub(crate) mod mod_slots;
 mod subagent_card;
 mod thread_question;
 mod thread_search_bar;
@@ -7954,6 +7954,59 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_a_mod_command_runs_again_when_its_watched_folder_changes(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            let manifest = agent_mods::ModManifest::parse(
+                &serde_json::json!({
+                    "id": "reviews", "name": "Reviews", "slots": ["panel"],
+                    "instructions": "x",
+                    "commands": {"refresh": {
+                        "run": ["true"], "refresh_seconds": 300, "watch": ["/state"]
+                    }}
+                })
+                .to_string(),
+            )
+            .expect("valid mod");
+            agent_mods::AgentMods::set_for_tests(vec![manifest], cx);
+        });
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let fs = thread_view.read_with(cx, |view, cx| {
+            view.project
+                .upgrade()
+                .expect("the project is alive")
+                .read(cx)
+                .fs()
+                .as_fake()
+        });
+        fs.insert_tree("/state", serde_json::json!({})).await;
+        thread_view.update(cx, |view, cx| {
+            view.note_mod_command_run("reviews", agent_mods::SlotName::Panel, "refresh", cx);
+            view.start_mod_watches(cx);
+        });
+        cx.run_until_parked();
+        thread_view.update(cx, |view, _| view.clear_due_mod_refreshes());
+
+        fs.insert_file("/state/run.json", b"{}".to_vec()).await;
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        thread_view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.due_mod_refreshes(),
+                [(
+                    "reviews".to_string(),
+                    agent_mods::SlotName::Panel,
+                    "refresh".to_string()
+                )]
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_a_mod_command_can_ask_for_a_sooner_refresh_once(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
@@ -14783,6 +14836,129 @@ pub(crate) mod tests {
             });
         });
         assert!(is_visible(&thread_view, cx));
+    }
+
+    #[gpui::test]
+    async fn test_an_image_the_agent_shows_folds_the_tool_card_with_the_same_image(
+        cx: &mut TestAppContext,
+    ) {
+        use agent_client_protocol::v2::schema as acp_v2;
+
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let tool_call_id = acp_v2::ToolCallId::new("read-screenshot");
+
+        // Claude's Read reports the file in its input only, without a location.
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        let read_image: acp_v2::ToolCallUpdate = serde_json::from_value(json!({
+            "toolCallId": "read-screenshot",
+            "title": "Read readonly.png",
+            "kind": "read",
+            "status": "completed",
+            "rawInput": {"file_path": "/project/screenshots/readonly.png"},
+            "content": [{
+                "type": "content",
+                "content": {"type": "image", "data": png, "mimeType": "image/png"}
+            }]
+        }))
+        .expect("image tool call should deserialize");
+        thread
+            .update(cx, |thread, cx| {
+                thread.upsert_wire_tool_call(read_image, cx)
+            })
+            .expect("image tool call should apply");
+        cx.run_until_parked();
+
+        let is_visible = |cx: &mut VisualTestContext| {
+            thread_view.read_with(cx, |view, cx| {
+                let (_, tool_call) = thread
+                    .read(cx)
+                    .tool_call(&tool_call_id)
+                    .expect("tool call exists");
+                view.entry_view_state
+                    .read(cx)
+                    .is_tool_call_content_visible(tool_call)
+            })
+        };
+        assert!(
+            is_visible(cx),
+            "a read image shows until the agent shows it"
+        );
+
+        thread.update(cx, |thread, cx| {
+            thread.push_assistant_content_block(
+                "This screenshot shows the page:\n\n/project/screenshots/readonly.png".into(),
+                false,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(
+            !is_visible(cx),
+            "the agent's message shows it, so the card folds"
+        );
+
+        thread_view.update(cx, |view, cx| {
+            view.entry_view_state.update(cx, |state, _| {
+                state.set_tool_call_expanded(&tool_call_id, true);
+            });
+        });
+        thread.update(cx, |thread, cx| {
+            thread.push_assistant_content_block(" More text.".into(), false, cx)
+        });
+        cx.run_until_parked();
+        assert!(is_visible(cx), "a card the user opened stays open");
+    }
+
+    #[gpui::test]
+    async fn test_clicking_an_image_opens_a_zoomable_dialog(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let workspace = thread_view.read_with(cx, |view, _| {
+            view.workspace.upgrade().expect("the workspace is alive")
+        });
+        let png = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+        )
+        .expect("valid base64");
+        let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png));
+        thread_view.update_in(cx, |view, window, cx| {
+            view.open_image_preview(
+                crate::image_preview_modal::PreviewImage::Bytes(image),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let modal = workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_modal::<crate::image_preview_modal::ImagePreviewModal>(cx)
+            })
+            .expect("the image opens in a dialog");
+
+        cx.simulate_keystrokes("+ +");
+        let zoom = modal.read_with(cx, |modal, _| modal.zoom());
+        assert!(zoom > 1.5, "two zoom steps make it larger, got {zoom}");
+        cx.simulate_keystrokes("0");
+        assert_eq!(modal.read_with(cx, |modal, _| modal.zoom()), 1.);
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(
+            workspace
+                .read_with(cx, |workspace, cx| {
+                    workspace.active_modal::<crate::image_preview_modal::ImagePreviewModal>(cx)
+                })
+                .is_none(),
+            "escape closes the dialog"
+        );
     }
 
     #[gpui::test]

@@ -12,6 +12,7 @@ mod diagnostics;
 pub mod draft_prompt_store;
 mod entry_view_state;
 mod external_source_prompt;
+mod image_preview_modal;
 mod mention_set;
 mod message_editor;
 mod mode_selector;

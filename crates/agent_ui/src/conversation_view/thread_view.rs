@@ -737,6 +737,7 @@ pub struct ThreadView {
     pub thread: Entity<AcpThread>,
     pub(crate) conversation: Entity<super::Conversation>,
     pub(crate) mod_ui: agent_mods::ModUiState,
+    pub(crate) mod_panel_focus_handle: FocusHandle,
     pub(crate) mod_inputs: Entity<agent_mods::ModInputs>,
     pub(crate) mod_commands: super::mod_slots::ModCommands,
     pub server_view: WeakEntity<ConversationView>,
@@ -1363,6 +1364,7 @@ impl ThreadView {
             editor_expanded: false,
             mod_ui: agent_mods::ModUiState::default(),
             mod_inputs: cx.new(|_| agent_mods::ModInputs::default()),
+            mod_panel_focus_handle: cx.focus_handle(),
             mod_commands: Default::default(),
             should_be_following: false,
             editing_message: None,
@@ -7927,10 +7929,7 @@ impl ThreadView {
                                         .flat_map(|markdown| {
                                             crate::image_paths_in_text(markdown.read(cx).source())
                                         })
-                                        .filter(|path| {
-                                            path.is_file()
-                                                && !self.tool_call_shows_image_of(path, cx)
-                                        })
+                                        .filter(|path| path.is_file())
                                         .enumerate()
                                         .map(|(image_ix, path)| {
                                             let image_size = crate::image_file_size(&path);
@@ -7943,9 +7942,16 @@ impl ThreadView {
                                                 )))
                                                 .rounded_md()
                                                 .cursor_pointer()
-                                                .tooltip(Tooltip::text("Open in Image Viewer"))
+                                                .tooltip(Tooltip::text("Open Image"))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.open_file(path.clone(), window, cx);
+                                                    this.open_image_preview(
+                                                        crate::image_preview_modal::PreviewImage::File(
+                                                            path.clone(),
+                                                        ),
+                                                        Some(path.clone()),
+                                                        window,
+                                                        cx,
+                                                    );
                                                 })),
                                                 image_size,
                                             )
@@ -12711,14 +12717,6 @@ impl ThreadView {
         )
     }
 
-    fn tool_call_shows_image_of(&self, path: &Path, cx: &App) -> bool {
-        self.thread.read(cx).entries().iter().any(|entry| {
-            matches!(entry, AgentThreadEntry::ToolCall(tool_call)
-                if crate::entry_view_state::tool_call_has_image(tool_call)
-                    && tool_call.locations.iter().any(|location| location.path == path))
-        })
-    }
-
     fn render_image_output(
         &self,
         entry_ix: usize,
@@ -12761,13 +12759,61 @@ impl ThreadView {
                     )))
                     .rounded_md()
                     .cursor_pointer()
-                    .tooltip(Tooltip::text("Open in Image Viewer"))
+                    .tooltip(Tooltip::text("Open Image"))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_image_output(image.clone(), location_path.clone(), window, cx);
+                        this.open_image_preview(
+                            crate::image_preview_modal::PreviewImage::Bytes(image.clone()),
+                            location_path.clone(),
+                            window,
+                            cx,
+                        );
                     })),
                 image_size,
             ))
             .into_any_element()
+    }
+
+    /// Shows an image from the conversation in a dialog with zoom; its button opens the image in
+    /// a tab.
+    pub(crate) fn open_image_preview(
+        &self,
+        image: crate::image_preview_modal::PreviewImage,
+        location_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title: SharedString = location_path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned().into())
+            .unwrap_or_else(|| "Image".into());
+        let this = cx.weak_entity();
+        let open_in_tab: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new({
+            let image = image.clone();
+            move |window, cx| {
+                this.update(cx, |this, cx| match &image {
+                    crate::image_preview_modal::PreviewImage::File(path) => {
+                        this.open_file(path.clone(), window, cx)
+                    }
+                    crate::image_preview_modal::PreviewImage::Bytes(bytes) => {
+                        this.open_image_output(bytes.clone(), location_path.clone(), window, cx)
+                    }
+                })
+                .log_err();
+            }
+        });
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.toggle_modal(window, cx, |_, cx| {
+                    crate::image_preview_modal::ImagePreviewModal::new(
+                        image,
+                        title,
+                        open_in_tab,
+                        cx,
+                    )
+                })
+            })
+            .log_err();
     }
 
     /// Opens a tool's image output in the image viewer, which can zoom. Images

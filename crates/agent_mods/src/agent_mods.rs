@@ -35,6 +35,7 @@ pub const SET_SLOT_TOOL_NAME: &str = "set_mod_slot";
 pub const UPDATE_CARDS_TOOL_NAME: &str = "update_mod_cards";
 pub const SAVE_MOD_TOOL_NAME: &str = "save_mod";
 pub const GUIDE_TOOL_NAME: &str = "mod_guide";
+pub const INSTRUCTIONS_TOOL_NAME: &str = "mod_instructions";
 
 const KVP_NAMESPACE: &str = "agent_mods";
 const HIDDEN_MODS_KEY: &str = "hidden";
@@ -151,12 +152,16 @@ pub fn slot_update_from_tool_call(
             &["mod_id", "slot", "cards_id"],
         )
     {
-        let input = serde_json::from_value::<UpdateCardsInput>(raw_input.clone()).ok()?;
+        let mut raw_input = raw_input.clone();
+        fit_text_limits(&mut raw_input);
+        let input = serde_json::from_value::<UpdateCardsInput>(raw_input).ok()?;
         input.validate().ok()?;
         return Some(SlotUpdate::Cards(input));
     }
     if named(SET_SLOT_TOOL_NAME) || has_only(&["mod_id", "slot", "content"], &["mod_id", "slot"]) {
-        let input = serde_json::from_value::<SetSlotInput>(raw_input.clone()).ok()?;
+        let mut raw_input = raw_input.clone();
+        fit_text_limits(&mut raw_input);
+        let input = serde_json::from_value::<SetSlotInput>(raw_input).ok()?;
         if let Some(content) = &input.content {
             content.validate().ok()?;
         }
@@ -176,6 +181,11 @@ pub struct ModSlots {
     /// How many agent changes each slot has had, so a command's result can step aside once the
     /// agent changes that slot again.
     generations: Vec<(String, SlotName, usize)>,
+    /// The agent's card updates since it last set each slot, with the generation each one
+    /// made, so they can apply on top of a command's result instead of hiding it.
+    card_updates: Vec<(String, SlotName, usize, UpdateCardsInput)>,
+    /// The generation at which the agent last set each slot.
+    last_sets: Vec<(String, SlotName, usize)>,
 }
 
 impl ModSlots {
@@ -208,7 +218,61 @@ impl ModSlots {
             Some((_, _, generation)) => *generation += 1,
             None => self.generations.push((mod_id.clone(), slot, 1)),
         }
+        let generation = self.generation(mod_id, slot);
+        match &update {
+            SlotUpdate::Set { mod_id, slot, .. } => {
+                let (mod_id, slot) = (mod_id.clone(), *slot);
+                self.card_updates
+                    .retain(|(entry_mod_id, entry_slot, _, _)| {
+                        !(*entry_mod_id == mod_id && *entry_slot == slot)
+                    });
+                self.last_sets.retain(|(entry_mod_id, entry_slot, _)| {
+                    !(*entry_mod_id == mod_id && *entry_slot == slot)
+                });
+                self.last_sets.push((mod_id, slot, generation));
+            }
+            SlotUpdate::Cards(input) => {
+                self.card_updates.push((
+                    input.mod_id.clone(),
+                    input.slot,
+                    generation,
+                    input.clone(),
+                ));
+            }
+        }
         self.apply_unchanged_generation(update);
+    }
+
+    /// Shows a mod command's result, which it produced when the slot had `base_generation`
+    /// agent changes, with the agent's card updates since then applied on top. When the agent
+    /// set the whole slot since, its content wins and this does nothing.
+    pub fn show_command_result(
+        &mut self,
+        mod_id: &str,
+        slot: SlotName,
+        base_generation: usize,
+        content: Option<SlotContent>,
+    ) {
+        let last_set = self
+            .last_sets
+            .iter()
+            .find(|(entry_mod_id, entry_slot, _)| entry_mod_id == mod_id && *entry_slot == slot)
+            .map_or(0, |(_, _, generation)| *generation);
+        if last_set > base_generation {
+            return;
+        }
+        self.replace(mod_id, slot, content);
+        let updates = self
+            .card_updates
+            .iter()
+            .filter(|(entry_mod_id, entry_slot, generation, _)| {
+                entry_mod_id == mod_id && *entry_slot == slot && *generation > base_generation
+            })
+            .map(|(_, _, _, input)| input.clone())
+            .collect::<Vec<_>>();
+        for input in updates {
+            self.apply_unchanged_generation(SlotUpdate::Cards(input));
+        }
     }
 
     pub fn generation(&self, mod_id: &str, slot: SlotName) -> usize {
@@ -380,9 +444,16 @@ pub struct ModCommand {
     /// conversation is on screen, so its data doesn't go stale. From 15 to 86400.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_seconds: Option<u64>,
+    /// Files or folders whose changes run the command again, with the input of its last run,
+    /// while the conversation is on screen, such as the folder where a mod's scripts keep
+    /// state. Relative paths resolve against the mods folder, and a leading `~/` is the home
+    /// folder. The command must not write to what it watches, or it runs again and again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watch: Vec<String>,
 }
 
 pub const DEFAULT_COMMAND_TIMEOUT_SECONDS: u64 = 60;
+const MAX_WATCHED_PATHS: usize = 8;
 const MAX_COMMAND_TIMEOUT_SECONDS: u64 = 600;
 pub(crate) const MIN_REFRESH_SECONDS: u64 = 15;
 pub(crate) const MAX_REFRESH_SECONDS: u64 = 86_400;
@@ -500,6 +571,12 @@ impl ModManifest {
                 "mod {}'s command {name} can refresh every {MIN_REFRESH_SECONDS} to {MAX_REFRESH_SECONDS} seconds",
                 manifest.id
             );
+            ensure!(
+                command.watch.len() <= MAX_WATCHED_PATHS
+                    && command.watch.iter().all(|path| !path.trim().is_empty()),
+                "mod {}'s command {name} can watch up to {MAX_WATCHED_PATHS} paths, none empty",
+                manifest.id
+            );
         }
         for slot in [SlotName::Band, SlotName::Panel] {
             if let Some(content) = manifest.startup.get(slot) {
@@ -559,6 +636,15 @@ impl ModManifest {
 pub struct InstalledMod {
     pub manifest: ModManifest,
     pub path: PathBuf,
+}
+
+/// Where a command's path argument or watched path points: relative paths resolve against the
+/// mods folder, and a leading `~/` is the home folder.
+pub fn resolve_mod_path(mods_dir: &Path, path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => util::paths::home_dir().join(rest),
+        None => mods_dir.join(path),
+    }
 }
 
 pub fn mods_dir() -> PathBuf {
@@ -1080,6 +1166,74 @@ mod tests {
         assert_eq!(
             cards[0].status.as_ref().map(|status| status.label.as_str()),
             Some("Running")
+        );
+    }
+
+    #[test]
+    fn card_updates_apply_on_top_of_a_command_result() {
+        let panel = SlotName::Panel;
+        let command_content = SlotContent {
+            title: Some("My work".into()),
+            ..SlotContent::default()
+        };
+        let card_update = |status: &str| {
+            SlotUpdate::Cards(UpdateCardsInput {
+                mod_id: "work".into(),
+                slot: panel,
+                cards_id: "items".into(),
+                upsert: vec![CardPatch {
+                    id: "kr-1".into(),
+                    title: Some("KR-1".into()),
+                    status: Some(CardStatus {
+                        label: status.into(),
+                        tone: Tone::Accent,
+                        color: None,
+                    }),
+                    ..CardPatch::default()
+                }],
+                remove: Vec::new(),
+            })
+        };
+
+        let mut slots = ModSlots::default();
+        slots.apply(card_update("Analyzing"));
+        slots.show_command_result("work", panel, 0, Some(command_content.clone()));
+        let mut shown = slots.get("work", panel).cloned().expect("the panel shows");
+        assert_eq!(shown.title.as_deref(), Some("My work"));
+        assert_eq!(
+            shown.cards_blocks_mut()[0].cards[0]
+                .status
+                .as_ref()
+                .map(|status| status.label.as_str()),
+            Some("Analyzing"),
+            "a card update after the command's run shows on top of its panel"
+        );
+
+        let mut slots = ModSlots::default();
+        slots.apply(card_update("Analyzing"));
+        slots.show_command_result("work", panel, 1, Some(command_content.clone()));
+        let mut shown = slots.get("work", panel).cloned().expect("the panel shows");
+        assert!(
+            shown.cards_blocks_mut().is_empty(),
+            "a card update the command's run already saw isn't applied twice"
+        );
+
+        let mut slots = ModSlots::default();
+        slots.apply(SlotUpdate::Set {
+            mod_id: "work".into(),
+            slot: panel,
+            content: Some(SlotContent {
+                title: Some("From the agent".into()),
+                ..SlotContent::default()
+            }),
+        });
+        slots.show_command_result("work", panel, 0, Some(command_content));
+        assert_eq!(
+            slots
+                .get("work", panel)
+                .and_then(|content| content.title.as_deref()),
+            Some("From the agent"),
+            "the agent setting the whole slot since wins"
         );
     }
 

@@ -1,7 +1,7 @@
 use crate::{
-    GUIDE_TOOL_NAME, InstalledMod, MCP_SERVER_NAME, ModManifest, SAVE_MOD_TOOL_NAME,
-    SET_SLOT_TOOL_NAME, SaveModInput, SetSlotInput, SlotName, UPDATE_CARDS_TOOL_NAME,
-    UpdateCardsInput, load_mods,
+    GUIDE_TOOL_NAME, INSTRUCTIONS_TOOL_NAME, InstalledMod, MCP_SERVER_NAME, ModManifest,
+    SAVE_MOD_TOOL_NAME, SET_SLOT_TOOL_NAME, SaveModInput, SetSlotInput, SlotName,
+    UPDATE_CARDS_TOOL_NAME, UpdateCardsInput, load_mods,
 };
 use anyhow::{Context as _, Result, bail};
 use collections::HashSet;
@@ -13,6 +13,11 @@ use std::path::{Path, PathBuf};
 pub const MCP_SERVER_FLAG: &str = "--mods-mcp";
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// Agents cut a server's instructions short (Claude Code keeps about 2,000 characters), so the
+/// server instructions name each mod with its first paragraph only, and `mod_instructions`
+/// returns the rest.
+const MOD_SUMMARY_CHARS: usize = 400;
 
 /// The full reference that `mod_guide` returns: every component, with examples and patterns.
 pub const MOD_GUIDE: &str = include_str!("../guide.md");
@@ -122,6 +127,7 @@ impl Server {
                 update_cards_tool(),
                 save_mod_tool(),
                 guide_tool(),
+                instructions_tool(),
             ] }),
             "tools/call" => self.call_tool(&params),
             "resources/list" => json!({ "resources": [] }),
@@ -156,86 +162,96 @@ impl Server {
     fn instructions(&self) -> String {
         let mut instructions = String::from(
             "Graft, the editor the user is chatting in, has mods: UI around this conversation \
-             that you fill. The `band` slot is a strip above the message box for a few facts \
-             that matter on every turn; the `panel` slot is a side panel beside the \
-             conversation for richer content. Both are containers: lay them out however you \
-             want with the primitives box (rows and columns with gap, padding, alignment, \
-             width, border, background and a click action), text (size, weight, color, mono), \
-             icon and spacer, and mix in ready-made components anywhere, cards and list rows \
-             included: heading, field, pill, stat, link, \
-             button, progress, divider, group (foldable), tabs (switch instantly), menu \
-             (dropdown), list, table, checklist and cards (pieces of work with status, \
-             progress and their own actions, plus actions for all of them), input and select \
-             (forms that buttons read with {{input.<id>}}), question (asks the user without \
-             stopping you; the answer comes back as a queued message) and steps (stages of a \
-             process). Set a slot's `attention` when it needs the user.\n\n\
-             Tools: set_mod_slot replaces a slot's content (content null clears it). \
-             update_mod_cards adds, changes or removes single cards without resending the \
-             slot; subagents can call it too, so give each one the mod_id, slot, cards_id and \
-             the id of the card it owns, and tell it to update that card as it works. \
-             mod_guide returns the full component reference with examples: read it before you \
-             build anything beyond a few fields. save_mod creates or changes a mod when the \
-             user asks for one. Buttons, menu entries and list rows can send prompts back to \
-             you, with placeholders such as {{card.title}} or {{selected}} that Graft fills in. \
-             A mod can have startup content: Graft shows it in every conversation until you \
-             replace it, patch its cards or clear the slot. A mod can also declare commands: \
-             programs (usually scripts next to the mod) that its buttons run directly, without \
-             a message to you, and whose output can redraw the slot. Prefer a command for \
-             anything a button does often, such as refreshing data from an API. Don't narrate the tool calls; the UI \
-             speaks for itself.\n\n",
+             that you fill, in the `band` (a strip above the message box) and the `panel` (a \
+             side panel). set_mod_slot replaces a slot's content; update_mod_cards changes \
+             single cards, and subagents can call it too; mod_guide is the component reference, \
+             to read before you build content; save_mod creates or changes a mod when the user \
+             asks. Don't narrate these calls.\n\n",
         );
         instructions.push_str(&format!(
-            "Mods are JSON files in {}. Installed mods:\n",
+            "Installed mods, from {}. Each line says when to use the mod. Before you do anything \
+             for a mod, call mod_instructions with its mod_id and follow what it returns.\n",
             self.mods_dir.display()
         ));
         let mut any = false;
         for installed in self.visible_mods() {
             any = true;
             let manifest = &installed.manifest;
-            let slots = manifest
-                .slots
-                .iter()
-                .map(|slot| slot.label())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let scope = match manifest.scope {
-                crate::ModScope::Conversation => "",
-                crate::ModScope::Project => {
-                    ", shared by every conversation in the project: your changes show in all of \
-                     them, and other conversations may change it too"
-                }
-            };
             instructions.push_str(&format!(
-                "\n## {} (mod_id `{}`, slots: {}{scope})\n{}\n",
-                manifest.name, manifest.id, slots, manifest.instructions
+                "- {} (mod_id `{}`, {}): {}\n",
+                manifest.name,
+                manifest.id,
+                slot_list(manifest),
+                mod_summary(manifest)
             ));
-            if !manifest.commands.is_empty() {
-                let names = manifest
-                    .commands
-                    .keys()
-                    .map(|name| format!("`{name}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                instructions.push_str(&format!(
-                    "Its buttons can run these commands directly, with `command` instead of `prompt`: {names}.\n"
-                ));
-            }
-            for slot in [SlotName::Band, SlotName::Panel] {
-                if let Some(content) = manifest.startup.get(slot)
-                    && let Ok(json) = serde_json::to_string(content)
-                {
-                    instructions.push_str(&format!(
-                        "Until you change it, the {} shows this startup content: {json}\n",
-                        slot.label()
-                    ));
-                }
-            }
         }
         if !any {
             instructions
-                .push_str("\nNone are turned on. Don't call set_mod_slot or update_mod_cards.\n");
+                .push_str("None are turned on. Don't call set_mod_slot or update_mod_cards.\n");
         }
         instructions
+    }
+
+    /// Everything an agent needs to work with one mod: its instructions, scope, commands and
+    /// startup content.
+    fn mod_instructions(&self, arguments: Value) -> Result<String> {
+        let input = serde_json::from_value::<InstructionsInput>(arguments)
+            .context("the arguments don't match the tool's input schema")?;
+        let Some(installed) = self
+            .visible_mods()
+            .find(|installed| installed.manifest.id == input.mod_id)
+        else {
+            let ids = self
+                .visible_mods()
+                .map(|installed| format!("`{}`", installed.manifest.id))
+                .collect::<Vec<_>>();
+            bail!(
+                "no mod with id {:?} is turned on; the mods are {}",
+                input.mod_id,
+                if ids.is_empty() {
+                    "none".to_string()
+                } else {
+                    ids.join(", ")
+                }
+            );
+        };
+        let manifest = &installed.manifest;
+        let mut text = format!(
+            "# {} (mod_id `{}`, slots: {})\n",
+            manifest.name,
+            manifest.id,
+            slot_list(manifest)
+        );
+        if manifest.scope == crate::ModScope::Project {
+            text.push_str(
+                "Every conversation in the project shares this mod: your changes show in all of \
+                 them, and other conversations may change it too.\n",
+            );
+        }
+        text.push_str(&format!("\n{}\n", manifest.instructions));
+        if !manifest.commands.is_empty() {
+            let names = manifest
+                .commands
+                .keys()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!(
+                "\nIts buttons can run these commands directly, with `command` instead of \
+                 `prompt`: {names}.\n"
+            ));
+        }
+        for slot in [SlotName::Band, SlotName::Panel] {
+            if let Some(content) = manifest.startup.get(slot)
+                && let Ok(json) = serde_json::to_string(content)
+            {
+                text.push_str(&format!(
+                    "\nUntil you change it, the {} shows this startup content: {json}\n",
+                    slot.label()
+                ));
+            }
+        }
+        Ok(text)
     }
 
     fn call_tool(&self, params: &Value) -> Value {
@@ -246,6 +262,7 @@ impl Server {
             UPDATE_CARDS_TOOL_NAME => self.check_update_cards(arguments),
             SAVE_MOD_TOOL_NAME => self.save_mod(arguments),
             GUIDE_TOOL_NAME => Ok(MOD_GUIDE.to_string()),
+            INSTRUCTIONS_TOOL_NAME => self.mod_instructions(arguments),
             _ => return tool_result(true, &format!("unknown tool {name:?}")),
         };
         match result {
@@ -293,6 +310,8 @@ impl Server {
     // Slots are drawn by Graft from these calls' input in the conversation, so the server only
     // has to make sure that input is something Graft will draw.
     fn check_set_slot(&self, arguments: Value) -> Result<String> {
+        let mut arguments = arguments;
+        crate::fit_text_limits(&mut arguments);
         let input = serde_json::from_value::<SetSlotInput>(arguments)
             .context("the arguments don't match the tool's input schema")?;
         let installed = self.usable_mod(&input.mod_id, input.slot)?;
@@ -316,6 +335,8 @@ impl Server {
     }
 
     fn check_update_cards(&self, arguments: Value) -> Result<String> {
+        let mut arguments = arguments;
+        crate::fit_text_limits(&mut arguments);
         let input = serde_json::from_value::<UpdateCardsInput>(arguments)
             .context("the arguments don't match the tool's input schema")?;
         let installed = self.usable_mod(&input.mod_id, input.slot)?;
@@ -364,6 +385,54 @@ fn guide_tool() -> Value {
     );
     tool["annotations"]["readOnlyHint"] = json!(true);
     tool
+}
+
+/// One mod's full instructions.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct InstructionsInput {
+    /// The mod's id, as the server instructions list it.
+    mod_id: String,
+}
+
+fn instructions_tool() -> Value {
+    let mut tool = tool_definition(
+        INSTRUCTIONS_TOOL_NAME,
+        schemars::schema_for!(InstructionsInput),
+        "",
+    );
+    tool["description"] = json!(
+        "Returns one installed mod's full instructions, with its commands and startup content. \
+         The server instructions show only when to use each mod; call this before you act for \
+         one."
+    );
+    tool["annotations"]["readOnlyHint"] = json!(true);
+    tool
+}
+
+fn slot_list(manifest: &ModManifest) -> String {
+    manifest
+        .slots
+        .iter()
+        .map(|slot| slot.label())
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
+/// A mod's first paragraph, which says when to use it, cut to [`MOD_SUMMARY_CHARS`].
+fn mod_summary(manifest: &ModManifest) -> String {
+    let first_paragraph = manifest
+        .instructions
+        .split("\n\n")
+        .map(str::trim)
+        .find(|paragraph| !paragraph.is_empty())
+        .unwrap_or_default()
+        .replace('\n', " ");
+    let summary = if first_paragraph.is_empty() {
+        manifest.description.clone()
+    } else {
+        first_paragraph
+    };
+    util::truncate_and_trailoff(&summary, MOD_SUMMARY_CHARS)
 }
 
 fn save_mod_tool() -> Value {
@@ -539,6 +608,46 @@ mod tests {
         assert!(!hidden.contains("Show the ticket."));
     }
 
+    #[test]
+    fn instructions_stay_short_and_the_tool_returns_the_rest() {
+        let dir = std::env::temp_dir().join(format!("graft-mods-summary-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create mods dir");
+        let long_rest = "Details. ".repeat(2_000);
+        std::fs::write(
+            dir.join("work.json"),
+            json!({
+                "id": "work", "name": "Work", "slots": ["panel"],
+                "instructions": format!("Use only in the TMLY repo.\n\n{long_rest}"),
+                "commands": {"refresh": {"run": ["true"]}}
+            })
+            .to_string(),
+        )
+        .expect("write mod");
+        let (mods, errors) = load_mods(&dir);
+        assert!(errors.is_empty(), "{errors:?}");
+        let server = Server::new(dir.clone(), mods, HashSet::default());
+        let instructions = server.instructions();
+        assert!(instructions.contains("- Work (mod_id `work`, panel): Use only in the TMLY repo."));
+        assert!(!instructions.contains("Details."));
+        assert!(
+            instructions.len() < 2_000,
+            "{} characters",
+            instructions.len()
+        );
+
+        let full = server
+            .mod_instructions(json!({"mod_id": "work"}))
+            .expect("the mod's instructions");
+        assert!(full.contains(&long_rest));
+        assert!(full.contains("`refresh`"));
+        assert!(
+            server
+                .mod_instructions(json!({"mod_id": "missing"}))
+                .is_err()
+        );
+        std::fs::remove_dir_all(&dir).expect("remove mods dir");
+    }
+
     fn server_instructions(hidden: &[&str]) -> String {
         test_server(hidden).instructions()
     }
@@ -572,7 +681,8 @@ mod tests {
                 SET_SLOT_TOOL_NAME,
                 UPDATE_CARDS_TOOL_NAME,
                 SAVE_MOD_TOOL_NAME,
-                GUIDE_TOOL_NAME
+                GUIDE_TOOL_NAME,
+                INSTRUCTIONS_TOOL_NAME
             ]
         );
         for tool in response["result"]["tools"].as_array().into_iter().flatten() {

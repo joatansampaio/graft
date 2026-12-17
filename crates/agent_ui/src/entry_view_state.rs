@@ -1,4 +1,8 @@
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use acp_thread::{AcpThread, AgentThreadEntry, AssistantMessageChunk, ToolCall, ToolCallStatus};
 use agent::ThreadStore;
@@ -628,6 +632,7 @@ impl EntryViewState {
                     entry
                 };
                 entry.sync(message);
+                self.fold_tool_images_shown_in(index, thread, cx);
             }
             AgentThreadEntry::ContextCompaction(_) => {
                 if !matches!(self.entries.get(index), Some(Entry::ContextCompaction)) {
@@ -635,6 +640,45 @@ impl EntryViewState {
                 }
             }
         };
+    }
+
+    /// An image the agent shows in its message is the one it wants the user to see, with its
+    /// explanation, so a tool card earlier in the thread that showed the same image folds
+    /// instead of showing it a second time. A card the user opened stays open.
+    fn fold_tool_images_shown_in(&mut self, index: usize, thread: &Entity<AcpThread>, cx: &App) {
+        let entries = thread.read(cx).entries();
+        let Some(AgentThreadEntry::AssistantMessage(message)) = entries.get(index) else {
+            return;
+        };
+        let mentioned = message
+            .chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                acp_thread::AssistantMessageChunk::Message { block, .. } => Some(block),
+                acp_thread::AssistantMessageChunk::Thought { .. } => None,
+            })
+            .flat_map(|block| block.markdowns())
+            .flat_map(|markdown| crate::image_paths_in_text(markdown.read(cx).source()))
+            .collect::<Vec<_>>();
+        if mentioned.is_empty() {
+            return;
+        }
+        for entry in entries.iter().take(index) {
+            let AgentThreadEntry::ToolCall(tool_call) = entry else {
+                continue;
+            };
+            if !tool_call_has_image(tool_call) || self.expanded_tool_calls.contains(&tool_call.id) {
+                continue;
+            }
+            let shows_mentioned = tool_call_image_paths(tool_call).iter().any(|tool_path| {
+                mentioned
+                    .iter()
+                    .any(|mentioned_path| same_image_path(tool_path, mentioned_path))
+            });
+            if shows_mentioned {
+                self.collapsed_image_tool_calls.insert(tool_call.id.clone());
+            }
+        }
     }
 
     fn set_entry(&mut self, index: usize, entry: Entry) {
@@ -1330,6 +1374,40 @@ pub(crate) fn tool_call_group_summary<'a>(
     match characters.next() {
         Some(first) => first.to_uppercase().chain(characters).collect(),
         None => parts,
+    }
+}
+
+/// The files a tool call's image could have come from: its locations, and the path in its input,
+/// since some agents report a file read without a location.
+fn tool_call_image_paths(tool_call: &ToolCall) -> Vec<PathBuf> {
+    let mut paths = tool_call
+        .locations
+        .iter()
+        .map(|location| location.path.clone())
+        .collect::<Vec<_>>();
+    if let Some(input) = tool_call
+        .raw_input
+        .as_ref()
+        .and_then(|input| input.as_object())
+    {
+        paths.extend(
+            ["file_path", "path", "abs_path"]
+                .iter()
+                .filter_map(|key| input.get(*key)?.as_str())
+                .map(PathBuf::from),
+        );
+    }
+    paths
+}
+
+/// Whether two paths name the same image, also when one is relative to a project folder.
+fn same_image_path(a: &Path, b: &Path) -> bool {
+    if a == b || (a.is_relative() && b.ends_with(a)) || (b.is_relative() && a.ends_with(b)) {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 

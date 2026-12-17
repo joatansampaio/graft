@@ -14,17 +14,21 @@ use agent_mods::{
 };
 use collections::{HashMap, HashSet};
 use db::kvp::KeyValueStore;
+use futures::StreamExt as _;
 use gpui::{
-    AnyElement, App, Context, DragMoveEvent, Entity, Global, SharedString, Task, Window, px,
+    AnyElement, App, Context, DragMoveEvent, Entity, Global, Pixels, SharedString, Task, Window, px,
 };
 use project::Project;
 use serde::{Deserialize, Serialize};
+use settings::Settings as _;
 use std::{path::PathBuf, time::Duration};
+use theme_settings::ThemeSettings;
 use ui::{
     Button, ButtonStyle, ContextMenu, Icon, IconButton, IconName, IconPosition, IconSize, Label,
-    LabelSize, PopoverMenu, TintColor, Tooltip, prelude::*,
+    LabelSize, PopoverMenu, TintColor, Tooltip, prelude::*, utils::WithRemSize,
 };
 use util::ResultExt as _;
+use zed_actions::{DecreaseBufferFontSize, IncreaseBufferFontSize, ResetBufferFontSize};
 
 const DEFAULT_PANEL_WIDTH: f32 = 340.;
 const MIN_PANEL_WIDTH: f32 = 260.;
@@ -36,6 +40,8 @@ const LAYOUT_NAMESPACE: &str = "agent_mod_panel";
 const LAYOUT_KEY: &str = "layout";
 /// Dragging writes the layout after this pause, not on every frame.
 const LAYOUT_SAVE_DELAY: Duration = Duration::from_millis(500);
+/// Saving a file often fires several events; this groups them into one run of the command.
+const MOD_WATCH_LATENCY: Duration = Duration::from_millis(250);
 /// With more mods than this in the side panel, its picker becomes a dropdown.
 const MAX_PICKER_BUTTONS: usize = 3;
 
@@ -58,6 +64,10 @@ pub(crate) struct ModCommands {
     due_refreshes: HashMap<SlotKey, (String, Option<String>)>,
     /// What each mod's side panel page said needs the user, to notice when that changes.
     attention_seen: HashMap<String, String>,
+    /// Mods whose commands' watched paths this conversation watches.
+    watches_started: HashSet<String>,
+    /// Dropping these stops watching.
+    watch_tasks: Vec<Task<()>>,
 }
 
 struct CommandResult {
@@ -90,6 +100,10 @@ pub(crate) enum ModPanelSide {
 struct SavedModPanelLayout {
     width: f32,
     side: ModPanelSide,
+    /// The panel's own text size, set by zooming while it has focus. Without one it follows the
+    /// UI font size, never the agent panel's zoom.
+    #[serde(default)]
+    font_size: Option<f32>,
 }
 
 /// Where the mods side panel sits and how wide it is. Every conversation shares it, and it's kept
@@ -115,6 +129,7 @@ impl ModPanelLayout {
             .unwrap_or(SavedModPanelLayout {
                 width: DEFAULT_PANEL_WIDTH,
                 side: ModPanelSide::Right,
+                font_size: None,
             });
         cx.set_global(Self {
             saved,
@@ -125,6 +140,22 @@ impl ModPanelLayout {
 
     pub(crate) fn side(cx: &mut App) -> ModPanelSide {
         Self::get(cx).side
+    }
+
+    pub(crate) fn font_size(cx: &mut App) -> Pixels {
+        match Self::get(cx).font_size {
+            Some(size) => theme_settings::clamp_font_size(px(size)),
+            None => ThemeSettings::get_global(cx).ui_font_size(cx),
+        }
+    }
+
+    pub(crate) fn zoom(cx: &mut App, delta: Option<f32>) {
+        let size = delta.map(|delta| {
+            f32::from(theme_settings::clamp_font_size(
+                Self::font_size(cx) + px(delta),
+            ))
+        });
+        Self::update(cx, |layout| layout.font_size = size);
     }
 
     fn update(cx: &mut App, change: impl FnOnce(&mut SavedModPanelLayout)) {
@@ -354,9 +385,12 @@ impl ThreadView {
             cx,
         );
         for ((mod_id, slot), result) in &self.mod_commands.results {
-            if slots.generation(mod_id, *slot) == result.agent_generation {
-                slots.replace(mod_id, *slot, result.content.clone());
-            }
+            slots.show_command_result(
+                mod_id,
+                *slot,
+                result.agent_generation,
+                result.content.clone(),
+            );
         }
         if let Some(mods) = AgentMods::try_global(cx) {
             let shared = self
@@ -426,6 +460,7 @@ impl ThreadView {
         if let Some(key) = self.mod_project_key(cx) {
             ProjectModSlots::get(&key, cx);
         }
+        self.start_mod_watches(cx);
         let Some(mods) = AgentMods::try_global(cx) else {
             return;
         };
@@ -449,6 +484,79 @@ impl ThreadView {
         for ((mod_id, slot), (command, input)) in due {
             self.run_mod_command(&mod_id, Some(slot), &command, input, true, window, cx);
         }
+    }
+
+    /// Starts watching the paths that visible mods' commands watch, once per mod.
+    pub(crate) fn start_mod_watches(&mut self, cx: &mut Context<Self>) {
+        let Some(mods) = AgentMods::try_global(cx) else {
+            return;
+        };
+        let watched = mods
+            .visible_manifests()
+            .filter(|manifest| !self.mod_commands.watches_started.contains(&manifest.id))
+            .map(|manifest| {
+                let commands = manifest
+                    .commands
+                    .iter()
+                    .filter(|(_, command)| !command.watch.is_empty())
+                    .filter_map(|(name, command)| {
+                        let slot = manifest.command_slot(name, None)?;
+                        Some((name.clone(), slot, command.watch.clone()))
+                    })
+                    .collect::<Vec<_>>();
+                (manifest.id.clone(), commands)
+            })
+            .collect::<Vec<_>>();
+        for (mod_id, commands) in watched {
+            self.mod_commands.watches_started.insert(mod_id.clone());
+            for (name, slot, paths) in commands {
+                for path in paths {
+                    self.watch_mod_path(&mod_id, slot, &name, &path, cx);
+                }
+            }
+        }
+    }
+
+    /// Runs a mod's command again whenever `path` changes. The run waits for the conversation's
+    /// next draw, like a timed refresh, so a hidden conversation doesn't run it.
+    fn watch_mod_path(
+        &mut self,
+        mod_id: &str,
+        slot: SlotName,
+        command: &str,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project.upgrade() else {
+            return;
+        };
+        let fs = project.read(cx).fs().clone();
+        let path = agent_mods::resolve_mod_path(&agent_mods::mods_dir(), path);
+        let key = (mod_id.to_string(), slot);
+        let command = command.to_string();
+        let task = cx.spawn(async move |this, cx| {
+            let (events, _watcher) = fs.watch(&path, MOD_WATCH_LATENCY).await;
+            futures::pin_mut!(events);
+            while events.next().await.is_some() {
+                let updated = this.update(cx, |this, cx| {
+                    // A refresh that ran before keeps its input, such as the issue it shows.
+                    let input = this
+                        .mod_commands
+                        .last_runs
+                        .get(&key)
+                        .filter(|(last, _)| *last == command)
+                        .and_then(|(_, input)| input.clone());
+                    this.mod_commands
+                        .due_refreshes
+                        .insert(key.clone(), (command.clone(), input));
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        });
+        self.mod_commands.watch_tasks.push(task);
     }
 
     fn project_dir(&self, cx: &App) -> Option<PathBuf> {
@@ -1097,63 +1205,92 @@ impl ThreadView {
         let page = pages.swap_remove(selected_index.min(pages.len() - 1));
         let plain = page.content.plain;
         let view = self.slot_view(&page.mod_id, page.name, SlotName::Panel, page.content, cx);
+        let font_size = ModPanelLayout::font_size(cx);
+        let focus_handle = self.mod_panel_focus_handle.clone();
+        let panel = v_flex()
+            .id("mod-panel")
+            .relative()
+            .w(px(layout.width))
+            .flex_none()
+            .h_full()
+            // Zooming while the panel has focus sizes the panel alone, and the agent panel's
+            // zoom leaves it as it is.
+            .track_focus(&focus_handle)
+            .on_mouse_down(gpui::MouseButton::Left, {
+                let focus_handle = focus_handle.clone();
+                move |_, window, cx| {
+                    if !focus_handle.contains_focused(window, cx) {
+                        focus_handle.focus(window, cx);
+                    }
+                }
+            })
+            .on_action(cx.listener(|_, _: &IncreaseBufferFontSize, _, cx| {
+                ModPanelLayout::zoom(cx, Some(1.));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|_, _: &DecreaseBufferFontSize, _, cx| {
+                ModPanelLayout::zoom(cx, Some(-1.));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|_, _: &ResetBufferFontSize, _, cx| {
+                ModPanelLayout::zoom(cx, None);
+                cx.notify();
+            }))
+            .map(|this| {
+                if on_left {
+                    this.border_r_1()
+                } else {
+                    this.border_l_1()
+                }
+            })
+            .border_color(border)
+            .child(
+                div()
+                    .id("mod-panel-resize-handle")
+                    .absolute()
+                    .top_0()
+                    .map(|this| {
+                        if on_left {
+                            this.right(px(-RESIZE_HANDLE_WIDTH / 2.))
+                        } else {
+                            this.left(px(-RESIZE_HANDLE_WIDTH / 2.))
+                        }
+                    })
+                    .w(px(RESIZE_HANDLE_WIDTH))
+                    .h_full()
+                    .cursor_col_resize()
+                    .block_mouse_except_scroll()
+                    .on_click(cx.listener(|_, event: &gpui::ClickEvent, _, cx| {
+                        if event.click_count() >= 2 {
+                            ModPanelLayout::update(cx, |layout| {
+                                layout.width = DEFAULT_PANEL_WIDTH;
+                            });
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .on_drag(DraggedModPanel, |_, _, _, cx| cx.new(|_| DraggedModPanel)),
+            )
+            .child(header)
+            .child(
+                // The scrolling content is placed absolutely so that its height never counts
+                // toward the panel's: a long panel would otherwise grow the conversation past
+                // the window and push the composer's toolbar out of view.
+                div().flex_1().min_h_0().relative().child(
+                    div()
+                        .id("mod-panel-content")
+                        .absolute()
+                        .inset_0()
+                        .when(!plain, |this| this.p_2())
+                        .overflow_y_scroll()
+                        .child(view),
+                ),
+            );
         Some(
-            v_flex()
-                .id("mod-panel")
-                .relative()
-                .w(px(layout.width))
+            WithRemSize::new(font_size)
                 .flex_none()
                 .h_full()
-                .map(|this| {
-                    if on_left {
-                        this.border_r_1()
-                    } else {
-                        this.border_l_1()
-                    }
-                })
-                .border_color(border)
-                .child(
-                    div()
-                        .id("mod-panel-resize-handle")
-                        .absolute()
-                        .top_0()
-                        .map(|this| {
-                            if on_left {
-                                this.right(px(-RESIZE_HANDLE_WIDTH / 2.))
-                            } else {
-                                this.left(px(-RESIZE_HANDLE_WIDTH / 2.))
-                            }
-                        })
-                        .w(px(RESIZE_HANDLE_WIDTH))
-                        .h_full()
-                        .cursor_col_resize()
-                        .block_mouse_except_scroll()
-                        .on_click(cx.listener(|_, event: &gpui::ClickEvent, _, cx| {
-                            if event.click_count() >= 2 {
-                                ModPanelLayout::update(cx, |layout| {
-                                    layout.width = DEFAULT_PANEL_WIDTH;
-                                });
-                                cx.notify();
-                            }
-                            cx.stop_propagation();
-                        }))
-                        .on_drag(DraggedModPanel, |_, _, _, cx| cx.new(|_| DraggedModPanel)),
-                )
-                .child(header)
-                .child(
-                    // The scrolling content is placed absolutely so that its height never counts
-                    // toward the panel's: a long panel would otherwise grow the conversation past
-                    // the window and push the composer's toolbar out of view.
-                    div().flex_1().min_h_0().relative().child(
-                        div()
-                            .id("mod-panel-content")
-                            .absolute()
-                            .inset_0()
-                            .when(!plain, |this| this.p_2())
-                            .overflow_y_scroll()
-                            .child(view),
-                    ),
-                )
+                .child(panel)
                 .into_any_element(),
         )
     }

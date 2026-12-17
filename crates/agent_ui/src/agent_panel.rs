@@ -83,7 +83,9 @@ use language::LanguageRegistry;
 use language_model::LanguageModelRegistry;
 use notifications::status_toast::StatusToast;
 use project::{Project, ProjectPath, Worktree};
-use settings::{NotifyWhenAgentWaiting, Settings, SettingsStore, update_settings_file};
+use settings::{
+    NotifyWhenAgentWaiting, Settings, SettingsStore, update_settings_file_with_completion,
+};
 
 use search::{BufferSearchBar, buffer_search::Deploy as DeployBufferSearch};
 use terminal::Event as TerminalEvent;
@@ -1222,8 +1224,13 @@ impl BaseView {
     }
 }
 
+const FONT_SIZE_SAVE_DELAY: Duration = Duration::from_millis(500);
+
 pub struct AgentPanel {
     workspace: WeakEntity<Workspace>,
+    /// Saves the agent font size a moment after the last zoom step, so a series of steps writes
+    /// the settings file once.
+    font_size_save: Option<Task<()>>,
     /// Workspace id is used as a database key
     workspace_id: Option<WorkspaceId>,
     user_store: Entity<UserStore>,
@@ -1645,6 +1652,7 @@ impl AgentPanel {
         .detach();
 
         let panel = Self {
+            font_size_save: None,
             workspace_id,
             base_view,
             last_created_entry_kind: AgentPanelEntryKind::Thread,
@@ -3737,28 +3745,14 @@ impl AgentPanel {
         self.handle_font_size_action(action.persist, px(-1.0), cx);
     }
 
-    fn handle_font_size_action(&mut self, persist: bool, delta: Pixels, cx: &mut Context<Self>) {
+    /// Zooming the agent panel is saved to the settings file even without `persist`, so the
+    /// size survives a restart; only the panel's own font sizes change.
+    fn handle_font_size_action(&mut self, _persist: bool, delta: Pixels, cx: &mut Context<Self>) {
         match self.visible_font_size() {
             WhichFontSize::AgentFont => {
-                if persist {
-                    update_settings_file(self.fs.clone(), cx, move |settings, cx| {
-                        let agent_ui_font_size =
-                            ThemeSettings::get_global(cx).agent_ui_font_size(cx) + delta;
-                        let agent_buffer_font_size =
-                            ThemeSettings::get_global(cx).agent_buffer_font_size(cx) + delta;
-
-                        let _ = settings.theme.agent_ui_font_size.insert(
-                            f32::from(theme_settings::clamp_font_size(agent_ui_font_size)).into(),
-                        );
-                        let _ = settings.theme.agent_buffer_font_size.insert(
-                            f32::from(theme_settings::clamp_font_size(agent_buffer_font_size))
-                                .into(),
-                        );
-                    });
-                } else {
-                    theme_settings::adjust_agent_ui_font_size(cx, |size| size + delta);
-                    theme_settings::adjust_agent_buffer_font_size(cx, |size| size + delta);
-                }
+                theme_settings::adjust_agent_ui_font_size(cx, |size| size + delta);
+                theme_settings::adjust_agent_buffer_font_size(cx, |size| size + delta);
+                self.save_agent_font_size(false, cx);
             }
             WhichFontSize::None => {
                 // The agent panel does not own this font size (e.g. when a
@@ -3772,21 +3766,15 @@ impl AgentPanel {
 
     pub fn reset_font_size(
         &mut self,
-        action: &ResetBufferFontSize,
+        _: &ResetBufferFontSize,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match self.visible_font_size() {
             WhichFontSize::AgentFont => {
-                if action.persist {
-                    update_settings_file(self.fs.clone(), cx, move |settings, _| {
-                        settings.theme.agent_ui_font_size = None;
-                        settings.theme.agent_buffer_font_size = None;
-                    });
-                } else {
-                    theme_settings::reset_agent_ui_font_size(cx);
-                    theme_settings::reset_agent_buffer_font_size(cx);
-                }
+                theme_settings::reset_agent_ui_font_size(cx);
+                theme_settings::reset_agent_buffer_font_size(cx);
+                self.save_agent_font_size(true, cx);
             }
             WhichFontSize::None => {
                 // Let the workspace handler reset the global buffer font size
@@ -3794,6 +3782,54 @@ impl AgentPanel {
                 cx.propagate();
             }
         }
+    }
+
+    /// Writes the agent panel's current font sizes to the settings file, or removes them when
+    /// `reset`. The settings file reloading then clears the in-memory adjustment, which by then
+    /// matches the saved size.
+    fn save_agent_font_size(&mut self, reset: bool, cx: &mut Context<Self>) {
+        let fs = self.fs.clone();
+        self.font_size_save = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(FONT_SIZE_SAVE_DELAY).await;
+            let (sizes, written) = cx.update(|cx| {
+                let theme_settings = ThemeSettings::get_global(cx);
+                let sizes = (!reset).then(|| {
+                    (
+                        theme_settings.agent_ui_font_size(cx),
+                        theme_settings.agent_buffer_font_size(cx),
+                    )
+                });
+                let written = update_settings_file_with_completion(fs, cx, move |settings, _| {
+                    let (ui_size, buffer_size) = match sizes {
+                        Some((ui_size, buffer_size)) => (
+                            Some(f32::from(ui_size).into()),
+                            Some(f32::from(buffer_size).into()),
+                        ),
+                        None => (None, None),
+                    };
+                    settings.theme.agent_ui_font_size = ui_size;
+                    settings.theme.agent_buffer_font_size = buffer_size;
+                });
+                (sizes, written)
+            });
+            if !matches!(written.await, Ok(Ok(()))) {
+                log::error!("failed to save the agent panel's font size");
+                return;
+            }
+            // Theme settings drop the in-memory adjustment when the saved size changes, but only
+            // once the settings file reloads, so drop it here too when the store already has it.
+            cx.update(|cx| {
+                let theme_settings = ThemeSettings::get_global(cx);
+                let saved = (
+                    theme_settings.agent_ui_font_size_settings(),
+                    theme_settings.agent_buffer_font_size_settings(),
+                );
+                if saved == (sizes.map(|sizes| sizes.0), sizes.map(|sizes| sizes.1)) {
+                    theme_settings::reset_agent_ui_font_size(cx);
+                    theme_settings::reset_agent_buffer_font_size(cx);
+                }
+            });
+        }));
     }
 
     pub fn reset_agent_zoom(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -14469,6 +14505,67 @@ mod tests {
                 "the prompt reached the run's conversation"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_agent_zoom_is_saved_and_leaves_the_mod_panel_alone(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let connection = StubAgentConnection::new();
+        let _stub_connection = crate::test_support::set_stub_agent_connection(connection);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.selected_agent = Agent::Stub;
+            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
+        });
+        cx.run_until_parked();
+
+        let sizes = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                (
+                    ThemeSettings::get_global(cx).agent_ui_font_size(cx),
+                    crate::conversation_view::mod_slots::ModPanelLayout::font_size(cx),
+                )
+            })
+        };
+        let (agent_before, mod_panel_before) = sizes(&mut cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.increase_font_size(&IncreaseBufferFontSize { persist: false }, window, cx);
+            panel.increase_font_size(&IncreaseBufferFontSize { persist: false }, window, cx);
+        });
+        let (agent_zoomed, mod_panel_after_agent_zoom) = sizes(&mut cx);
+        assert_eq!(agent_zoomed, agent_before + px(2.));
+        assert_eq!(
+            mod_panel_after_agent_zoom, mod_panel_before,
+            "the agent zoom doesn't size the mod panel"
+        );
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let fs = cx.update(|_, cx| <dyn fs::Fs>::global(cx));
+        let saved = fs
+            .load(paths::settings_file())
+            .await
+            .expect("the settings file is written");
+        assert!(
+            saved.contains("agent_ui_font_size"),
+            "the zoom is saved: {saved}"
+        );
+
+        assert_eq!(
+            sizes(&mut cx).0,
+            agent_zoomed,
+            "the saved size replaces the in-memory zoom without changing the size"
+        );
+
+        // Writing the test's settings file can change the UI font size the mod panel starts
+        // from, so measure it again before zooming it.
+        let (agent_saved, mod_panel_unzoomed) = sizes(&mut cx);
+        cx.update(|_, cx| crate::conversation_view::mod_slots::ModPanelLayout::zoom(cx, Some(3.)));
+        let (agent_after_mod_zoom, mod_panel_zoomed) = sizes(&mut cx);
+        assert_eq!(mod_panel_zoomed, mod_panel_unzoomed + px(3.));
+        assert_eq!(
+            agent_after_mod_zoom, agent_saved,
+            "the mod panel zoom doesn't size the agent panel"
+        );
     }
 
     #[gpui::test]

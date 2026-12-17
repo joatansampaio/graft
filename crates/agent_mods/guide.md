@@ -16,8 +16,9 @@ Both slots are containers: what goes in them, and how it's laid out, is up to yo
   side and collapse it, and when several mods use it they pick one from its header. Use it for
   anything bigger: boards, lists of work, dashboards, cards that track work in progress.
 
-A mod may only use the slots its manifest lists. The installed mods and their instructions are in
-the server instructions; follow each mod's instructions.
+A mod may only use the slots its manifest lists. The server instructions list the installed mods
+with the first paragraph of each one's instructions; call `mod_instructions` for a mod's full
+instructions before you act for it, and follow them.
 
 ## Tools
 
@@ -642,6 +643,8 @@ When the user asks for a mod, call `save_mod` with a manifest:
   them), exactly which components to show with which tones, ids and actions, when to update
   (and whether to hand cards to subagents), and when to clear. Look up real names before you
   write them (for example, fetch the database schema first) so future agents don't guess.
+  Start with one short paragraph that says when to use the mod (its triggers and scope): agents
+  see only that paragraph until they call `mod_instructions`.
 
 ### Scope: shared by the project
 
@@ -745,6 +748,11 @@ them directly; you aren't involved.
 - `refresh_seconds`: runs the command again that many seconds (15 to 86400) after each run,
   with the same input, while the conversation is on screen. Use it for data that changes on its
   own, such as a list of reviews.
+- `watch`: files or folders (relative to the mods folder, or `~/`) whose changes run the command
+  again with the input of its last run, while the conversation is on screen. Point it at the
+  folder where the mod's scripts keep state, so the slot redraws itself a moment after a script
+  changes it, and you never resend the slot yourself. The command must not write to what it
+  watches.
 - `running_label`: shown at the top of the slot while it runs. `timeout_seconds`: 1 to 600,
   default 60.
 - `startup.command`: runs every time a conversation opens, so the slot shows live data without
@@ -763,6 +771,9 @@ JSON) as environment variables. The command prints nothing, or one JSON object:
 - `message`: a short note shown at the top of the slot.
 - `url`: opened in the browser. `prompt`: sent to you as the user's next message, for work only
   you can do.
+- Display text (titles, subtitles, labels, details, text and bodies) that is longer than its
+  limit is cut with an ellipsis instead of failing the output; ids, prompts and URLs still must
+  fit.
 - `refresh_seconds`: runs the slot's refreshing command again after that many seconds (15 to
   86400) instead of its own `refresh_seconds`, for the next run only. Print it from a refresh
   while something settles, such as a commit and push in progress, to watch it closely, and leave

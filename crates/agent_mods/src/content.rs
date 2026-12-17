@@ -1703,6 +1703,83 @@ pub fn validate_command_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Cuts display text that is longer than its limit, with an ellipsis, in raw slot content or card
+/// changes, before they're parsed and checked. One long title or Notion summary would otherwise
+/// make Graft refuse the whole slot. Ids, prompts, URLs and values that buttons send stay as they
+/// are, so a long one still fails the check instead of silently changing meaning.
+pub fn fit_text_limits(value: &mut serde_json::Value) {
+    fit_node(value, None);
+}
+
+fn fit_node(value: &mut serde_json::Value, parent_key: Option<&str>) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                fit_node(item, parent_key);
+            }
+        }
+        serde_json::Value::Object(object) => {
+            let own_type = object
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let item_type = own_type.as_deref().or(match parent_key {
+                Some("fields") => Some("field"),
+                _ => None,
+            });
+            for (key, child) in object.iter_mut() {
+                match child {
+                    serde_json::Value::String(text) => {
+                        if let Some(limit) = display_text_limit(item_type, key) {
+                            cut_text(text, limit);
+                        }
+                    }
+                    // Table rows are arrays of cell text.
+                    serde_json::Value::Array(rows)
+                        if item_type == Some("table") && key == "rows" =>
+                    {
+                        for cell in rows.iter_mut().flat_map(|row| match row {
+                            serde_json::Value::Array(cells) => cells.iter_mut().collect::<Vec<_>>(),
+                            _ => Vec::new(),
+                        }) {
+                            if let serde_json::Value::String(text) = cell {
+                                cut_text(text, MAX_LABEL_CHARS);
+                            }
+                        }
+                    }
+                    _ => fit_node(child, Some(key.as_str())),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn display_text_limit(item_type: Option<&str>, key: &str) -> Option<usize> {
+    match key {
+        "title" | "subtitle" | "label" | "detail" | "badge" | "tooltip" | "empty_text"
+        | "attention" | "group" | "placeholder" | "confirm" => Some(MAX_LABEL_CHARS),
+        "body" | "confirm_detail" => Some(MAX_TEXT_CHARS),
+        "text" => Some(if item_type == Some("heading") {
+            MAX_LABEL_CHARS
+        } else {
+            MAX_TEXT_CHARS
+        }),
+        "value" => match item_type {
+            Some("stat") => Some(MAX_LABEL_CHARS),
+            Some("field") => Some(MAX_TEXT_CHARS),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn cut_text(text: &mut String, max_chars: usize) {
+    if text.chars().count() > max_chars {
+        *text = util::truncate_and_trailoff(text, max_chars.saturating_sub(1));
+    }
+}
+
 fn text_limit(what: &str, text: &str, max_chars: usize) -> Result<()> {
     let chars = text.chars().count();
     ensure!(
