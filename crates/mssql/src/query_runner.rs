@@ -25,6 +25,7 @@ pub const MAX_ROWS_PER_RESULT_SET: usize = 100_000;
 pub enum Credential {
     SqlLogin { user: String, password: String },
     AccessToken(String),
+    ConnectionString(String),
 }
 
 #[derive(Clone)]
@@ -46,6 +47,7 @@ impl ConnectionParameters {
                 password: secret,
             },
             Authentication::EntraId { .. } => Credential::AccessToken(secret),
+            Authentication::ConnectionString => Credential::ConnectionString(secret),
         };
         Self {
             server: profile.server.clone(),
@@ -58,6 +60,13 @@ impl ConnectionParameters {
     }
 
     fn to_config(&self) -> Result<Config> {
+        // A connection string carries its own server, database, login and encryption settings.
+        if let Credential::ConnectionString(connection_string) = &self.credential {
+            let mut config = Config::from_ado_string(connection_string)
+                .map_err(|error| anyhow!("the connection string isn't valid: {error}"))?;
+            config.application_name("Graft");
+            return Ok(config);
+        }
         let address = parse_server(&self.server)?;
         let mut config = Config::new();
         config.host(&address.host);
@@ -79,6 +88,9 @@ impl ConnectionParameters {
         config.authentication(match &self.credential {
             Credential::SqlLogin { user, password } => AuthMethod::sql_server(user, password),
             Credential::AccessToken(token) => AuthMethod::aad_token(token),
+            Credential::ConnectionString(_) => {
+                return Err(anyhow!("a connection string has its own login"));
+            }
         });
         config.encryption(if self.encrypt {
             EncryptionLevel::Required
@@ -90,6 +102,13 @@ impl ConnectionParameters {
         }
         Ok(config)
     }
+}
+
+/// Checks a connection string before it's saved, so a typo shows in the dialog.
+pub fn validate_connection_string(connection_string: &str) -> Result<()> {
+    Config::from_ado_string(connection_string)
+        .map(|_| ())
+        .map_err(|error| anyhow!("The connection string isn't valid: {error}"))
 }
 
 #[derive(Debug, PartialEq)]
@@ -431,6 +450,26 @@ fn formatted<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_connection_strings_set_the_whole_connection() {
+        let connection_string = "Server=tcp:db.local,1444;Database=Tmly;User Id=sa;Password=x;TrustServerCertificate=True";
+        assert!(validate_connection_string(connection_string).is_ok());
+        let parameters = ConnectionParameters {
+            server: "ignored".into(),
+            port: Some(1),
+            database: None,
+            credential: Credential::ConnectionString(connection_string.into()),
+            encrypt: true,
+            trust_server_certificate: false,
+        };
+        let config = parameters.to_config().expect("a valid connection string");
+        assert_eq!(
+            config.get_addr(),
+            "db.local:1444",
+            "the string's server wins"
+        );
+    }
 
     #[test]
     fn test_parse_server() {

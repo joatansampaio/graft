@@ -47,6 +47,11 @@ pub enum Authentication {
         #[serde(default)]
         tenant: Option<String>,
     },
+    /// An ADO.NET connection string, such as `Server=localhost,1433;Database=Tmly;User Id=sa;
+    /// Password=…;TrustServerCertificate=True`. It holds the password, so it's kept like one: in
+    /// the system keychain, or asked for each session. `server` and `database` only show where
+    /// it points.
+    ConnectionString,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -75,6 +80,32 @@ pub struct ConnectionProfile {
 
 fn default_encrypt() -> bool {
     true
+}
+
+/// Where a connection string points, for showing it: its server and database, under any of the
+/// key names SQL Server accepts.
+pub fn connection_string_target(connection_string: &str) -> (Option<String>, Option<String>) {
+    let mut server = None;
+    let mut database = None;
+    for part in connection_string.split(';') {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        let value = value
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'' || c == '{' || c == '}');
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim().to_ascii_lowercase().as_str() {
+            "server" | "data source" | "address" | "addr" | "network address" => {
+                server = Some(value.to_string())
+            }
+            "database" | "initial catalog" => database = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    (server, database)
 }
 
 impl ConnectionProfile {
@@ -608,6 +639,21 @@ mod tests {
                 anyhow::Ok(())
             })
             .expect("moves behave");
+    }
+
+    #[test]
+    fn test_connection_string_target() {
+        assert_eq!(
+            connection_string_target(
+                "Data Source=localhost,1433; Initial Catalog=Tmly ;User Id=sa;Password=a=b"
+            ),
+            (Some("localhost,1433".into()), Some("Tmly".into()))
+        );
+        assert_eq!(
+            connection_string_target("server='.\\SQLEXPRESS';Database=\"Main\""),
+            (Some(".\\SQLEXPRESS".into()), Some("Main".into()))
+        );
+        assert_eq!(connection_string_target("User Id=sa"), (None, None));
     }
 
     #[gpui::test]

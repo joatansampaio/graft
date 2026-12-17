@@ -265,11 +265,13 @@ fn connect_editor(
             let token = entra_auth::access_token(tenant.as_deref(), Some(&profile.user), cx);
             cx.background_spawn(async move { token.await.map(Some) })
         }
-        Authentication::SqlLogin => match manager.read(cx).session_passwords.get(&connection_id) {
-            Some(password) => Task::ready(Ok(Some(password.clone()))),
-            None if profile.save_password => connection_store::read_password(connection_id, cx),
-            None => Task::ready(Ok(None)),
-        },
+        Authentication::SqlLogin | Authentication::ConnectionString => {
+            match manager.read(cx).session_passwords.get(&connection_id) {
+                Some(password) => Task::ready(Ok(Some(password.clone()))),
+                None if profile.save_password => connection_store::read_password(connection_id, cx),
+                None => Task::ready(Ok(None)),
+            }
+        }
     };
 
     window
@@ -280,7 +282,7 @@ fn connect_editor(
                     workspace
                         .update_in(cx, |workspace, window, cx| {
                             let workspace_handle = workspace.weak_handle();
-                            let title = format!("Password for {}", profile.name);
+                            let title = secret_prompt_title(&profile);
                             workspace.toggle_modal(window, cx, move |window, cx| {
                                 PasswordPrompt::new(
                                     title,
@@ -511,7 +513,7 @@ fn execute(
                 let token = entra_auth::access_token(tenant.as_deref(), Some(&profile.user), cx);
                 cx.background_spawn(async move { token.await.map(Some) })
             }
-            Authentication::SqlLogin => {
+            Authentication::SqlLogin | Authentication::ConnectionString => {
                 match manager.read(cx).session_passwords.get(&connection_id) {
                     Some(password) => Task::ready(Ok(Some(password.clone()))),
                     None if profile.save_password => {
@@ -619,6 +621,15 @@ fn execute(
     });
 }
 
+/// What the prompt for a connection's secret asks for: its password, or its connection string,
+/// which holds the password.
+fn secret_prompt_title(profile: &ConnectionProfile) -> String {
+    match profile.authentication {
+        Authentication::ConnectionString => format!("Connection string for {}", profile.name),
+        _ => format!("Password for {}", profile.name),
+    }
+}
+
 fn prompt_for_password(
     workspace: &Entity<Workspace>,
     editor: Entity<Editor>,
@@ -627,7 +638,7 @@ fn prompt_for_password(
     cx: &mut gpui::AsyncWindowContext,
 ) {
     let connection_id = profile.id;
-    let title = format!("Password for {}", profile.name);
+    let title = secret_prompt_title(&profile);
     workspace
         .update_in(cx, |workspace, window, cx| {
             workspace.toggle_modal(window, cx, move |window, cx| {

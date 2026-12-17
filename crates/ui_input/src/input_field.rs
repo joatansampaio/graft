@@ -89,6 +89,13 @@ impl InputField {
         self
     }
 
+    /// The narrowest the field gets; 192px by default. Set it lower for a field in a narrow
+    /// column, such as a port number, so it doesn't spill out of its column.
+    pub fn min_width(mut self, width: impl Into<Length>) -> Self {
+        self.min_width = width.into();
+        self
+    }
+
     pub fn tab_index(mut self, index: isize) -> Self {
         self.tab_index = Some(index);
         self

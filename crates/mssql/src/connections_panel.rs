@@ -22,6 +22,9 @@ use crate::{
 };
 
 const PANEL_KEY: &str = "MssqlConnectionsPanel";
+/// Which folders are open is kept across restarts, so the tree looks the way the user left it.
+const EXPANDED_FOLDERS_NAMESPACE: &str = "mssql_connections_panel";
+const EXPANDED_FOLDERS_KEY: &str = "expanded_folders";
 
 pub struct ConnectionsPanel {
     workspace: WeakEntity<Workspace>,
@@ -33,6 +36,17 @@ pub struct ConnectionsPanel {
     context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     error: Option<SharedString>,
     _store_subscription: Subscription,
+}
+
+fn read_expanded_folders(cx: &App) -> HashSet<FolderId> {
+    db::kvp::KeyValueStore::global(cx)
+        .scoped(EXPANDED_FOLDERS_NAMESPACE)
+        .read(EXPANDED_FOLDERS_KEY)
+        .log_err()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<FolderId>>(&raw).log_err())
+        .map(|ids| ids.into_iter().collect())
+        .unwrap_or_default()
 }
 
 #[derive(Clone)]
@@ -100,7 +114,7 @@ impl ConnectionsPanel {
             store,
             focus_handle: cx.focus_handle(),
             position: DockPosition::Left,
-            expanded_folders: HashSet::default(),
+            expanded_folders: read_expanded_folders(cx),
             selected: None,
             context_menu: None,
             error: None,
@@ -149,7 +163,29 @@ impl ConnectionsPanel {
         if !self.expanded_folders.remove(&id) {
             self.expanded_folders.insert(id);
         }
+        self.save_expanded_folders(cx);
         cx.notify();
+    }
+
+    fn expand_folder(&mut self, id: FolderId, cx: &mut Context<Self>) {
+        if self.expanded_folders.insert(id) {
+            self.save_expanded_folders(cx);
+        }
+    }
+
+    fn save_expanded_folders(&self, cx: &mut Context<Self>) {
+        let mut ids = self.expanded_folders.iter().copied().collect::<Vec<_>>();
+        ids.sort();
+        let Some(payload) = serde_json::to_string(&ids).log_err() else {
+            return;
+        };
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        cx.background_spawn(async move {
+            kvp.scoped(EXPANDED_FOLDERS_NAMESPACE)
+                .write(EXPANDED_FOLDERS_KEY.to_string(), payload)
+                .await
+        })
+        .detach_and_log_err(cx);
     }
 
     fn move_entry(&mut self, entry: TreeEntry, target: Option<FolderId>, cx: &mut Context<Self>) {
@@ -159,7 +195,7 @@ impl ConnectionsPanel {
         if result.is_ok()
             && let Some(target) = target
         {
-            self.expanded_folders.insert(target);
+            self.expand_folder(target, cx);
         }
         self.show_result(result, cx);
     }
@@ -205,7 +241,7 @@ impl ConnectionsPanel {
         cx: &mut Context<Self>,
     ) {
         if let Some(parent) = parent {
-            self.expanded_folders.insert(parent);
+            self.expand_folder(parent, cx);
         }
         self.with_workspace(window, cx, |workspace, window, cx| {
             open_new_folder_modal(workspace, parent, window, cx);
@@ -837,6 +873,13 @@ enum ModalStatus {
     Error(SharedString),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignIn {
+    SqlLogin,
+    EntraId,
+    ConnectionString,
+}
+
 struct ConnectionModal {
     existing: Option<ConnectionProfile>,
     folder: Option<FolderId>,
@@ -847,7 +890,8 @@ struct ConnectionModal {
     user: Entity<InputField>,
     password: Entity<InputField>,
     tenant: Entity<InputField>,
-    entra_id: bool,
+    connection_string: Entity<InputField>,
+    sign_in: SignIn,
     save_password: bool,
     encrypt: bool,
     trust_server_certificate: bool,
@@ -869,12 +913,16 @@ impl ConnectionModal {
             tab_index += 1;
             let index = tab_index;
             let input = cx.new(|cx| {
-                InputField::new(window, cx, placeholder)
+                let input = InputField::new(window, cx, placeholder)
                     .label(label.to_string())
                     .label_size(LabelSize::Small)
                     .tab_stop(true)
                     .tab_index(index)
-                    .masked(masked)
+                    // The dialog sizes each column itself, so a narrow one such as the port's
+                    // mustn't be pushed wider than its column.
+                    .min_width(px(0.));
+                // Only a secret gets the show/hide button that `masked` adds.
+                if masked { input.masked(true) } else { input }
             });
             if !value.is_empty() {
                 input.update(cx, |input, cx| input.set_text(value, window, cx));
@@ -932,9 +980,19 @@ impl ConnectionModal {
             false,
         );
 
-        let entra_id = profile.is_some_and(|profile| {
-            matches!(profile.authentication, Authentication::EntraId { .. })
-        });
+        let sign_in = match profile.map(|profile| &profile.authentication) {
+            Some(Authentication::EntraId { .. }) => SignIn::EntraId,
+            Some(Authentication::ConnectionString) => SignIn::ConnectionString,
+            _ => SignIn::SqlLogin,
+        };
+        let connection_string_placeholder = if profile.is_some_and(|profile| {
+            profile.save_password && profile.authentication == Authentication::ConnectionString
+        }) {
+            "Leave empty to keep the saved connection string"
+        } else {
+            "Server=localhost,1433;Database=…;User Id=sa;Password=…;TrustServerCertificate=True"
+        };
+        let connection_string = field("Connection string", connection_string_placeholder, "", true);
         Self {
             save_password: profile.is_none_or(|profile| profile.save_password),
             encrypt: profile.is_none_or(|profile| profile.encrypt),
@@ -949,7 +1007,8 @@ impl ConnectionModal {
             user,
             password,
             tenant,
-            entra_id,
+            connection_string,
+            sign_in,
             status: ModalStatus::Idle,
             task: None,
         }
@@ -957,11 +1016,48 @@ impl ConnectionModal {
 
     fn profile_from_fields(&self, cx: &App) -> Result<ConnectionProfile> {
         let text = |input: &Entity<InputField>| input.read(cx).text(cx).trim().to_string();
+        let id = self
+            .existing
+            .as_ref()
+            .map_or_else(ConnectionId::new, |existing| existing.id);
+        if self.sign_in == SignIn::ConnectionString {
+            let connection_string = text(&self.connection_string);
+            let kept = self.existing.as_ref().filter(|existing| {
+                existing.save_password
+                    && existing.authentication == Authentication::ConnectionString
+            });
+            let (server, database) = if connection_string.is_empty() {
+                let existing = kept.context("Enter a connection string.")?;
+                (existing.server.clone(), existing.database.clone())
+            } else {
+                crate::query_runner::validate_connection_string(&connection_string)?;
+                let (server, database) =
+                    connection_store::connection_string_target(&connection_string);
+                (server.unwrap_or_else(|| "localhost".into()), database)
+            };
+            let name = Some(text(&self.name))
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| server.clone());
+            return Ok(ConnectionProfile {
+                id,
+                name,
+                folder: self.folder,
+                server,
+                port: None,
+                database,
+                authentication: Authentication::ConnectionString,
+                user: String::new(),
+                save_password: self.save_password,
+                encrypt: self.encrypt,
+                trust_server_certificate: self.trust_server_certificate,
+            });
+        }
+        let entra_id = self.sign_in == SignIn::EntraId;
         let server = text(&self.server);
         anyhow::ensure!(!server.is_empty(), "Enter a server.");
         let user = text(&self.user);
-        anyhow::ensure!(self.entra_id || !user.is_empty(), "Enter a user.");
-        let authentication = if self.entra_id {
+        anyhow::ensure!(entra_id || !user.is_empty(), "Enter a user.");
+        let authentication = if entra_id {
             Authentication::EntraId {
                 tenant: Some(text(&self.tenant)).filter(|tenant| !tenant.is_empty()),
             }
@@ -984,10 +1080,7 @@ impl ConnectionModal {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| server.clone());
         Ok(ConnectionProfile {
-            id: self
-                .existing
-                .as_ref()
-                .map_or_else(ConnectionId::new, |existing| existing.id),
+            id,
             name,
             folder: self.folder,
             server,
@@ -995,10 +1088,18 @@ impl ConnectionModal {
             database,
             authentication,
             user,
-            save_password: self.save_password && !self.entra_id,
+            save_password: self.save_password && !entra_id,
             encrypt: self.encrypt,
             trust_server_certificate: self.trust_server_certificate,
         })
+    }
+
+    /// What the user typed as the secret: the connection string, or the password.
+    fn typed_secret(&self, cx: &App) -> String {
+        match self.sign_in {
+            SignIn::ConnectionString => self.connection_string.read(cx).text(cx).trim().to_string(),
+            _ => self.password.read(cx).text(cx),
+        }
     }
 
     /// The access token for Entra ID; otherwise the typed password, or the saved one when the
@@ -1007,7 +1108,7 @@ impl ConnectionModal {
         if let Authentication::EntraId { tenant } = &profile.authentication {
             return entra_auth::access_token(tenant.as_deref(), Some(&profile.user), cx);
         }
-        let typed = self.password.read(cx).text(cx);
+        let typed = self.typed_secret(cx);
         match &self.existing {
             Some(existing) if typed.is_empty() && existing.save_password => {
                 let task = connection_store::read_password(existing.id, cx);
@@ -1027,7 +1128,7 @@ impl ConnectionModal {
             }
         };
         let password = self.resolve_secret(&profile, cx);
-        self.status = ModalStatus::Busy(if self.entra_id {
+        self.status = ModalStatus::Busy(if self.sign_in == SignIn::EntraId {
             "Signing in with Microsoft in your browser…".into()
         } else {
             "Connecting…".into()
@@ -1060,7 +1161,7 @@ impl ConnectionModal {
                 return;
             }
         };
-        let typed_password = self.password.read(cx).text(cx);
+        let typed_password = self.typed_secret(cx);
         let had_saved_password = self
             .existing
             .as_ref()
@@ -1184,48 +1285,60 @@ impl Render for ConnectionModal {
             )
             .child(self.name.clone())
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(div().flex_1().child(self.server.clone()))
-                    .child(div().w_20().child(self.port.clone())),
-            )
-            .child(self.database.clone())
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        Button::new("auth-sql-login", "SQL Login")
+                h_flex().gap_1().children(
+                    [
+                        ("auth-sql-login", "SQL Login", SignIn::SqlLogin),
+                        ("auth-entra-id", "Microsoft Entra ID (MFA)", SignIn::EntraId),
+                        (
+                            "auth-connection-string",
+                            "Connection String",
+                            SignIn::ConnectionString,
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(id, label, sign_in)| {
+                        Button::new(id, label)
                             .label_size(LabelSize::Small)
-                            .toggle_state(!self.entra_id)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.entra_id = false;
+                            .toggle_state(self.sign_in == sign_in)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.sign_in = sign_in;
                                 cx.notify();
-                            })),
+                            }))
+                    }),
+                ),
+            )
+            .when(self.sign_in == SignIn::ConnectionString, |this| {
+                this.child(self.connection_string.clone()).child(
+                    Label::new(
+                        "The connection string sets the server, database, login and encryption.",
                     )
-                    .child(
-                        Button::new("auth-entra-id", "Microsoft Entra ID (MFA)")
-                            .label_size(LabelSize::Small)
-                            .toggle_state(self.entra_id)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.entra_id = true;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .when(!self.entra_id, |this| {
-                this.child(
-                    h_flex()
-                        .gap_2()
-                        .child(div().flex_1().child(self.user.clone()))
-                        .child(div().flex_1().child(self.password.clone())),
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
                 )
             })
-            .when(self.entra_id, |this| {
+            .when(self.sign_in != SignIn::ConnectionString, |this| {
                 this.child(
                     h_flex()
                         .gap_2()
-                        .child(div().flex_1().child(self.user.clone()))
-                        .child(div().flex_1().child(self.tenant.clone())),
+                        .child(div().flex_1().min_w_0().child(self.server.clone()))
+                        .child(div().w_20().flex_none().child(self.port.clone())),
+                )
+                .child(self.database.clone())
+            })
+            .when(self.sign_in == SignIn::SqlLogin, |this| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(self.user.clone()))
+                        .child(div().flex_1().min_w_0().child(self.password.clone())),
+                )
+            })
+            .when(self.sign_in == SignIn::EntraId, |this| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(self.user.clone()))
+                        .child(div().flex_1().min_w_0().child(self.tenant.clone())),
                 )
                 .child(
                     Label::new(
@@ -1239,37 +1352,43 @@ impl Render for ConnectionModal {
             .child(
                 v_flex()
                     .gap_1()
-                    .when(!self.entra_id, |this| {
+                    .when(self.sign_in != SignIn::EntraId, |this| {
                         this.child(
                             Checkbox::new("save-password", toggle_state(self.save_password))
-                                .label("Save password in the system keychain")
+                                .label(if self.sign_in == SignIn::ConnectionString {
+                                    "Save the connection string in the system keychain"
+                                } else {
+                                    "Save password in the system keychain"
+                                })
                                 .on_click(cx.listener(|this, state: &ToggleState, _, cx| {
                                     this.save_password = state.selected();
                                     cx.notify();
                                 })),
                         )
                     })
-                    .child(
-                        Checkbox::new("encrypt", toggle_state(self.encrypt))
-                            .label("Encrypt the connection")
-                            .on_click(cx.listener(|this, state: &ToggleState, _, cx| {
-                                this.encrypt = state.selected();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Checkbox::new(
-                            "trust-server-certificate",
-                            toggle_state(self.trust_server_certificate),
+                    .when(self.sign_in != SignIn::ConnectionString, |this| {
+                        this.child(
+                            Checkbox::new("encrypt", toggle_state(self.encrypt))
+                                .label("Encrypt the connection")
+                                .on_click(cx.listener(|this, state: &ToggleState, _, cx| {
+                                    this.encrypt = state.selected();
+                                    cx.notify();
+                                })),
                         )
-                        .label("Trust the server certificate")
-                        .on_click(cx.listener(
-                            |this, state: &ToggleState, _, cx| {
-                                this.trust_server_certificate = state.selected();
-                                cx.notify();
-                            },
-                        )),
-                    ),
+                        .child(
+                            Checkbox::new(
+                                "trust-server-certificate",
+                                toggle_state(self.trust_server_certificate),
+                            )
+                            .label("Trust the server certificate")
+                            .on_click(cx.listener(
+                                |this, state: &ToggleState, _, cx| {
+                                    this.trust_server_certificate = state.selected();
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    }),
             )
             .children(self.render_status())
             .child(
@@ -1398,6 +1517,83 @@ mod tests {
 
     /// Drives the panel, the modals, query editors and the results view with keystrokes, the
     /// way a user does.
+    #[gpui::test]
+    async fn test_open_folders_are_remembered(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        cx.run_until_parked();
+        let store = cx.update(|_, cx| ConnectionStore::global(cx));
+        let folder = store
+            .update(cx, |store, cx| store.add_folder("Tools".into(), None, cx))
+            .expect("folder is added");
+        let new_panel = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, _, cx| {
+                let workspace = workspace.weak_handle();
+                cx.new(|cx| ConnectionsPanel::new(workspace, cx))
+            })
+        };
+
+        let panel = new_panel(cx);
+        panel.update(cx, |panel, cx| panel.toggle_folder(folder, cx));
+        cx.run_until_parked();
+        let reopened = new_panel(cx);
+        assert!(
+            reopened.read_with(cx, |panel, _| panel.expanded_folders.contains(&folder)),
+            "a folder the user opened is open again next time"
+        );
+
+        reopened.update(cx, |panel, cx| panel.toggle_folder(folder, cx));
+        cx.run_until_parked();
+        assert!(!new_panel(cx).read_with(cx, |panel, _| panel.expanded_folders.contains(&folder)));
+    }
+
+    #[gpui::test]
+    async fn test_a_connection_can_use_a_connection_string(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (_multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        cx.run_until_parked();
+        let modal =
+            cx.update(|window, cx| cx.new(|cx| ConnectionModal::new(None, None, window, cx)));
+        modal.update_in(cx, |modal, window, cx| {
+            modal.sign_in = SignIn::ConnectionString;
+            modal.connection_string.update(cx, |input, cx| {
+                input.set_text(
+                    "Server=localhost,1433;Database=Tmly;User Id=sa;Password=x;TrustServerCertificate=True",
+                    window,
+                    cx,
+                )
+            });
+        });
+        let profile = modal
+            .read_with(cx, |modal, cx| modal.profile_from_fields(cx))
+            .expect("a valid connection string makes a profile");
+        assert_eq!(profile.authentication, Authentication::ConnectionString);
+        assert_eq!(profile.server, "localhost,1433");
+        assert_eq!(profile.database.as_deref(), Some("Tmly"));
+        assert_eq!(profile.name, "localhost,1433");
+        assert_eq!(
+            modal.read_with(cx, |modal, cx| modal.typed_secret(cx)),
+            "Server=localhost,1433;Database=Tmly;User Id=sa;Password=x;TrustServerCertificate=True"
+        );
+
+        modal.update_in(cx, |modal, window, cx| {
+            modal
+                .connection_string
+                .update(cx, |input, cx| input.set_text("", window, cx));
+        });
+        assert!(
+            modal
+                .read_with(cx, |modal, cx| modal.profile_from_fields(cx))
+                .is_err(),
+            "a new connection needs its connection string"
+        );
+    }
+
     #[gpui::test]
     async fn test_panel_modals_and_query_flow(cx: &mut TestAppContext) {
         init_test(cx);
