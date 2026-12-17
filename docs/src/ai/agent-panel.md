@@ -99,6 +99,10 @@ To change the size of the agent panel's text, use {#kb zed::IncreaseBufferFontSi
 
 When the agent reads, takes or names an image, the thread shows it. If the agent shows an image in its reply, the tool call that read the same image folds, so each image shows once; expand the tool call to see it there too. Click an image to open it in a dialog: scroll with Ctrl (Cmd on macOS) or press `+` and `-` to zoom, drag to move it, press `0` to fit it again, and use **Open in New Tab** to open it in Graft's image viewer.
 
+### Session Notes {#session-notes}
+
+To keep notes about one session, click the notepad button at the top of the panel. A small notes panel opens over the thread; drag its header to move it, and close it with its close button, Escape, or the notepad button. The notes save as you type and belong to that session only: switching to another session closes them, archiving the session keeps them, and deleting the session deletes them. The notepad button turns blue when a session has notes.
+
 ### Thread titles {#thread-titles}
 
 Thread titles are auto-generated based on the content of the conversation.

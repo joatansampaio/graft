@@ -20,6 +20,7 @@ mod model_search;
 mod model_selector;
 mod model_selector_popover;
 mod profile_selector;
+mod session_notes;
 mod system_notifications;
 pub mod terminal_thread_metadata_store;
 #[cfg(any(test, feature = "test-support"))]

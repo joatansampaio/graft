@@ -76,8 +76,8 @@ use fs::Fs;
 use futures::FutureExt as _;
 use gpui::{
     Action, Anchor, Animation, AnimationExt, AnyElement, App, AsyncWindowContext, ClipboardItem,
-    Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyContext, Pixels, Subscription,
-    Task, TaskExt, WeakEntity, prelude::*, pulsating_between,
+    DragMoveEvent, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyContext, Pixels,
+    Point, Subscription, Task, TaskExt, WeakEntity, prelude::*, pulsating_between,
 };
 use language::LanguageRegistry;
 use language_model::LanguageModelRegistry;
@@ -1231,6 +1231,12 @@ pub struct AgentPanel {
     /// Saves the agent font size a moment after the last zoom step, so a series of steps writes
     /// the settings file once.
     font_size_save: Option<Task<()>>,
+    /// The open notes of the active session, if any.
+    session_note: Option<(Entity<crate::session_notes::SessionNote>, Subscription)>,
+    /// Where the notes panel was last, so it opens there again.
+    session_note_offset: Point<Pixels>,
+    /// Whether each session has notes, for the toolbar button; read from the store once.
+    sessions_with_notes: std::cell::RefCell<HashMap<ThreadId, bool>>,
     /// Workspace id is used as a database key
     workspace_id: Option<WorkspaceId>,
     user_store: Entity<UserStore>,
@@ -1653,6 +1659,9 @@ impl AgentPanel {
 
         let panel = Self {
             font_size_save: None,
+            session_note: None,
+            session_note_offset: crate::session_notes::DEFAULT_NOTE_OFFSET,
+            sessions_with_notes: Default::default(),
             workspace_id,
             base_view,
             last_created_entry_kind: AgentPanelEntryKind::Thread,
@@ -3830,6 +3839,63 @@ impl AgentPanel {
                 }
             });
         }));
+    }
+
+    fn session_has_notes(&self, thread_id: ThreadId, cx: &App) -> bool {
+        *self
+            .sessions_with_notes
+            .borrow_mut()
+            .entry(thread_id)
+            .or_insert_with(|| crate::session_notes::read(thread_id, cx).is_some())
+    }
+
+    /// Opens the active session's notes, or closes them when they're open.
+    pub(crate) fn toggle_session_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_note.is_some() {
+            self.close_session_note(cx);
+            return;
+        }
+        let Some(thread_id) = self.active_thread_id(cx) else {
+            return;
+        };
+        let offset = self.session_note_offset;
+        let note =
+            cx.new(|cx| crate::session_notes::SessionNote::new(thread_id, offset, window, cx));
+        let subscription = cx.subscribe(&note, move |this, note, event, cx| match event {
+            crate::session_notes::SessionNoteEvent::Closed => {
+                if this
+                    .session_note
+                    .as_ref()
+                    .is_some_and(|(open, _)| *open == note)
+                {
+                    this.session_note_offset = note.read(cx).offset();
+                    this.session_note = None;
+                }
+                cx.notify();
+            }
+            crate::session_notes::SessionNoteEvent::Changed { has_text } => {
+                this.sessions_with_notes
+                    .borrow_mut()
+                    .insert(thread_id, *has_text);
+                cx.notify();
+            }
+        });
+        note.update(cx, |note, cx| note.focus(window, cx));
+        self.session_note = Some((note, subscription));
+        cx.notify();
+    }
+
+    fn close_session_note(&mut self, cx: &mut Context<Self>) {
+        if let Some((note, _)) = self.session_note.take() {
+            note.update(cx, |note, cx| note.save_now(cx));
+            self.session_note_offset = note.read(cx).offset();
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_note(&self) -> Option<Entity<crate::session_notes::SessionNote>> {
+        self.session_note.as_ref().map(|(note, _)| note.clone())
     }
 
     pub fn reset_agent_zoom(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -6373,6 +6439,26 @@ impl AgentPanel {
                         })
                 });
 
+            let notes_button = self.active_thread_id(cx).map(|thread_id| {
+                let open = self
+                    .session_note
+                    .as_ref()
+                    .is_some_and(|(note, _)| note.read(cx).thread_id() == thread_id);
+                let has_notes = self.session_has_notes(thread_id, cx);
+                IconButton::new("session-notes", IconName::Notepad)
+                    .icon_size(IconSize::Small)
+                    .toggle_state(open)
+                    .when(has_notes, |button| button.icon_color(Color::Accent))
+                    .tooltip(Tooltip::text(if has_notes {
+                        "Session Notes (this session has notes)"
+                    } else {
+                        "Session Notes"
+                    }))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_session_note(window, cx);
+                    }))
+            });
+
             let sandbox_status = self
                 .active_conversation_view()
                 .and_then(|conversation_view| conversation_view.read(cx).root_thread_view())
@@ -6403,6 +6489,7 @@ impl AgentPanel {
                         .flex_none()
                         .gap_1()
                         .children(sandbox_status)
+                        .children(notes_button)
                         .children(question_button)
                         .when(can_create_entries, |this| this.child(new_thread_menu))
                         .child(full_screen_button)
@@ -6769,6 +6856,14 @@ impl AgentPanel {
 
 impl Render for AgentPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Notes belong to one session, so switching sessions closes them.
+        if self
+            .session_note
+            .as_ref()
+            .is_some_and(|(note, _)| Some(note.read(cx).thread_id()) != self.active_thread_id(cx))
+        {
+            self.close_session_note(cx);
+        }
         // WARNING: Changes to this element hierarchy can have
         // non-obvious implications to the layout of children.
         //
@@ -6823,6 +6918,18 @@ impl Render for AgentPanel {
                     })
                 }
             }))
+            .on_drag_move(cx.listener(
+                |this, event: &DragMoveEvent<crate::session_notes::DraggedSessionNote>, _, cx| {
+                    let Some((note, _)) = this.session_note.as_ref() else {
+                        return;
+                    };
+                    let max = gpui::point(
+                        event.bounds.size.width - px(crate::session_notes::NOTE_WIDTH),
+                        event.bounds.size.height - px(crate::session_notes::NOTE_HEIGHT),
+                    );
+                    note.update(cx, |note, cx| note.drag_to(event.event.position, max, cx));
+                },
+            ))
             .child(self.render_toolbar(window, cx))
             .children(self.render_new_user_onboarding(window, cx))
             .map(|parent| match self.visible_surface() {
@@ -6862,7 +6969,18 @@ impl Render for AgentPanel {
                         .child(self.render_drag_target(cx))
                 }
             })
-            .children(self.render_trial_end_upsell(window, cx));
+            .children(self.render_trial_end_upsell(window, cx))
+            .when_some(self.session_note.as_ref(), |this, (note, _)| {
+                let offset = note.read(cx).offset();
+                this.child(
+                    div()
+                        .absolute()
+                        .top(offset.y)
+                        .right(offset.x)
+                        .occlude()
+                        .child(note.clone()),
+                )
+            });
 
         match self.visible_font_size() {
             WhichFontSize::AgentFont => {
@@ -14505,6 +14623,75 @@ mod tests {
                 "the prompt reached the run's conversation"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_session_notes_save_with_the_session_and_close_when_it_changes(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let connection = StubAgentConnection::new();
+        let _stub_connection = crate::test_support::set_stub_agent_connection(connection);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.selected_agent = Agent::Stub;
+            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
+        });
+        cx.run_until_parked();
+        crate::test_support::type_draft_prompt(&panel, "hi", &mut cx);
+        let thread_view = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).unwrap());
+        thread_view.update_in(&mut cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        let first_thread = panel
+            .read_with(&cx, |panel, cx| panel.active_thread_id(cx))
+            .expect("a session is open");
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_session_note(window, cx)
+        });
+        let note = panel
+            .read_with(&cx, |panel, _| panel.session_note())
+            .expect("the notes open");
+        cx.simulate_input("Ask Karen about #3");
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| crate::session_notes::read(first_thread, cx))
+                .as_deref(),
+            Some("Ask Karen about #3"),
+            "the note saves on its own"
+        );
+        assert_eq!(
+            note.read_with(&cx, |note, cx| note.text(cx)),
+            "Ask Karen about #3"
+        );
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_ne!(
+            panel.read_with(&cx, |panel, cx| panel.active_thread_id(cx)),
+            Some(first_thread)
+        );
+        assert!(
+            panel
+                .read_with(&cx, |panel, _| panel.session_note())
+                .is_none(),
+            "another session closes the notes"
+        );
+
+        cx.update(|_, cx| {
+            crate::thread_metadata_store::ThreadMetadataStore::global(cx)
+                .update(cx, |store, cx| store.delete(first_thread, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| crate::session_notes::read(first_thread, cx)),
+            None,
+            "deleting the session deletes its notes"
+        );
     }
 
     #[gpui::test]
