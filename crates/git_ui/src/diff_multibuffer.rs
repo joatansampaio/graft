@@ -58,6 +58,9 @@ pub struct DiffMultibuffer {
     focus_handle: FocusHandle,
     pending_scroll: Option<PathKey>,
     file_filter: Option<RepoPath>,
+    /// The file last picked in the Git panel, shown alone in single file mode.
+    selected_file: Option<RepoPath>,
+    single_file: bool,
     scroll_to_top_after_refresh: bool,
     review_comment_count: usize,
     empty_label: SharedString,
@@ -77,6 +80,7 @@ impl DiffMultibuffer {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
+        let this = cx.weak_entity();
         let multibuffer = cx.new(|cx| {
             let mut multibuffer = MultiBuffer::new(multibuffer_capability);
             multibuffer.set_all_diff_hunks_expanded(cx);
@@ -92,6 +96,11 @@ impl DiffMultibuffer {
                 cx,
             );
             configure_editor(&mut diff_display_editor, cx);
+            // Every diff view of this kind offers single file mode, next to its style buttons.
+            let this = this.clone();
+            diff_display_editor.set_extra_diff_style_control(move |_window, cx| {
+                render_single_file_toggle(this.clone(), cx)
+            });
             diff_display_editor.rhs_editor().update(cx, |editor, cx| {
                 editor.set_show_diff_review_button(true, cx);
             });
@@ -133,7 +142,16 @@ impl DiffMultibuffer {
         let mut was_tree_view = GitPanelSettings::get_global(cx).tree_view;
         let mut was_collapse_untracked_diff =
             GitPanelSettings::get_global(cx).collapse_untracked_diff;
+        let single_file = GitPanelSettings::get_global(cx).project_diff_single_file;
+        let mut was_single_file = single_file;
         cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
+            let settings = GitPanelSettings::get_global(cx);
+            // Only a change of the setting itself counts, so that an unrelated settings reload
+            // can't undo a toggle whose file write is still pending.
+            if settings.project_diff_single_file != was_single_file {
+                was_single_file = settings.project_diff_single_file;
+                this.set_single_file(was_single_file, window, cx);
+            }
             let settings = GitPanelSettings::get_global(cx);
             let sort_by = settings.sort_by;
             let group_by = settings.group_by;
@@ -172,6 +190,8 @@ impl DiffMultibuffer {
             buffer_subscriptions: Default::default(),
             pending_scroll: None,
             file_filter: None,
+            selected_file: None,
+            single_file,
             scroll_to_top_after_refresh: false,
             review_comment_count: 0,
             empty_label: empty_label.into(),
@@ -199,6 +219,68 @@ impl DiffMultibuffer {
         self.branch_diff.update(cx, |branch_diff, cx| {
             branch_diff.set_repo(repo, cx);
         });
+    }
+
+    pub(crate) fn is_single_file(&self) -> bool {
+        self.single_file
+    }
+
+    fn set_single_file(&mut self, single_file: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.single_file = single_file;
+        self.apply_single_file_filter(window, cx);
+        cx.notify();
+    }
+
+    fn apply_single_file_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let file_filter = if self.single_file {
+            self.selected_file.clone()
+        } else {
+            None
+        };
+        self.set_file_filter(file_filter, window, cx);
+    }
+
+    /// Turns single file mode on or off for every diff view, starting from the file under the
+    /// cursor, and saves the choice.
+    pub(crate) fn toggle_single_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let single_file = !self.single_file;
+        if single_file && let Some(file_at_cursor) = self.file_at_cursor(cx) {
+            self.selected_file = Some(file_at_cursor);
+        }
+        // The settings file is written in the background, so the mode is applied here rather
+        // than when the file is read back.
+        self.set_single_file(single_file, window, cx);
+        let Some(fs) = self
+            .workspace
+            .read_with(cx, |workspace, _| workspace.app_state().fs.clone())
+            .log_err()
+        else {
+            return;
+        };
+        settings::update_settings_file(fs, cx, move |settings, _| {
+            settings
+                .git_panel
+                .get_or_insert_default()
+                .project_diff_single_file = Some(single_file);
+        });
+    }
+
+    fn file_at_cursor(&self, cx: &App) -> Option<RepoPath> {
+        let project_path = self.active_project_path(cx)?;
+        self.repo(cx)?
+            .read(cx)
+            .project_path_to_repo_path(&project_path, cx)
+    }
+
+    /// With no file picked yet, as when the diff was opened by an action or restored, single
+    /// file mode starts from the file under the cursor once there is one.
+    fn pick_file_at_cursor_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.single_file && self.selected_file.is_none() {
+            self.selected_file = self.file_at_cursor(cx);
+            if self.selected_file.is_some() {
+                self.apply_single_file_filter(window, cx);
+            }
+        }
     }
 
     /// Limits the diff to one file, or shows every changed file when `None`.
@@ -250,6 +332,8 @@ impl DiffMultibuffer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.selected_file = Some(entry.repo_path.clone());
+        self.apply_single_file_filter(window, cx);
         let Some(git_repo) = self.branch_diff.read(cx).repo() else {
             return;
         };
@@ -773,6 +857,7 @@ impl DiffMultibuffer {
                     });
                 });
             }
+            this.pick_file_at_cursor_if_needed(window, cx);
             cx.notify();
         })?;
 
@@ -942,6 +1027,32 @@ impl Focusable for DiffMultibuffer {
             self.editor.focus_handle(cx)
         }
     }
+}
+
+fn render_single_file_toggle(diff: WeakEntity<DiffMultibuffer>, cx: &App) -> AnyElement {
+    let is_single_file = diff
+        .upgrade()
+        .is_some_and(|diff| diff.read(cx).is_single_file());
+    IconButton::new("diff-single-file", IconName::File)
+        .icon_size(IconSize::Small)
+        .toggle_state(is_single_file)
+        .tooltip(move |_, cx| {
+            ui::Tooltip::with_meta(
+                "Single File",
+                None,
+                if is_single_file {
+                    "Click to show every changed file"
+                } else {
+                    "Show only the file picked in the Git panel"
+                },
+                cx,
+            )
+        })
+        .on_click(move |_, window, cx| {
+            diff.update(cx, |diff, cx| diff.toggle_single_file(window, cx))
+                .log_err();
+        })
+        .into_any_element()
 }
 
 impl Render for DiffMultibuffer {

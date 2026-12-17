@@ -2,7 +2,6 @@ use crate::{
     branch_diff::BranchDiff,
     diff_multibuffer::DiffMultibuffer,
     git_panel::{GitPanel, GitPanelAddon, GitStatusEntry},
-    git_panel_settings::GitPanelSettings,
     staged_diff::StagedDiff,
     unstaged_diff::UnstagedDiff,
 };
@@ -12,9 +11,7 @@ use editor::{
     DefaultDiffHunkRenderer, Editor, EditorEvent, SplittableEditor,
     actions::{GoToHunk, GoToPreviousHunk, SendReviewToAgent},
 };
-use git::{
-    Commit, StageAll, StageAndNext, ToggleStaged, UnstageAll, UnstageAndNext, repository::RepoPath,
-};
+use git::{Commit, StageAll, StageAndNext, ToggleStaged, UnstageAll, UnstageAndNext};
 use gpui::{
     Action, App, AppContext as _, Entity, EventEmitter, FocusHandle, Focusable, Render,
     Subscription, Task, WeakEntity, actions,
@@ -30,11 +27,10 @@ use project::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
-use settings::{GitDiffBaseSetting, Settings as _, SettingsStore};
+use settings::GitDiffBaseSetting;
 use std::any::{Any, TypeId};
 use std::sync::Arc;
 use ui::{DiffStat, Divider, Tooltip, prelude::*};
-use util::ResultExt as _;
 use workspace::{
     ItemNavHistory, SerializableItem, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
     Workspace,
@@ -73,12 +69,8 @@ pub struct ProjectDiff {
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     diff: Entity<DiffMultibuffer>,
-    /// The file last picked in the Git panel, shown alone in single file mode.
-    selected_file: Option<RepoPath>,
-    single_file: bool,
     _diff_event_subscription: Subscription,
     _diff_observation: Subscription,
-    _settings_observation: Subscription,
 }
 
 impl ProjectDiff {
@@ -216,7 +208,6 @@ impl ProjectDiff {
         cx: &mut Context<Self>,
     ) -> Self {
         let workspace_handle = workspace.downgrade();
-        let project_diff = cx.weak_entity();
         let diff = cx.new(|cx| {
             DiffMultibuffer::new(
                 branch_diff,
@@ -230,9 +221,6 @@ impl ProjectDiff {
                             workspace: workspace_handle,
                         });
                     });
-                    editor.set_extra_diff_style_control(move |_window, cx| {
-                        render_single_file_toggle(project_diff.clone(), cx)
-                    });
                 },
                 project.clone(),
                 workspace.clone(),
@@ -245,92 +233,26 @@ impl ProjectDiff {
                 cx.emit(event.clone())
             }
         });
-        let diff_observation = cx.observe_in(&diff, window, |this, _, window, cx| {
-            // With no file picked yet, as when the diff was opened by an
-            // action or restored, single file mode starts from the file under
-            // the cursor once there is one.
-            if this.single_file && this.selected_file.is_none() {
-                this.selected_file = this.file_at_cursor(cx);
-                if this.selected_file.is_some() {
-                    this.apply_file_filter(window, cx);
-                }
-            }
-            cx.notify()
-        });
-        let single_file = GitPanelSettings::get_global(cx).project_diff_single_file;
-        let mut was_single_file_setting = single_file;
-        // Only a change of the setting itself counts, so that an unrelated
-        // settings reload can't undo a toggle whose file write is still pending.
-        let settings_observation =
-            cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
-                let single_file_setting = GitPanelSettings::get_global(cx).project_diff_single_file;
-                if single_file_setting != was_single_file_setting {
-                    was_single_file_setting = single_file_setting;
-                    this.set_single_file(single_file_setting, window, cx);
-                }
-            });
+        let diff_observation = cx.observe(&diff, |_, _, cx| cx.notify());
 
         Self {
             project,
             workspace: workspace.downgrade(),
             diff,
-            selected_file: None,
-            single_file,
             _diff_event_subscription: diff_event_subscription,
             _diff_observation: diff_observation,
-            _settings_observation: settings_observation,
         }
     }
 
-    fn set_single_file(&mut self, single_file: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.single_file = single_file;
-        self.apply_file_filter(window, cx);
-        cx.notify();
+    #[cfg(test)]
+    pub(crate) fn is_single_file(&self, cx: &App) -> bool {
+        self.diff.read(cx).is_single_file()
     }
 
-    fn apply_file_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let file_filter = if self.single_file {
-            self.selected_file.clone()
-        } else {
-            None
-        };
-        self.diff.update(cx, |diff, cx| {
-            diff.set_file_filter(file_filter, window, cx);
-        });
-    }
-
-    pub(crate) fn is_single_file(&self) -> bool {
-        self.single_file
-    }
-
+    #[cfg(test)]
     pub(crate) fn toggle_single_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let single_file = !self.single_file;
-        if single_file && let Some(file_at_cursor) = self.file_at_cursor(cx) {
-            self.selected_file = Some(file_at_cursor);
-        }
-        // The settings file is written in the background, so the mode is
-        // applied here rather than when the file is read back.
-        self.set_single_file(single_file, window, cx);
-        let Some(fs) = self
-            .workspace
-            .read_with(cx, |workspace, _| workspace.app_state().fs.clone())
-            .log_err()
-        else {
-            return;
-        };
-        settings::update_settings_file(fs, cx, move |settings, _| {
-            settings
-                .git_panel
-                .get_or_insert_default()
-                .project_diff_single_file = Some(single_file);
-        });
-    }
-
-    fn file_at_cursor(&self, cx: &App) -> Option<RepoPath> {
-        let project_path = self.diff.read(cx).active_project_path(cx)?;
-        self.repo(cx)?
-            .read(cx)
-            .project_path_to_repo_path(&project_path, cx)
+        self.diff
+            .update(cx, |diff, cx| diff.toggle_single_file(window, cx));
     }
 
     pub fn diff_base<'a>(&'a self, cx: &'a App) -> &'a DiffBase {
@@ -352,8 +274,6 @@ impl ProjectDiff {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.selected_file = Some(entry.repo_path.clone());
-        self.apply_file_filter(window, cx);
         self.diff
             .update(cx, |diff, cx| diff.move_to_entry(entry, window, cx));
     }
@@ -1011,35 +931,6 @@ impl Render for ProjectDiffToolbar {
                 )
             })
     }
-}
-
-fn render_single_file_toggle(project_diff: WeakEntity<ProjectDiff>, cx: &App) -> AnyElement {
-    let is_single_file = project_diff
-        .upgrade()
-        .is_some_and(|project_diff| project_diff.read(cx).is_single_file());
-    IconButton::new("diff-single-file", IconName::File)
-        .icon_size(IconSize::Small)
-        .toggle_state(is_single_file)
-        .tooltip(move |_, cx| {
-            Tooltip::with_meta(
-                "Single File",
-                None,
-                if is_single_file {
-                    "Click to show every changed file"
-                } else {
-                    "Show only the file picked in the Git panel"
-                },
-                cx,
-            )
-        })
-        .on_click(move |_, window, cx| {
-            project_diff
-                .update(cx, |project_diff, cx| {
-                    project_diff.toggle_single_file(window, cx)
-                })
-                .log_err();
-        })
-        .into_any_element()
 }
 
 pub(crate) fn render_send_review_to_agent_button(
@@ -1772,6 +1663,76 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_the_unstaged_changes_view_has_single_file_mode_too(cx: &mut TestAppContext) {
+        use git::repository::repo_path;
+        use git::status::{StatusCode, TrackedStatus};
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({".git": {}, "a.txt": "new a\n", "b.txt": "new b\n"}),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("a.txt", "old a\n".to_owned()),
+                ("b.txt", "old b\n".to_owned()),
+            ],
+        );
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            UnstagedDiff::deploy_at(workspace, None, window, cx);
+        });
+        cx.run_until_parked();
+        let item = workspace.update(cx, |workspace, cx| {
+            workspace.active_item_as::<UnstagedDiff>(cx).unwrap()
+        });
+        let shown_files =
+            |cx: &mut VisualTestContext| item.read_with(cx, |item, cx| item.excerpt_file_paths(cx));
+        assert_eq!(shown_files(cx), ["a.txt", "b.txt"]);
+
+        item.update_in(cx, |item, window, cx| {
+            item.move_to_entry(
+                GitStatusEntry {
+                    repo_path: repo_path("b.txt"),
+                    status: TrackedStatus {
+                        index_status: StatusCode::Unmodified,
+                        worktree_status: StatusCode::Modified,
+                    }
+                    .into(),
+                    staging: git::status::StageStatus::Unstaged,
+                    diff_stat: None,
+                },
+                window,
+                cx,
+            )
+        });
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .git_panel
+                        .get_or_insert_default()
+                        .project_diff_single_file = Some(true);
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            shown_files(cx),
+            ["b.txt"],
+            "single file mode applies here too"
+        );
+    }
+
+    #[gpui::test]
     async fn test_single_file_mode_shows_only_the_picked_file(cx: &mut TestAppContext) {
         use git::repository::repo_path;
         use git::status::{StatusCode, TrackedStatus};
@@ -1850,7 +1811,7 @@ mod tests {
         set_single_file_setting(true, cx);
         cx.run_until_parked();
         assert_eq!(shown_files(cx), ["b.txt"]);
-        assert!(item.read_with(cx, |item, _| item.is_single_file()));
+        assert!(item.read_with(cx, |item, cx| item.is_single_file(cx)));
 
         item.update_in(cx, |item, window, cx| {
             item.move_to_entry(entry("c.txt"), window, cx)
@@ -1870,12 +1831,12 @@ mod tests {
         item.update_in(cx, |item, window, cx| item.toggle_single_file(window, cx));
         cx.run_until_parked();
         assert_eq!(shown_files(cx), ["a.txt"]);
-        assert!(item.read_with(cx, |item, _| item.is_single_file()));
+        assert!(item.read_with(cx, |item, cx| item.is_single_file(cx)));
 
         item.update_in(cx, |item, window, cx| item.toggle_single_file(window, cx));
         cx.run_until_parked();
         assert_eq!(shown_files(cx), ["a.txt", "b.txt", "c.txt"]);
-        assert!(!item.read_with(cx, |item, _| item.is_single_file()));
+        assert!(!item.read_with(cx, |item, cx| item.is_single_file(cx)));
     }
 
     #[gpui::test]

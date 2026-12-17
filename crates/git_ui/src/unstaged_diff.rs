@@ -187,6 +187,11 @@ impl UnstagedDiff {
             .update(cx, |diff, cx| diff.move_to_entry(entry, window, cx));
     }
 
+    #[cfg(test)]
+    pub(crate) fn excerpt_file_paths(&self, cx: &App) -> Vec<String> {
+        self.diff.read(cx).excerpt_file_paths(cx)
+    }
+
     pub(crate) fn new(
         project: Entity<Project>,
         workspace: Entity<Workspace>,
