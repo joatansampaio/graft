@@ -1,4 +1,7 @@
+mod session_organization;
 mod thread_switcher;
+
+use crate::session_organization::{SessionHighlightColor, SessionIcon, SessionOrganizationState};
 
 use acp_thread::ThreadStatus;
 use action_log::DiffStats;
@@ -137,6 +140,8 @@ struct SerializedSidebar {
     width_set_by_user: bool,
     #[serde(default)]
     active_view: SerializedSidebarView,
+    #[serde(default)]
+    session_organization: SessionOrganizationState,
 }
 
 #[derive(Debug, Default)]
@@ -361,6 +366,8 @@ struct ThreadEntry {
     diff_stats: DiffStats,
     /// The subagents of a live thread, drawn as child rows under it.
     subagents: Vec<SubagentSummary>,
+    folder_id: Option<u64>,
+    project_group_key: ProjectGroupKey,
 }
 
 #[derive(Clone)]
@@ -370,6 +377,8 @@ struct TerminalEntry {
     worktrees: Vec<ThreadItemWorktreeInfo>,
     has_notification: bool,
     highlight_positions: Vec<usize>,
+    folder_id: Option<u64>,
+    project_group_key: ProjectGroupKey,
 }
 
 impl ThreadEntry {
@@ -403,6 +412,16 @@ enum ListEntry {
         is_active: bool,
         has_threads: bool,
     },
+    Folder {
+        id: u64,
+        name: SharedString,
+        icon: Option<SessionIcon>,
+        highlight: Option<SessionHighlightColor>,
+        collapsed: bool,
+        session_count: usize,
+        has_running_threads: bool,
+        has_notifications: bool,
+    },
     Thread(Arc<ThreadEntry>),
     Terminal(TerminalEntry),
 }
@@ -411,6 +430,7 @@ enum ListEntry {
 enum RenameTarget {
     Thread(ThreadId),
     Terminal(TerminalId),
+    Folder(u64),
 }
 
 impl RenameTarget {
@@ -424,6 +444,7 @@ impl RenameTarget {
                 Self::Terminal(terminal.metadata.terminal_id),
                 terminal.metadata.editable_title(),
             )),
+            ListEntry::Folder { id, name, .. } => Some((Self::Folder(*id), name.clone())),
             ListEntry::ProjectHeader { .. } => None,
         }
     }
@@ -450,7 +471,7 @@ impl ActivatableEntry {
                 metadata: terminal.metadata.clone(),
                 workspace: terminal.workspace.clone(),
             }),
-            ListEntry::ProjectHeader { .. } => None,
+            ListEntry::ProjectHeader { .. } | ListEntry::Folder { .. } => None,
         }
     }
 }
@@ -460,7 +481,9 @@ impl ListEntry {
     fn session_id(&self) -> Option<&acp::SessionId> {
         match self {
             ListEntry::Thread(thread_entry) => thread_entry.metadata.session_id.as_ref(),
-            ListEntry::Terminal(_) | ListEntry::ProjectHeader { .. } => None,
+            ListEntry::Terminal(_) | ListEntry::ProjectHeader { .. } | ListEntry::Folder { .. } => {
+                None
+            }
         }
     }
 
@@ -482,6 +505,8 @@ impl ListEntry {
                 .workspaces_for_project_group(key, cx)
                 .cloned()
                 .collect(),
+            // A folder's sessions are rows of their own.
+            ListEntry::Folder { .. } => Vec::new(),
         }
     }
 }
@@ -519,6 +544,10 @@ enum EntryShape {
         // Determines whether the "No threads yet" row is rendered (only shown when
         // `!is_collapsed && !has_threads`).
         is_collapsed: bool,
+    },
+    Folder {
+        id: u64,
+        collapsed: bool,
     },
     Thread(ThreadId),
     Terminal(TerminalId),
@@ -986,6 +1015,7 @@ pub struct Sidebar {
     /// Display names of other release channels that have threads available to
     /// import.
     cross_channel_import_channels: Vec<SharedString>,
+    session_organization: SessionOrganizationState,
 }
 
 impl Sidebar {
@@ -1156,6 +1186,7 @@ impl Sidebar {
             update_task: None,
             import_banners_use_verbose_labels: None,
             cross_channel_import_channels: Vec::new(),
+            session_organization: SessionOrganizationState::default(),
         }
     }
 
@@ -1723,12 +1754,17 @@ impl Sidebar {
                         worktree_info_from_thread_paths(&metadata.worktree_paths, &branch_by_path);
                     let has_notification =
                         live_notified_terminal_ids.contains(&metadata.terminal_id);
+                    let folder_id = self.session_organization.session_folder(
+                        &SessionOrganizationState::terminal_key(metadata.terminal_id),
+                    );
                     TerminalEntry {
                         metadata,
                         workspace,
                         worktrees,
                         has_notification,
                         highlight_positions: Vec::new(),
+                        folder_id,
+                        project_group_key: group_key.clone(),
                     }
                 };
 
@@ -1831,6 +1867,9 @@ impl Sidebar {
                         // pass below downgrades them to `Empty` if no draft
                         // label can be derived.
                         let draft = row.is_draft().then_some(DraftKind::WithContent);
+                        let folder_id = self
+                            .session_organization
+                            .session_folder(&SessionOrganizationState::thread_key(row.thread_id));
                         Arc::new(ThreadEntry {
                             metadata: row,
                             icon,
@@ -1845,6 +1884,8 @@ impl Sidebar {
                             worktrees,
                             diff_stats: DiffStats::default(),
                             subagents: Vec::new(),
+                            folder_id,
+                            project_group_key: group_key.clone(),
                         })
                     };
 
@@ -2156,12 +2197,16 @@ impl Sidebar {
                     has_threads,
                 });
 
-                Self::push_entries_by_display_time(
+                self.push_group_entries_with_folders(
+                    group_key,
                     &mut entries,
                     matched_terminals,
                     matched_threads,
+                    &notified_threads,
+                    &notified_terminals,
                     &mut current_session_ids,
                     &mut current_thread_ids,
+                    true,
                 );
             } else {
                 let has_terminal_notifications = terminals
@@ -2206,12 +2251,16 @@ impl Sidebar {
                     continue;
                 }
 
-                Self::push_entries_by_display_time(
+                self.push_group_entries_with_folders(
+                    group_key,
                     &mut entries,
                     terminals,
                     threads,
+                    &notified_threads,
+                    &notified_terminals,
                     &mut current_session_ids,
                     &mut current_thread_ids,
+                    false,
                 );
             }
         }
@@ -2330,6 +2379,10 @@ impl Sidebar {
                     .group_state_by_key(key)
                     .map(|state| !state.expanded)
                     .unwrap_or(false),
+            },
+            ListEntry::Folder { id, collapsed, .. } => EntryShape::Folder {
+                id: *id,
+                collapsed: *collapsed,
             },
             ListEntry::Thread(thread) => EntryShape::Thread(thread.metadata.thread_id),
             ListEntry::Terminal(terminal) => EntryShape::Terminal(terminal.metadata.terminal_id),
@@ -2480,6 +2533,29 @@ impl Sidebar {
                     cx,
                 )
             }
+            ListEntry::Folder {
+                id,
+                name,
+                icon,
+                highlight,
+                collapsed,
+                session_count,
+                has_running_threads,
+                has_notifications,
+                ..
+            } => self.render_folder(
+                ix,
+                *id,
+                name,
+                *icon,
+                *highlight,
+                *collapsed,
+                *session_count,
+                *has_running_threads,
+                *has_notifications,
+                is_selected,
+                cx,
+            ),
             ListEntry::Thread(thread) => {
                 let row = self.render_thread(ix, thread, is_active, is_selected, cx);
                 match self.render_subagents(thread, cx) {
@@ -3429,6 +3505,18 @@ impl Sidebar {
                             menu
                         };
 
+                        // After the worktrees, which are what the menu is mostly for.
+                        let menu = menu.separator().entry("New Folder", None, {
+                            let this = this_for_menu.clone();
+                            let project_group_key = project_group_key.clone();
+                            move |window, cx| {
+                                this.update(cx, |sidebar, cx| {
+                                    sidebar.create_folder_in_group(&project_group_key, window, cx);
+                                })
+                                .ok();
+                            }
+                        });
+
                         let menu = menu.when(show_reorder_entries, |this| {
                             let move_up_multi_workspace = multi_workspace.clone();
                             let move_up_key = project_group_key.clone();
@@ -3758,6 +3846,16 @@ impl Sidebar {
                         let new_title = title_editor.read(cx).text(cx).into();
                         self.apply_terminal_rename(terminal_id, new_title, cx);
                     }
+                    RenameTarget::Folder(folder_id) => {
+                        let new_name = title_editor.read(cx).text(cx);
+                        let trimmed = new_name.trim();
+                        if !trimmed.is_empty() {
+                            self.session_organization
+                                .rename_folder(folder_id, trimmed.to_string());
+                            self.serialize(cx);
+                            self.update_entries(cx);
+                        }
+                    }
                 }
             }
             editor::EditorEvent::Blurred => {
@@ -3953,6 +4051,10 @@ impl Sidebar {
             ListEntry::ProjectHeader { key, .. } => {
                 let key = key.clone();
                 self.toggle_collapse(&key, window, cx);
+            }
+            ListEntry::Folder { id, .. } => {
+                let id = *id;
+                self.toggle_folder_collapsed(id, cx);
             }
             ListEntry::Thread(thread) => {
                 let metadata = thread.metadata.clone();
@@ -4642,6 +4744,16 @@ impl Sidebar {
                     cx.notify();
                 }
             }
+            Some(ListEntry::Folder { id, collapsed, .. }) => {
+                let id = *id;
+                if *collapsed {
+                    self.set_folder_collapsed(id, false, cx);
+                } else if ix + 1 < self.contents.entries.len() {
+                    self.selection = Some(ix + 1);
+                    self.list_state.scroll_to_reveal_item(ix + 1);
+                    cx.notify();
+                }
+            }
             _ => {}
         }
     }
@@ -4660,6 +4772,24 @@ impl Sidebar {
                 if !self.is_group_collapsed(&key, cx) {
                     self.set_group_expanded(&key, false, cx);
                     self.update_entries(cx);
+                }
+            }
+            Some(ListEntry::Folder { id, collapsed, .. }) => {
+                let id = *id;
+                if !*collapsed {
+                    self.set_folder_collapsed(id, true, cx);
+                } else {
+                    for i in (0..ix).rev() {
+                        if let Some(ListEntry::ProjectHeader { key, .. }) =
+                            self.contents.entries.get(i)
+                        {
+                            let key = key.clone();
+                            self.selection = Some(i);
+                            self.set_group_expanded(&key, false, cx);
+                            self.update_entries(cx);
+                            break;
+                        }
+                    }
                 }
             }
             Some(ListEntry::Thread(_) | ListEntry::Terminal(_)) => {
@@ -4686,15 +4816,23 @@ impl Sidebar {
     ) {
         let Some(ix) = self.selection else { return };
 
+        if let Some(ListEntry::Folder { id, .. }) = self.contents.entries.get(ix) {
+            let id = *id;
+            self.toggle_folder_collapsed(id, cx);
+            return;
+        }
+
         // Find the group header for the current selection.
         let header_ix = match self.contents.entries.get(ix) {
             Some(ListEntry::ProjectHeader { .. }) => Some(ix),
-            Some(ListEntry::Thread(_) | ListEntry::Terminal(_)) => (0..ix).rev().find(|&i| {
-                matches!(
-                    self.contents.entries.get(i),
-                    Some(ListEntry::ProjectHeader { .. })
-                )
-            }),
+            Some(ListEntry::Thread(_) | ListEntry::Terminal(_) | ListEntry::Folder { .. }) => {
+                (0..ix).rev().find(|&i| {
+                    matches!(
+                        self.contents.entries.get(i),
+                        Some(ListEntry::ProjectHeader { .. })
+                    )
+                })
+            }
             None => None,
         };
 
@@ -6115,6 +6253,255 @@ impl Sidebar {
         metadata.interacted_at.unwrap_or(metadata.updated_at)
     }
 
+    fn push_group_entries_with_folders(
+        &self,
+        group_key: &ProjectGroupKey,
+        entries: &mut Vec<ListEntry>,
+        terminals: Vec<TerminalEntry>,
+        threads: Vec<Arc<ThreadEntry>>,
+        notified_threads: &HashSet<agent_ui::ThreadId>,
+        notified_terminals: &HashSet<TerminalId>,
+        current_session_ids: &mut HashSet<acp::SessionId>,
+        current_thread_ids: &mut HashSet<agent_ui::ThreadId>,
+        is_filtering: bool,
+    ) {
+        let folders = self.session_organization.folders_for_group(group_key);
+        if folders.is_empty() {
+            Self::push_entries_by_display_time(
+                entries,
+                terminals,
+                threads,
+                current_session_ids,
+                current_thread_ids,
+            );
+            return;
+        }
+
+        let valid_folder_ids: HashSet<u64> = folders.iter().map(|folder| folder.id).collect();
+        let mut terminals_by_folder: HashMap<u64, Vec<TerminalEntry>> = HashMap::new();
+        let mut ungrouped_terminals = Vec::new();
+        for terminal in terminals {
+            if let Some(folder_id) = terminal
+                .folder_id
+                .filter(|id| valid_folder_ids.contains(id))
+            {
+                terminals_by_folder
+                    .entry(folder_id)
+                    .or_default()
+                    .push(terminal);
+            } else {
+                ungrouped_terminals.push(terminal);
+            }
+        }
+
+        let mut threads_by_folder: HashMap<u64, Vec<Arc<ThreadEntry>>> = HashMap::new();
+        let mut ungrouped_threads = Vec::new();
+        for thread in threads {
+            if let Some(folder_id) = thread.folder_id.filter(|id| valid_folder_ids.contains(id)) {
+                threads_by_folder.entry(folder_id).or_default().push(thread);
+            } else {
+                ungrouped_threads.push(thread);
+            }
+        }
+
+        for folder in folders {
+            let folder_terminals = terminals_by_folder.remove(&folder.id).unwrap_or_default();
+            let folder_threads = threads_by_folder.remove(&folder.id).unwrap_or_default();
+            let session_count = folder_terminals.len() + folder_threads.len();
+
+            if is_filtering && session_count == 0 {
+                continue;
+            }
+
+            let has_running_threads = folder_threads
+                .iter()
+                .any(|thread| thread.status == AgentThreadStatus::Running);
+            let has_notifications = folder_threads
+                .iter()
+                .any(|thread| notified_threads.contains(&thread.metadata.thread_id))
+                || folder_terminals
+                    .iter()
+                    .any(|terminal| notified_terminals.contains(&terminal.metadata.terminal_id));
+
+            let collapsed = if is_filtering {
+                false
+            } else {
+                folder.collapsed
+            };
+
+            entries.push(ListEntry::Folder {
+                id: folder.id,
+                name: SharedString::from(folder.name.clone()),
+                icon: folder.icon,
+                highlight: folder.highlight,
+                collapsed,
+                session_count,
+                has_running_threads,
+                has_notifications,
+            });
+
+            if collapsed {
+                for thread in &folder_threads {
+                    if let Some(session_id) = &thread.metadata.session_id {
+                        current_session_ids.insert(session_id.clone());
+                    }
+                    current_thread_ids.insert(thread.metadata.thread_id);
+                }
+            } else {
+                Self::push_entries_by_display_time(
+                    entries,
+                    folder_terminals,
+                    folder_threads,
+                    current_session_ids,
+                    current_thread_ids,
+                );
+            }
+        }
+
+        Self::push_entries_by_display_time(
+            entries,
+            ungrouped_terminals,
+            ungrouped_threads,
+            current_session_ids,
+            current_thread_ids,
+        );
+    }
+
+    fn create_folder_in_group(
+        &mut self,
+        project_group_key: &ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let folder_id = self
+            .session_organization
+            .create_folder(project_group_key, "New Folder".to_string());
+        self.serialize(cx);
+        self.update_entries(cx);
+        if let Some(ix) = self
+            .contents
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, ListEntry::Folder { id, .. } if *id == folder_id))
+        {
+            self.start_renaming_entry(
+                ix,
+                RenameTarget::Folder(folder_id),
+                "New Folder".into(),
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn create_folder_and_move_session(
+        &mut self,
+        project_group_key: &ProjectGroupKey,
+        session_key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let folder_id = self
+            .session_organization
+            .create_folder(project_group_key, "New Folder".to_string());
+        self.session_organization
+            .move_session_to_folder(session_key, Some(folder_id));
+        self.serialize(cx);
+        self.update_entries(cx);
+        if let Some(ix) = self
+            .contents
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, ListEntry::Folder { id, .. } if *id == folder_id))
+        {
+            self.start_renaming_entry(
+                ix,
+                RenameTarget::Folder(folder_id),
+                "New Folder".into(),
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn delete_folder(&mut self, folder_id: u64, cx: &mut Context<Self>) {
+        self.session_organization.delete_folder(folder_id);
+        self.serialize(cx);
+        self.update_entries(cx);
+    }
+
+    fn toggle_folder_collapsed(&mut self, folder_id: u64, cx: &mut Context<Self>) {
+        self.session_organization.toggle_folder_collapsed(folder_id);
+        self.serialize(cx);
+        self.update_entries(cx);
+    }
+
+    fn set_folder_collapsed(&mut self, folder_id: u64, collapsed: bool, cx: &mut Context<Self>) {
+        self.session_organization
+            .set_folder_collapsed(folder_id, collapsed);
+        self.serialize(cx);
+        self.update_entries(cx);
+    }
+
+    fn set_folder_icon(
+        &mut self,
+        folder_id: u64,
+        icon: Option<SessionIcon>,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_organization.set_folder_icon(folder_id, icon);
+        self.serialize(cx);
+        self.update_entries(cx);
+    }
+
+    fn set_folder_highlight(
+        &mut self,
+        folder_id: u64,
+        highlight: Option<SessionHighlightColor>,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_organization
+            .set_folder_highlight(folder_id, highlight);
+        self.serialize(cx);
+        self.update_entries(cx);
+    }
+
+    fn move_session_to_folder(
+        &mut self,
+        session_key: String,
+        folder_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_organization
+            .move_session_to_folder(session_key, folder_id);
+        self.serialize(cx);
+        self.update_entries(cx);
+    }
+
+    fn set_session_icon(
+        &mut self,
+        session_key: String,
+        icon: Option<SessionIcon>,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_organization
+            .set_session_icon(session_key, icon);
+        self.serialize(cx);
+        cx.notify();
+    }
+
+    fn set_session_highlight(
+        &mut self,
+        session_key: String,
+        highlight: Option<SessionHighlightColor>,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_organization
+            .set_session_highlight(session_key, highlight);
+        self.serialize(cx);
+        cx.notify();
+    }
+
     fn push_entries_by_display_time(
         entries: &mut Vec<ListEntry>,
         terminals: Vec<TerminalEntry>,
@@ -6129,7 +6516,7 @@ impl Sidebar {
                 }
                 ListEntry::Thread(thread) => Sidebar::thread_display_time(&thread.metadata),
                 ListEntry::Terminal(terminal) => terminal.metadata.created_at,
-                ListEntry::ProjectHeader { .. } => unreachable!(),
+                ListEntry::ProjectHeader { .. } | ListEntry::Folder { .. } => unreachable!(),
             }
         }
 
@@ -6187,6 +6574,7 @@ impl Sidebar {
                     current_header_key = Some(key.clone());
                     None
                 }
+                ListEntry::Folder { .. } => None,
                 ListEntry::Thread(thread) => {
                     if thread.draft == Some(DraftKind::Empty) {
                         return None;
@@ -6733,6 +7121,313 @@ impl Sidebar {
         }
     }
 
+    fn add_icon_submenu(
+        menu: ContextMenu,
+        current_icon: Option<SessionIcon>,
+        on_select: Rc<dyn Fn(Option<SessionIcon>, &mut Window, &mut App)>,
+    ) -> ContextMenu {
+        menu.submenu("Change Icon", move |mut submenu, _window, _cx| {
+            for &icon in SessionIcon::ALL {
+                let is_selected = current_icon == Some(icon);
+                let label = if is_selected {
+                    format!("{} ✓", icon.label())
+                } else {
+                    icon.label().to_string()
+                };
+                let on_select = on_select.clone();
+                submenu = submenu.entry(label, None, move |window, cx| {
+                    on_select(Some(icon), window, cx);
+                });
+            }
+            if current_icon.is_some() {
+                let on_select = on_select.clone();
+                submenu = submenu
+                    .separator()
+                    .entry("Reset to Default", None, move |window, cx| {
+                        on_select(None, window, cx);
+                    });
+            }
+            submenu
+        })
+    }
+
+    fn add_highlight_submenu(
+        menu: ContextMenu,
+        current_highlight: Option<SessionHighlightColor>,
+        on_select: Rc<dyn Fn(Option<SessionHighlightColor>, &mut Window, &mut App)>,
+    ) -> ContextMenu {
+        menu.submenu("Highlight Color", move |mut submenu, _window, _cx| {
+            for &color in SessionHighlightColor::ALL {
+                let is_selected = current_highlight == Some(color);
+                let label = if is_selected {
+                    format!("{} ✓", color.label())
+                } else {
+                    color.label().to_string()
+                };
+                let on_select = on_select.clone();
+                submenu = submenu.entry(label, None, move |window, cx| {
+                    on_select(Some(color), window, cx);
+                });
+            }
+            if current_highlight.is_some() {
+                let on_select = on_select.clone();
+                submenu = submenu
+                    .separator()
+                    .entry("Clear Highlight", None, move |window, cx| {
+                        on_select(None, window, cx);
+                    });
+            }
+            submenu
+        })
+    }
+
+    fn add_move_to_folder_submenu(
+        menu: ContextMenu,
+        sidebar: WeakEntity<Sidebar>,
+        project_group_key: ProjectGroupKey,
+        session_key: String,
+        current_folder_id: Option<u64>,
+        folders: Vec<(u64, String)>,
+    ) -> ContextMenu {
+        menu.submenu("Move to Folder", move |mut submenu, _window, _cx| {
+            for (folder_id, folder_name) in &folders {
+                let folder_id = *folder_id;
+                let is_current = current_folder_id == Some(folder_id);
+                let label = if is_current {
+                    format!("{folder_name} ✓")
+                } else {
+                    folder_name.clone()
+                };
+                let sidebar = sidebar.clone();
+                let session_key = session_key.clone();
+                submenu = submenu.entry(label, None, move |_window, cx| {
+                    sidebar
+                        .update(cx, |sidebar, cx| {
+                            sidebar.move_session_to_folder(
+                                session_key.clone(),
+                                Some(folder_id),
+                                cx,
+                            );
+                        })
+                        .ok();
+                });
+            }
+
+            if !folders.is_empty() {
+                submenu = submenu.separator();
+            }
+
+            submenu = submenu.entry("New Folder…", None, {
+                let sidebar = sidebar.clone();
+                let project_group_key = project_group_key.clone();
+                let session_key = session_key.clone();
+                move |window, cx| {
+                    sidebar
+                        .update(cx, |sidebar, cx| {
+                            sidebar.create_folder_and_move_session(
+                                &project_group_key,
+                                session_key.clone(),
+                                window,
+                                cx,
+                            );
+                        })
+                        .ok();
+                }
+            });
+
+            if current_folder_id.is_some() {
+                let sidebar = sidebar.clone();
+                let session_key = session_key.clone();
+                submenu = submenu.entry("Remove from Folder", None, move |_window, cx| {
+                    sidebar
+                        .update(cx, |sidebar, cx| {
+                            sidebar.move_session_to_folder(session_key.clone(), None, cx);
+                        })
+                        .ok();
+                });
+            }
+
+            submenu
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_folder(
+        &self,
+        ix: usize,
+        folder_id: u64,
+        name: &SharedString,
+        custom_icon: Option<SessionIcon>,
+        highlight: Option<SessionHighlightColor>,
+        collapsed: bool,
+        session_count: usize,
+        has_running_threads: bool,
+        has_notifications: bool,
+        is_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_renaming = self.rename_target == Some(RenameTarget::Folder(folder_id));
+        let rename_title_editor = is_renaming.then(|| self.render_rename_title_editor(cx));
+        let color = cx.theme().colors();
+        let highlight_bg = highlight.map(|h| h.bg_color(cx));
+
+        let chevron_icon = if collapsed {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        };
+        let folder_icon = match custom_icon {
+            Some(icon) => icon.icon_name(),
+            None if collapsed => IconName::Folder,
+            None => IconName::FolderOpen,
+        };
+
+        let row = h_flex()
+            .id(SharedString::from(format!("session-folder-{folder_id}")))
+            .w_full()
+            .h_7()
+            .px_1p5()
+            .gap_1p5()
+            .items_center()
+            .cursor_pointer()
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .when(is_focused, |el| el.border_color(color.panel_focused_border))
+            .when_some(highlight_bg, |el, bg| el.bg(bg))
+            .hover(move |el| {
+                el.bg(match highlight_bg {
+                    Some(bg) => bg.blend(color.ghost_element_hover),
+                    None => color.ghost_element_hover,
+                })
+            })
+            .active(move |el| {
+                el.bg(match highlight_bg {
+                    Some(bg) => bg.blend(color.ghost_element_active),
+                    None => color.ghost_element_active,
+                })
+            })
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.toggle_folder_collapsed(folder_id, cx);
+            }))
+            .child(
+                Icon::new(chevron_icon)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .child(
+                Icon::new(folder_icon)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(if let Some(editor) = rename_title_editor {
+                        editor
+                    } else {
+                        Label::new(name.clone())
+                            .size(LabelSize::Small)
+                            .truncate()
+                            .into_any_element()
+                    }),
+            )
+            .when(collapsed && has_running_threads, |el| {
+                el.child(
+                    Icon::new(IconName::LoadCircle)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                )
+            })
+            .when(
+                collapsed && has_notifications && !has_running_threads,
+                |el| {
+                    el.child(
+                        Icon::new(IconName::Circle)
+                            .size(IconSize::XSmall)
+                            .color(Color::Accent),
+                    )
+                },
+            )
+            .when(session_count > 0 && !is_renaming, |el| {
+                el.child(
+                    Label::new(session_count.to_string())
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+            });
+
+        let context_menu_id = SharedString::from(format!("folder-context-menu-{folder_id}"));
+        let sidebar = cx.weak_entity();
+        let rename_name = name.clone();
+
+        right_click_menu(context_menu_id)
+            .trigger(move |_, _, _| row)
+            .menu(move |window, cx| {
+                let sidebar = sidebar.clone();
+                let rename_name = rename_name.clone();
+                ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
+                    menu = menu.entry("Rename Folder", None, {
+                        let sidebar = sidebar.clone();
+                        let rename_name = rename_name.clone();
+                        move |window, cx| {
+                            sidebar
+                                .update(cx, |sidebar, cx| {
+                                    sidebar.start_renaming_entry(
+                                        ix,
+                                        RenameTarget::Folder(folder_id),
+                                        rename_name.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .ok();
+                        }
+                    });
+
+                    menu = Self::add_icon_submenu(
+                        menu,
+                        custom_icon,
+                        Rc::new({
+                            let sidebar = sidebar.clone();
+                            move |icon, _window, cx| {
+                                sidebar
+                                    .update(cx, |sidebar, cx| {
+                                        sidebar.set_folder_icon(folder_id, icon, cx);
+                                    })
+                                    .ok();
+                            }
+                        }),
+                    );
+
+                    menu = Self::add_highlight_submenu(
+                        menu,
+                        highlight,
+                        Rc::new({
+                            let sidebar = sidebar.clone();
+                            move |color, _window, cx| {
+                                sidebar
+                                    .update(cx, |sidebar, cx| {
+                                        sidebar.set_folder_highlight(folder_id, color, cx);
+                                    })
+                                    .ok();
+                            }
+                        }),
+                    );
+
+                    menu.separator()
+                        .entry("Delete Folder", None, move |_window, cx| {
+                            sidebar
+                                .update(cx, |sidebar, cx| {
+                                    sidebar.delete_folder(folder_id, cx);
+                                })
+                                .ok();
+                        })
+                })
+            })
+            .into_any_element()
+    }
+
     fn render_thread(
         &self,
         ix: usize,
@@ -6783,7 +7478,19 @@ impl Sidebar {
             cx.flag_value::<AgentThreadWorktreeLabelFlag>(),
         );
 
-        let (icon, icon_svg) = if is_draft {
+        let session_key = SessionOrganizationState::thread_key(thread.metadata.thread_id);
+        let appearance = self
+            .session_organization
+            .session_appearance(&session_key)
+            .cloned();
+        let custom_icon = appearance.as_ref().and_then(|a| a.icon);
+        let custom_highlight = appearance.as_ref().and_then(|a| a.highlight);
+        let highlight_bg = custom_highlight.map(|h| h.bg_color(cx));
+        let in_folder = thread.folder_id.is_some();
+
+        let (icon, icon_svg) = if let Some(custom_icon) = custom_icon {
+            (custom_icon.icon_name(), None)
+        } else if is_draft {
             (IconName::Circle, None)
         } else {
             (thread.icon, thread.icon_from_external_svg.clone())
@@ -6796,6 +7503,7 @@ impl Sidebar {
 
         let thread_item = ThreadItem::new(id, title.clone())
             .base_bg(sidebar_bg)
+            .when_some(highlight_bg, |this, bg| this.highlight_bg(bg))
             .icon(icon)
             .when(is_draft, |this| {
                 this.icon_color(Color::Custom(cx.theme().colors().icon_muted.opacity(0.2)))
@@ -6958,16 +7666,30 @@ impl Sidebar {
                 })
             });
 
+        let thread_item = if in_folder {
+            div().w_full().pl_3().child(thread_item).into_any_element()
+        } else {
+            thread_item.into_any_element()
+        };
+
         if is_draft || thread.metadata.session_id.is_none() {
-            return thread_item.into_any_element();
+            return thread_item;
         }
 
         let Some(session_id) = thread.metadata.session_id.clone() else {
-            return thread_item.into_any_element();
+            return thread_item;
         };
 
         let context_menu_id = SharedString::from(format!("thread-context-menu-{}", ix));
         let sidebar = cx.weak_entity();
+        let project_group_key = thread.project_group_key.clone();
+        let current_folder_id = thread.folder_id;
+        let group_folders: Vec<(u64, String)> = self
+            .session_organization
+            .folders_for_group(&project_group_key)
+            .into_iter()
+            .map(|folder| (folder.id, folder.name.clone()))
+            .collect();
 
         let active_workspace = self.active_workspace(cx);
         let thread_workspace = match &thread_workspace {
@@ -6993,6 +7715,9 @@ impl Sidebar {
                     let markdown_title = markdown_title.clone();
                     let rename_title = rename_title.clone();
                     let folder_paths = folder_paths.clone();
+                    let session_key = session_key.clone();
+                    let project_group_key = project_group_key.clone();
+                    let group_folders = group_folders.clone();
                     ContextMenu::build(_window, cx, move |mut menu, _window, _cx| {
                         menu = menu.entry("Rename Title", None, {
                             let sidebar = sidebar.clone();
@@ -7072,6 +7797,50 @@ impl Sidebar {
                             });
                         }
 
+                        menu = menu.separator();
+                        menu = Self::add_move_to_folder_submenu(
+                            menu,
+                            sidebar.clone(),
+                            project_group_key.clone(),
+                            session_key.clone(),
+                            current_folder_id,
+                            group_folders.clone(),
+                        );
+                        menu = Self::add_icon_submenu(
+                            menu,
+                            custom_icon,
+                            Rc::new({
+                                let sidebar = sidebar.clone();
+                                let session_key = session_key.clone();
+                                move |icon, _window, cx| {
+                                    sidebar
+                                        .update(cx, |sidebar, cx| {
+                                            sidebar.set_session_icon(session_key.clone(), icon, cx);
+                                        })
+                                        .ok();
+                                }
+                            }),
+                        );
+                        menu = Self::add_highlight_submenu(
+                            menu,
+                            custom_highlight,
+                            Rc::new({
+                                let sidebar = sidebar.clone();
+                                let session_key = session_key.clone();
+                                move |color, _window, cx| {
+                                    sidebar
+                                        .update(cx, |sidebar, cx| {
+                                            sidebar.set_session_highlight(
+                                                session_key.clone(),
+                                                color,
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                }
+                            }),
+                        );
+
                         menu.separator().entry("Archive Thread", None, {
                             let session_id = session_id.clone();
                             move |window, cx| {
@@ -7114,6 +7883,16 @@ impl Sidebar {
             self.rename_target == Some(RenameTarget::Terminal(terminal.metadata.terminal_id));
         let rename_title_editor = is_renaming.then(|| self.render_rename_title_editor(cx));
 
+        let session_key = SessionOrganizationState::terminal_key(terminal.metadata.terminal_id);
+        let appearance = self
+            .session_organization
+            .session_appearance(&session_key)
+            .cloned();
+        let custom_icon = appearance.as_ref().and_then(|a| a.icon);
+        let custom_highlight = appearance.as_ref().and_then(|a| a.highlight);
+        let highlight_bg = custom_highlight.map(|h| h.bg_color(cx));
+        let in_folder = terminal.folder_id.is_some();
+
         let display_title = terminal.metadata.display_title();
         let (icon_char, title, highlight_positions) =
             match split_leading_icon_char(&display_title, &terminal.highlight_positions) {
@@ -7123,8 +7902,16 @@ impl Sidebar {
 
         let terminal_item = ThreadItem::new(id, title)
             .base_bg(sidebar_bg)
-            .icon(IconName::Terminal)
-            .when_some(icon_char, |this, icon_char| this.icon_char(icon_char))
+            .when_some(highlight_bg, |this, bg| this.highlight_bg(bg))
+            .icon(
+                custom_icon
+                    .map(|icon| icon.icon_name())
+                    .unwrap_or(IconName::Terminal),
+            )
+            .when_some(
+                icon_char.filter(|_| custom_icon.is_none()),
+                |this, icon_char| this.icon_char(icon_char),
+            )
             .worktrees(worktrees)
             .timestamp(timestamp)
             .notified(terminal.has_notification)
@@ -7181,30 +7968,97 @@ impl Sidebar {
                 }
             }));
 
+        let terminal_item = if in_folder {
+            div()
+                .w_full()
+                .pl_3()
+                .child(terminal_item)
+                .into_any_element()
+        } else {
+            terminal_item.into_any_element()
+        };
+
         let context_menu_id = SharedString::from(format!("terminal-context-menu-{ix}"));
         let terminal_id = terminal.metadata.terminal_id;
         let rename_title = terminal.metadata.editable_title();
         let sidebar = cx.weak_entity();
+        let project_group_key = terminal.project_group_key.clone();
+        let current_folder_id = terminal.folder_id;
+        let group_folders: Vec<(u64, String)> = self
+            .session_organization
+            .folders_for_group(&project_group_key)
+            .into_iter()
+            .map(|folder| (folder.id, folder.name.clone()))
+            .collect();
 
         right_click_menu(context_menu_id)
             .trigger(move |_, _, _| terminal_item)
             .menu(move |window, cx| {
                 let sidebar = sidebar.clone();
                 let rename_title = rename_title.clone();
-                ContextMenu::build(window, cx, move |menu, _window, _cx| {
-                    menu.entry("Rename Title", None, move |window, cx| {
-                        sidebar
-                            .update(cx, |sidebar, cx| {
-                                sidebar.start_renaming_entry(
-                                    ix,
-                                    RenameTarget::Terminal(terminal_id),
-                                    rename_title.clone(),
-                                    window,
-                                    cx,
-                                );
-                            })
-                            .ok();
-                    })
+                let session_key = session_key.clone();
+                let project_group_key = project_group_key.clone();
+                let group_folders = group_folders.clone();
+                ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
+                    menu = menu.entry("Rename Title", None, {
+                        let sidebar = sidebar.clone();
+                        let rename_title = rename_title.clone();
+                        move |window, cx| {
+                            sidebar
+                                .update(cx, |sidebar, cx| {
+                                    sidebar.start_renaming_entry(
+                                        ix,
+                                        RenameTarget::Terminal(terminal_id),
+                                        rename_title.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .ok();
+                        }
+                    });
+                    menu = menu.separator();
+                    menu = Self::add_move_to_folder_submenu(
+                        menu,
+                        sidebar.clone(),
+                        project_group_key.clone(),
+                        session_key.clone(),
+                        current_folder_id,
+                        group_folders.clone(),
+                    );
+                    menu = Self::add_icon_submenu(
+                        menu,
+                        custom_icon,
+                        Rc::new({
+                            let sidebar = sidebar.clone();
+                            let session_key = session_key.clone();
+                            move |icon, _window, cx| {
+                                sidebar
+                                    .update(cx, |sidebar, cx| {
+                                        sidebar.set_session_icon(session_key.clone(), icon, cx);
+                                    })
+                                    .ok();
+                            }
+                        }),
+                    );
+                    Self::add_highlight_submenu(
+                        menu,
+                        custom_highlight,
+                        Rc::new({
+                            let sidebar = sidebar.clone();
+                            move |color, _window, cx| {
+                                sidebar
+                                    .update(cx, |sidebar, cx| {
+                                        sidebar.set_session_highlight(
+                                            session_key.clone(),
+                                            color,
+                                            cx,
+                                        );
+                                    })
+                                    .ok();
+                            }
+                        }),
+                    )
                 })
             })
             .into_any_element()
@@ -7794,7 +8648,7 @@ impl Sidebar {
                 let workspace = terminal.workspace.clone();
                 self.activate_terminal_entry(metadata, workspace, true, window, cx);
             }
-            ListEntry::ProjectHeader { .. } => {}
+            ListEntry::ProjectHeader { .. } | ListEntry::Folder { .. } => {}
         }
     }
 
@@ -8477,6 +9331,7 @@ impl WorkspaceSidebar for Sidebar {
                 SidebarView::ThreadList => SerializedSidebarView::ThreadList,
                 SidebarView::Archive(_) => SerializedSidebarView::History,
             },
+            session_organization: self.session_organization.clone(),
         };
         serde_json::to_string(&serialized).ok()
     }
@@ -8496,13 +9351,19 @@ impl WorkspaceSidebar for Sidebar {
                 self.width = px(width).clamp(THREADS_LIST_MIN_WIDTH, THREADS_LIST_MAX_WIDTH);
                 self.width_set_by_user = true;
             }
+            self.session_organization = serialized.session_organization;
             if serialized.active_view == SerializedSidebarView::History {
                 cx.defer_in(window, |this, window, cx| {
                     this.show_archive(window, cx);
                 });
             }
         }
-        cx.notify();
+        // The multi-workspace restores this state while it is being updated, and
+        // update_entries reads it.
+        cx.defer_in(window, |this, _window, cx| {
+            this.update_entries(cx);
+            cx.notify();
+        });
     }
 }
 

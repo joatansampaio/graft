@@ -64,6 +64,7 @@ pub struct ThreadItem {
     on_hover: Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>,
     action_slot: Option<AnyElement>,
     base_bg: Option<Hsla>,
+    highlight_bg: Option<Hsla>,
 }
 
 impl ThreadItem {
@@ -98,6 +99,7 @@ impl ThreadItem {
             on_hover: Box::new(|_, _, _| {}),
             action_slot: None,
             base_bg: None,
+            highlight_bg: None,
         }
     }
 
@@ -240,6 +242,11 @@ impl ThreadItem {
         self.base_bg = Some(color);
         self
     }
+
+    pub fn highlight_bg(mut self, color: Hsla) -> Self {
+        self.highlight_bg = Some(color);
+        self
+    }
 }
 
 impl RenderOnce for ThreadItem {
@@ -252,7 +259,10 @@ impl RenderOnce for ThreadItem {
         let opaque_window = cx.theme().window_background_appearance()
             == WindowBackgroundAppearance::Opaque
             && raw_bg.a >= 1.0;
-        let apparent_bg = color.background.blend(raw_bg);
+        let apparent_bg = match self.highlight_bg {
+            Some(highlight) => color.background.blend(raw_bg).blend(highlight),
+            None => color.background.blend(raw_bg),
+        };
 
         let base_bg = if self.selected {
             apparent_bg.blend(color.ghost_element_selected)
@@ -430,14 +440,30 @@ impl RenderOnce for ThreadItem {
             .w_full()
             .py_1()
             .px_1p5()
-            .when(self.selected, |s| s.bg(color.ghost_element_selected))
+            .when_some(self.highlight_bg, |s, highlight| s.bg(highlight))
+            .when(self.selected, |s| {
+                s.bg(match self.highlight_bg {
+                    Some(highlight) => highlight.blend(color.ghost_element_selected),
+                    None => color.ghost_element_selected,
+                })
+            })
             .border_1()
             .border_r_2()
             .border_color(gpui::transparent_black())
             .when(self.focused, |s| s.border_color(color.panel_focused_border))
             .when(self.rounded, |s| s.rounded_sm())
-            .hover(|s| s.bg(color.ghost_element_hover))
-            .active(|s| s.bg(color.ghost_element_active))
+            .hover(|s| {
+                s.bg(match self.highlight_bg {
+                    Some(highlight) => highlight.blend(color.ghost_element_hover),
+                    None => color.ghost_element_hover,
+                })
+            })
+            .active(|s| {
+                s.bg(match self.highlight_bg {
+                    Some(highlight) => highlight.blend(color.ghost_element_active),
+                    None => color.ghost_element_active,
+                })
+            })
             .on_hover(self.on_hover)
             .child(
                 h_flex()

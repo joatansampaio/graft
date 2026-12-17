@@ -225,6 +225,12 @@ fn assert_remote_project_integration_sidebar_state(
                     terminal.metadata.title
                 );
             }
+            ListEntry::Folder { name, .. } => {
+                panic!(
+                    "unexpected sidebar folder while simulating remote project integration flicker: name=`{}`",
+                    name
+                );
+            }
         }
     }
 
@@ -1497,6 +1503,12 @@ fn visible_entries_as_strings(
                             format!("  {title}{worktree}{live}{status_str}{notified}{selected}")
                         }
                     }
+                    ListEntry::Folder {
+                        name, collapsed, ..
+                    } => {
+                        let icon = if *collapsed { ">" } else { "v" };
+                        format!("  {} {{{}}}{}", icon, name, selected)
+                    }
                     ListEntry::Terminal(terminal) => {
                         let title = terminal.metadata.display_title();
                         let worktree = format_linked_worktree_chips(&terminal.worktrees);
@@ -2128,6 +2140,7 @@ async fn test_restore_serialized_archive_view_does_not_panic(cx: &mut TestAppCon
         width: Some(400.0),
         width_set_by_user: true,
         active_view: SerializedSidebarView::History,
+        session_organization: SessionOrganizationState::default(),
     })
     .expect("serialization should succeed");
 
@@ -2419,6 +2432,8 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
             worktrees: Vec::new(),
             diff_stats: DiffStats::default(),
             subagents: Vec::new(),
+            folder_id: None,
+            project_group_key: ProjectGroupKey::new(None, PathList::default()),
         }))
     };
 
@@ -2512,6 +2527,8 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
                 subagents: Vec::new(),
+                folder_id: None,
+                project_group_key: ProjectGroupKey::new(None, PathList::default()),
             })),
             // Active thread with Running status
             ListEntry::Thread(Arc::new(ThreadEntry {
@@ -2540,6 +2557,8 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
                 subagents: Vec::new(),
+                folder_id: None,
+                project_group_key: ProjectGroupKey::new(None, PathList::default()),
             })),
             // Active thread with Error status
             ListEntry::Thread(Arc::new(ThreadEntry {
@@ -2568,6 +2587,8 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
                 subagents: Vec::new(),
+                folder_id: None,
+                project_group_key: ProjectGroupKey::new(None, PathList::default()),
             })),
             // Thread with WaitingForConfirmation status, not active
             // remote_connection: None,
@@ -2597,6 +2618,8 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
                 subagents: Vec::new(),
+                folder_id: None,
+                project_group_key: ProjectGroupKey::new(None, PathList::default()),
             })),
             // Background thread that completed (should show notification)
             // remote_connection: None,
@@ -2626,6 +2649,8 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
                 subagents: Vec::new(),
+                folder_id: None,
+                project_group_key: ProjectGroupKey::new(None, PathList::default()),
             })),
             // Collapsed project header
             ListEntry::ProjectHeader {
@@ -7588,7 +7613,9 @@ async fn test_rename_thread_from_sidebar_keeps_title_override_for_unsupported_ag
                     thread.metadata.thread_id,
                     thread.metadata.display_title(),
                 )),
-                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) => None,
+                ListEntry::ProjectHeader { .. }
+                | ListEntry::Terminal(_)
+                | ListEntry::Folder { .. } => None,
             })
             .expect("sidebar should have a thread entry")
     });
@@ -7674,7 +7701,9 @@ async fn test_rename_thread_from_sidebar_keeps_title_override_for_unsupported_ag
             .iter()
             .find_map(|entry| match entry {
                 ListEntry::Thread(thread) => Some(thread),
-                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) => None,
+                ListEntry::ProjectHeader { .. }
+                | ListEntry::Terminal(_)
+                | ListEntry::Folder { .. } => None,
             })
             .expect("renamed thread should match the search");
         let title = thread.metadata.display_title();
@@ -7713,7 +7742,9 @@ async fn test_rename_selected_thread_action_renames_selected_thread(cx: &mut Tes
             .enumerate()
             .find_map(|(ix, entry)| match entry {
                 ListEntry::Thread(thread) => Some((ix, thread.metadata.thread_id)),
-                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) => None,
+                ListEntry::ProjectHeader { .. }
+                | ListEntry::Terminal(_)
+                | ListEntry::Folder { .. } => None,
             })
             .expect("sidebar should have a thread entry")
     });
@@ -9811,6 +9842,12 @@ async fn test_clicking_worktree_thread_does_not_briefly_render_as_separate_proje
                     panic!(
                         "unexpected sidebar terminal while opening linked worktree thread: title=`{}`",
                         terminal.metadata.title
+                    );
+                }
+                ListEntry::Folder { name, .. } => {
+                    panic!(
+                        "unexpected sidebar folder while opening linked worktree thread: name=`{}`",
+                        name
                     );
                 }
             }
