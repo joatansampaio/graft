@@ -1,16 +1,21 @@
-use std::{sync::Arc, thread::JoinHandle};
+use std::{
+    os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
+    sync::mpsc,
+    time::Duration,
+};
 
 use anyhow::Context;
 use cli::{
     CliRequest, CliResponse, IpcHandshake,
     ipc::{IpcOneShotServer, IpcReceiver, IpcSender},
 };
-use parking_lot::Mutex;
 use release_channel::app_identifier;
 use util::{ResultExt, paths::parse_path_with_position};
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_WRITE, GetLastError, HANDLE},
+        Foundation::{
+            CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_WRITE, GetLastError, HANDLE, WAIT_OBJECT_0,
+        },
         Storage::FileSystem::{
             CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, OPEN_EXISTING,
             PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
@@ -20,7 +25,7 @@ use windows::{
                 ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe,
                 GetNamedPipeServerProcessId, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
             },
-            Threading::CreateMutexW,
+            Threading::{CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
         },
         UI::WindowsAndMessaging::AllowSetForegroundWindow,
     },
@@ -136,7 +141,8 @@ fn split_paths_and_urls(paths_or_urls: &[String]) -> (Vec<String>, Vec<String>) 
 fn send_args_to_instance(args: &Args) -> anyhow::Result<()> {
     if let Some(dock_menu_action_idx) = args.dock_action {
         let url = format!("zed-dock-action://{}", dock_menu_action_idx);
-        return write_message_to_instance_pipe(url.as_bytes());
+        write_message_to_instance_pipe(url.as_bytes())?;
+        return Ok(());
     }
 
     let (server, server_name) =
@@ -172,29 +178,66 @@ fn send_args_to_instance(args: &Args) -> anyhow::Result<()> {
         }
     };
 
-    let exit_status = Arc::new(Mutex::new(None));
-    let sender: JoinHandle<anyhow::Result<()>> = std::thread::Builder::new()
+    // `accept` has no timeout, so it runs on its own thread while this one watches the instance.
+    let (handshake_sender, handshake_receiver) = mpsc::channel();
+    std::thread::Builder::new()
         .name("CliReceiver".to_owned())
-        .spawn({
-            let exit_status = exit_status.clone();
-            move || {
-                let (_, handshake) = server.accept().context("Handshake after Zed spawn")?;
-                if let Some(status) =
-                    forward_cli_request(request, handshake.requests, handshake.responses)?
-                {
-                    exit_status.lock().replace(status);
-                }
-                Ok(())
-            }
+        .spawn(move || {
+            let handshake = server
+                .accept()
+                .map(|(_, handshake)| handshake)
+                .context("Handshake after Zed spawn");
+            // Nobody is listening anymore if the instance exited first; there's nothing to report to.
+            handshake_sender.send(handshake).ok();
         })
-        .unwrap();
+        .context("starting the handshake thread")?;
 
-    write_message_to_instance_pipe(url.as_bytes())?;
-    sender.join().unwrap()?;
-    if let Some(exit_status) = exit_status.lock().take() {
+    let instance = write_message_to_instance_pipe(url.as_bytes())?;
+    let handshake = wait_for_handshake(
+        &handshake_receiver,
+        || instance.as_ref().is_none_or(is_running),
+        HANDSHAKE_POLL_INTERVAL,
+    )?;
+    if let Some(exit_status) =
+        forward_cli_request(request, handshake.requests, handshake.responses)?
+    {
         std::process::exit(exit_status);
     }
     Ok(())
+}
+
+const HANDSHAKE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Waits for the running instance to answer, giving up if it exits first.
+///
+/// An instance that is quitting can still take the message from the pipe. Waiting for it
+/// without checking would block this process forever, and since this process keeps the
+/// instance mutex open, every later launch would also find an "instance" and exit, so the
+/// app could not be opened at all until this process was killed. A slow instance, such as
+/// one still restoring its workspaces, is still waited for.
+fn wait_for_handshake<T>(
+    handshake: &mpsc::Receiver<anyhow::Result<T>>,
+    mut instance_is_running: impl FnMut() -> bool,
+    poll_interval: Duration,
+) -> anyhow::Result<T> {
+    loop {
+        match handshake.recv_timeout(poll_interval) {
+            Ok(handshake) => return handshake,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !instance_is_running() {
+                    anyhow::bail!("the running instance exited without answering");
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("the handshake thread stopped without a result")
+            }
+        }
+    }
+}
+
+fn is_running(process: &OwnedHandle) -> bool {
+    let process = HANDLE(process.as_raw_handle());
+    unsafe { WaitForSingleObject(process, 0) != WAIT_OBJECT_0 }
 }
 
 /// Sends `request` to the running instance and relays its responses.
@@ -220,7 +263,9 @@ fn forward_cli_request(
     Ok(None)
 }
 
-fn write_message_to_instance_pipe(message: &[u8]) -> anyhow::Result<()> {
+/// Returns a handle to the instance's process, when it can be found, so the caller can tell
+/// whether it is still running.
+fn write_message_to_instance_pipe(message: &[u8]) -> anyhow::Result<Option<OwnedHandle>> {
     unsafe {
         let pipe = CreateFileW(
             &HSTRING::from(format!("\\\\.\\pipe\\{}-Named-Pipe", app_identifier())),
@@ -232,22 +277,66 @@ fn write_message_to_instance_pipe(message: &[u8]) -> anyhow::Result<()> {
             None,
         )?;
         let mut server_process_id = 0;
+        let mut instance = None;
         if GetNamedPipeServerProcessId(pipe, &mut server_process_id)
             .log_err()
             .is_some()
         {
             AllowSetForegroundWindow(server_process_id).log_err();
+            // Opened while the pipe is connected, so the handle names the instance even if
+            // its process ID is reused later.
+            instance = OpenProcess(PROCESS_SYNCHRONIZE, false, server_process_id)
+                .log_err()
+                .map(|process| OwnedHandle::from_raw_handle(process.0));
         }
         WriteFile(pipe, Some(message), None, None)?;
         CloseHandle(pipe)?;
+        Ok(instance)
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{forward_cli_request, split_paths_and_urls};
+    use super::{forward_cli_request, split_paths_and_urls, wait_for_handshake};
     use cli::{CliRequest, CliResponse, ipc};
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn test_wait_for_handshake_gives_up_when_the_instance_exits() {
+        let (_sender, receiver) = mpsc::channel::<anyhow::Result<()>>();
+        let mut checks = 0;
+        let result = wait_for_handshake(
+            &receiver,
+            || {
+                checks += 1;
+                checks < 3
+            },
+            Duration::from_millis(1),
+        );
+        assert!(
+            result.is_err(),
+            "should stop waiting once the instance exits"
+        );
+        assert_eq!(checks, 3);
+    }
+
+    #[test]
+    fn test_wait_for_handshake_waits_for_a_slow_instance() {
+        let (sender, receiver) = mpsc::channel();
+        let mut checks = 0;
+        let result = wait_for_handshake(
+            &receiver,
+            || {
+                checks += 1;
+                if checks == 5 {
+                    sender.send(Ok(42)).unwrap();
+                }
+                true
+            },
+            Duration::from_millis(1),
+        );
+        assert_eq!(result.unwrap(), 42);
+    }
 
     #[test]
     fn test_forward_cli_request_leaves_open_behavior_prompt_unanswered() {
