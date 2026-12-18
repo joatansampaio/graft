@@ -51,7 +51,7 @@ The panel remembers which mod you picked, what you folded, which tabs you chose 
 
 ## Cards and subagents {#cards}
 
-Cards are for pieces of work: one per review, per failing test, per migration step. Each card shows a status, progress, a few lines about what's happening, fields and its own buttons. The cards block on top shows how many are done, an overall progress bar, and buttons that apply to every card.
+Cards are for pieces of work: one per review, per failing test, per migration step. Each card shows a status, progress, a few lines about what's happening, fields and its own buttons. While a card is busy, its progress bar and status are animated. The cards block on top shows how many are done, an overall progress bar, and buttons that apply to every card.
 
 When a block is selectable, tick cards to choose which ones the block's buttons apply to. With nothing ticked, they apply to all cards. A button like "Approve selected" sends the agent a prompt listing the chosen cards.
 

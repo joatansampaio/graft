@@ -545,6 +545,9 @@ has an `id` (used by `update_mod_cards`), a `title`, `actions` that apply to all
 `selectable`, which lets the user tick cards so the block's actions apply to the ticked ones.
 Graft shows how many cards are done (status tone `success`) and an overall progress bar: each card
 counts with its `progress`, as finished when its status tone is `success`, or as not started.
+Set `"busy": true` on a card while work on it is under way, such as a subagent fixing it: Graft
+animates its progress bar and puts a breathing dot beside its status, so the user sees that
+something is happening. Set it back to `false` when the work stops or waits for the user.
 
 ```json
 {

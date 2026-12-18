@@ -855,6 +855,10 @@ pub struct Card {
     /// From 0 to 1. Leave it out when there's no measurable progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<f32>,
+    /// True while work on the card is under way: Graft animates its progress bar and status, so
+    /// the user can see that something is happening. Set it back to false when the work stops.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub busy: bool,
     /// A few lines about the current state, such as the last thing done or a finding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
@@ -894,6 +898,8 @@ pub struct CardPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<FieldData>>,
@@ -926,6 +932,9 @@ impl CardPatch {
         }
         if let Some(progress) = self.progress {
             card.progress = Some(progress);
+        }
+        if let Some(busy) = self.busy {
+            card.busy = busy;
         }
         if let Some(body) = &self.body {
             card.body = Some(body.clone());

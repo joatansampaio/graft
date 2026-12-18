@@ -1149,6 +1149,7 @@ mod tests {
             cards_id: "reviews".into(),
             upsert: vec![CardPatch {
                 progress: Some(0.5),
+                busy: Some(true),
                 ..patch("one", "Running")
             }],
             remove: vec!["two".into()],
@@ -1163,6 +1164,7 @@ mod tests {
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].title, "one");
         assert_eq!(cards[0].progress, Some(0.5));
+        assert!(cards[0].busy);
         assert_eq!(
             cards[0].status.as_ref().map(|status| status.label.as_str()),
             Some("Running")

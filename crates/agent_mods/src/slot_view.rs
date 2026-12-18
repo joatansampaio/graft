@@ -13,9 +13,10 @@ use collections::{BTreeSet, HashMap};
 use component::{Component, ComponentScope, example_group_with_title, single_example};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, DismissEvent, ElementId, Entity,
-    FontWeight, Hsla, SharedString, WeakEntity, Window, px, rems,
+    Animation, AnimationExt as _, FontWeight, Hsla, SharedString, WeakEntity, Window, ease_in_out,
+    linear_color_stop, linear_gradient, pulsating_between, px, relative, rems,
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 use ui::{
     Button, ButtonLike, ButtonStyle, Checkbox, Chip, Color, ContextMenu, ContextMenuItem,
     Disclosure, Divider, Icon, IconName, IconSize, Label, LabelSize, PopoverMenu, ProgressBar,
@@ -2280,10 +2281,11 @@ impl SlotView {
                     }),
             )
             .when_some(overall_progress, |this, progress| {
-                this.child(ProgressBar::new(
-                    self.element_id(&format!("{path}-progress")),
+                this.child(self.render_card_progress(
+                    &format!("{path}-progress"),
                     progress,
-                    1.0,
+                    block.cards.iter().any(|card| card.busy),
+                    None,
                     cx,
                 ))
             })
@@ -2345,6 +2347,128 @@ impl SlotView {
                         )
                     }))
             }))
+            .into_any_element()
+    }
+
+    /// A progress bar whose filled part carries a moving sheen while `busy`, or, while busy with
+    /// almost no progress, a segment that sweeps across the track.
+    fn render_card_progress(
+        &self,
+        path: &str,
+        progress: f32,
+        busy: bool,
+        color: Option<Hsla>,
+        cx: &App,
+    ) -> AnyElement {
+        let colors = cx.theme().colors();
+        let fill_color = color.unwrap_or(cx.theme().status().info);
+        let fill_width = progress.clamp(0.0, 1.0);
+        let track = div()
+            .id(self.element_id(path))
+            .w_full()
+            .h_2()
+            .p_0p5()
+            .rounded_full()
+            .bg(colors.background)
+            .shadow(vec![gpui::BoxShadow::new(
+                px(0.),
+                px(1.),
+                gpui::black().opacity(0.08),
+            )]);
+        if !busy {
+            return track
+                .child(
+                    div()
+                        .h_full()
+                        .rounded_full()
+                        .bg(fill_color)
+                        .w(relative(fill_width.max(0.02))),
+                )
+                .into_any_element();
+        }
+        if fill_width < MIN_SHEEN_PROGRESS {
+            let segment = BUSY_SEGMENT_WIDTH;
+            return track
+                .child(
+                    div().relative().size_full().overflow_hidden().child(
+                        gradient_streak(fill_color, fill_color.opacity(0.))
+                            .absolute()
+                            .top_0()
+                            .h_full()
+                            .w(relative(segment))
+                            .rounded_full()
+                            .with_animation(
+                                self.element_id(&format!("{path}-sweep")),
+                                busy_animation(Duration::from_millis(1400)),
+                                move |streak, delta| streak.left(relative(-segment + delta * (1.0 + segment))),
+                            ),
+                    ),
+                )
+                .into_any_element();
+        }
+        track
+            .child(
+                div()
+                    .relative()
+                    .h_full()
+                    .w(relative(fill_width))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(fill_color)
+                    .child(
+                        gradient_streak(gpui::white().opacity(0.55), gpui::white().opacity(0.))
+                            .absolute()
+                            .top_0()
+                            .h_full()
+                            .w(relative(SHEEN_WIDTH))
+                            .with_animation(
+                                self.element_id(&format!("{path}-sheen")),
+                                busy_animation(Duration::from_millis(1800)),
+                                move |sheen, delta| {
+                                    sheen.left(relative(-SHEEN_WIDTH + delta * (1.0 + SHEEN_WIDTH)))
+                                },
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The status pill, after a dot that breathes while the card is busy.
+    fn render_card_status(
+        &self,
+        status: &CardStatus,
+        busy: bool,
+        path: &str,
+        cx: &App,
+    ) -> AnyElement {
+        let pill = render_status(status, cx);
+        if !busy {
+            return pill;
+        }
+        let dot_color = status_color(status, cx);
+        h_flex()
+            .gap_1()
+            .child(
+                div()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(dot_color)
+                    .shadow(vec![gpui::BoxShadow::new(
+                        px(0.),
+                        px(0.),
+                        dot_color.opacity(0.6),
+                    )
+                    .blur_radius(px(4.))])
+                    .with_animation(
+                        self.element_id(&format!("{path}-pulse")),
+                        Animation::new(Duration::from_millis(1600))
+                            .repeat()
+                            .with_max_fps(BUSY_ANIMATION_FPS)
+                            .with_easing(pulsating_between(0.3, 1.0)),
+                        |dot, delta| dot.opacity(delta),
+                    ),
+            )
+            .child(pill)
             .into_any_element()
     }
 
@@ -2419,7 +2543,7 @@ impl SlotView {
                     })
                     .child(div().flex_1().min_w_0().child(title))
                     .when_some(card.status.as_ref(), |this, status| {
-                        this.child(render_status(status, cx))
+                        this.child(self.render_card_status(status, card.busy, &path, cx))
                     }),
             )
             .when(!card.pills.is_empty(), |this| {
@@ -2441,11 +2565,12 @@ impl SlotView {
                         .color(Color::Muted),
                 )
             })
-            .when_some(card.progress, |this, progress| {
-                this.child(ProgressBar::new(
-                    self.element_id(&format!("{path}-progress")),
-                    progress,
-                    1.0,
+            .when(card.progress.is_some() || card.busy, |this| {
+                this.child(self.render_card_progress(
+                    &format!("{path}-progress"),
+                    card.progress.unwrap_or(0.0),
+                    card.busy,
+                    card.status.as_ref().map(|status| status_color(status, cx)),
                     cx,
                 ))
             })
@@ -2836,6 +2961,46 @@ fn render_pill(pill: &PillData, cx: &App) -> AnyElement {
     .into_any_element()
 }
 
+/// Below this much progress a sheen over the fill is too small to see, so a busy card's bar
+/// sweeps a segment across the whole track instead.
+const MIN_SHEEN_PROGRESS: f32 = 0.08;
+const BUSY_SEGMENT_WIDTH: f32 = 0.35;
+const SHEEN_WIDTH: f32 = 0.45;
+/// Each animation frame draws the whole slot again, so busy animations don't need the full frame
+/// rate to look smooth at this size.
+const BUSY_ANIMATION_FPS: f32 = 30.;
+
+fn busy_animation(duration: Duration) -> Animation {
+    Animation::new(duration)
+        .repeat()
+        .with_max_fps(BUSY_ANIMATION_FPS)
+        .with_easing(ease_in_out)
+}
+
+/// A horizontal band that fades from transparent to `color` in its middle and back.
+fn gradient_streak(color: Hsla, transparent: Hsla) -> gpui::Div {
+    h_flex()
+        .child(div().h_full().w(relative(0.5)).bg(linear_gradient(
+            90.,
+            linear_color_stop(transparent, 0.),
+            linear_color_stop(color, 1.),
+        )))
+        .child(div().h_full().w(relative(0.5)).bg(linear_gradient(
+            90.,
+            linear_color_stop(color, 0.),
+            linear_color_stop(transparent, 1.),
+        )))
+}
+
+fn status_color(status: &CardStatus, cx: &App) -> Hsla {
+    // The color was checked when the content arrived, so a parse failure can't happen here.
+    status
+        .color
+        .as_deref()
+        .and_then(|color| parse_color(color).ok())
+        .unwrap_or_else(|| tone_color(status.tone).color(cx))
+}
+
 fn render_status(status: &CardStatus, cx: &App) -> AnyElement {
     render_pill(
         &PillData {
@@ -3006,12 +3171,12 @@ pub fn mock_review_board() -> SlotContent {
                  "actions": [{"label": "Show findings",
                               "prompt": "Show the findings for {{card.title}}."}]},
                 {"id": "r-41", "title": "R-41 Import map cleanup",
-                 "status": {"label": "Running", "tone": "accent"}, "progress": 0.6,
+                 "status": {"label": "Running", "tone": "accent"}, "progress": 0.6, "busy": true,
                  "body": "Reading the migration tests.",
                  "fields": [{"label": "Agent", "value": "reviewer-2"}]},
                 {"id": "r-44", "title": "R-44 Batch dropdown", "group": "Imports",
                  "pills": [{"label": "shares ImportMap.cs", "tone": "warning"}],
-                 "status": {"label": "Running", "tone": "accent"}, "progress": 0.2,
+                 "status": {"label": "Running", "tone": "accent"}, "progress": 0.0, "busy": true,
                  "fields": [{"label": "Agent", "value": "reviewer-3"}]},
                 {"id": "r-45", "title": "R-45 Slow preview",
                  "status": {"label": "Blocked", "tone": "error"},
