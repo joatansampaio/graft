@@ -24,3 +24,6 @@ cef = { version = "158.1.0", default-features = false }
 cef-dll-sys = "158.1.0"
 libc.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_Console"] }

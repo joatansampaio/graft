@@ -3,6 +3,7 @@
 //! separate process. The tab paints the frames it produces as images and
 //! forwards mouse and keyboard input to it.
 
+pub mod frame_file;
 pub mod protocol;
 
 use anyhow::{Context as _, Result};
@@ -14,7 +15,6 @@ use gpui::{
 use protocol::{Command, Event};
 use smol::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use std::{
-    os::unix::fs::FileExt as _,
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -29,7 +29,10 @@ use workspace::{
     item::{Item, ItemEvent},
 };
 
+#[cfg(not(windows))]
 const HOST_EXECUTABLE_NAME: &str = "graft-browser-host";
+#[cfg(windows)]
+const HOST_EXECUTABLE_NAME: &str = "graft-browser-host.exe";
 
 /// Where `graft-browser-host` is, if it was built. A plain `cargo build` puts
 /// it next to `graft`; when Graft runs from a copy installed elsewhere, it is
@@ -101,11 +104,7 @@ impl FrameFile {
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::SeqCst)
         ));
-        let file = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        let file = frame_file::create(&path)
             .with_context(|| format!("creating frame file {}", path.display()))?;
         Ok(Self {
             path,
@@ -117,7 +116,7 @@ impl FrameFile {
 impl Drop for FrameFile {
     fn drop(&mut self) {
         // Normally the host has already removed it.
-        if let Err(error) = std::fs::remove_file(&self.path)
+        if let Err(error) = frame_file::release_path(&self.path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
             log::error!("failed to remove {}: {error}", self.path.display());
@@ -128,7 +127,7 @@ impl Drop for FrameFile {
 fn read_frame(file: &std::fs::File, width: u32, height: u32) -> Result<Arc<RenderImage>> {
     let length = width as usize * height as usize * 4;
     let mut pixels = vec![0; length];
-    file.read_exact_at(&mut pixels, 0)?;
+    frame_file::read_exact_at(file, &mut pixels, 0)?;
     // CEF paints BGRA, which is the byte order RenderImage expects.
     let buffer = image::RgbaImage::from_raw(width, height, pixels)
         .context("frame size doesn't match its pixels")?;
@@ -200,7 +199,22 @@ impl BrowserView {
             )
         })?;
         let frame_file = FrameFile::create()?;
-        let mut host = smol::process::Command::new(executable)
+        let mut command = smol::process::Command::new(executable);
+        #[cfg(windows)]
+        {
+            // The host is a console program; without this, Windows opens a
+            // console window for it.
+            use smol::process::windows::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+            // By default Chromium on Windows also logs to a file in the
+            // host's profile and keeps it open until the host exits, so the
+            // host could never remove its profile. This must be on the real
+            // command line: Chromium sets up logging before CEF lets the host
+            // add switches.
+            command.arg("--enable-logging=stderr");
+        }
+        let mut host = command
             .arg(format!("--graft-url={}", self.url))
             .arg(format!("--graft-frame-file={}", frame_file.path.display()))
             .stdin(smol::process::Stdio::piped())

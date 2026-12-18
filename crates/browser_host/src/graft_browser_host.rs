@@ -3,14 +3,19 @@
 //! messages in `browser_view::protocol`. The same executable also serves as
 //! Chromium's renderer, GPU and utility subprocesses.
 
+mod platform;
+
 use anyhow::{Context as _, Result, anyhow};
-use browser_view::protocol::{self, Command, Event};
+use browser_view::{
+    frame_file,
+    protocol::{self, Command, Event},
+};
 use cef::{args::Args, *};
 use std::{
     cell::RefCell,
     fs::File,
     io::{BufRead as _, Write as _},
-    os::{fd::FromRawFd as _, unix::fs::FileExt as _},
+    path::Path,
     process::ExitCode,
     rc::Rc,
     sync::mpsc,
@@ -71,7 +76,7 @@ impl HostState {
             self.pending_frame = Some((pixels.to_vec(), width, height));
             return;
         }
-        if let Err(error) = self.frame_file.write_all_at(pixels, 0) {
+        if let Err(error) = frame_file::write_all_at(&self.frame_file, pixels, 0) {
             eprintln!("graft-browser-host: failed to write frame: {error}");
             return;
         }
@@ -178,7 +183,7 @@ wrap_display_handler! {
         fn on_cursor_change(
             &self,
             _browser: Option<&mut Browser>,
-            _cursor: ::std::os::raw::c_ulong,
+            _cursor: sys::cef_cursor_handle_t,
             type_: CursorType,
             _custom_cursor_info: Option<&CursorInfo>,
         ) -> ::std::os::raw::c_int {
@@ -276,23 +281,6 @@ fn parse_options() -> Result<Options> {
         url: url.context("missing --graft-url")?,
         frame_file: frame_file.context("missing --graft-frame-file")?,
     })
-}
-
-/// Keeps the protocol on a private copy of stdout and points fd 1 at stderr,
-/// so that nothing Chromium (or its subprocesses, which inherit fd 1) prints
-/// can corrupt the messages Graft reads.
-fn take_protocol_output() -> Result<File> {
-    // SAFETY: plain fd manipulation on fds this process owns.
-    unsafe {
-        let protocol_fd = libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 3);
-        if protocol_fd < 0 {
-            return Err(std::io::Error::last_os_error()).context("duplicating stdout");
-        }
-        if libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) < 0 {
-            return Err(std::io::Error::last_os_error()).context("redirecting stdout");
-        }
-        Ok(File::from_raw_fd(protocol_fd))
-    }
 }
 
 fn key_event(
@@ -416,14 +404,12 @@ fn handle_command(command: Command, browser: &mut Browser, state: &SharedState) 
 
 fn run_browser_process(args: &Args, app: &mut cef::App) -> Result<()> {
     let options = parse_options()?;
-    let events = take_protocol_output()?;
-    let frame_file = File::options()
-        .write(true)
-        .open(&options.frame_file)
+    let events = platform::take_protocol_output()?;
+    let frame_file = frame_file::open_for_host(Path::new(&options.frame_file))
         .with_context(|| format!("opening frame file {}", options.frame_file))?;
-    // Graft keeps its own handle; unlinking now means the file can't outlive
-    // the two processes, even if they're killed.
-    if let Err(error) = std::fs::remove_file(&options.frame_file) {
+    // Graft keeps its own handle; releasing the name now means the file can't
+    // outlive the two processes, even if they're killed.
+    if let Err(error) = frame_file::release_path(Path::new(&options.frame_file)) {
         eprintln!("graft-browser-host: failed to unlink the frame file: {error}");
     }
 
@@ -590,6 +576,10 @@ fn run_browser(
 }
 
 fn main() -> ExitCode {
+    if let Err(error) = platform::prepare_cef_library() {
+        eprintln!("graft-browser-host: {error:#}");
+        return ExitCode::FAILURE;
+    }
     api_hash(sys::CEF_API_VERSION_LAST, 0);
 
     let args = Args::new();
