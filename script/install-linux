@@ -2,10 +2,18 @@
 
 set -euxo pipefail
 
+bundle_args=()
+if [[ "${1:-}" == "--local" ]]; then
+  bundle_args+=(--local)
+  shift
+fi
+
 if [[ $# -gt 0 ]]; then
   echo "
-  Usage: ${0##*/}
+  Usage: ${0##*/} [--local]
   Builds and installs Graft onto your system into ~/.local, making it available as ~/.local/bin/graft.
+
+  --local   Faster build that skips the remote server and uses the graft profile.
 
   Before running this you should ensure you have all the build dependencies installed with `./script/linux`.
   "
@@ -13,7 +21,7 @@ if [[ $# -gt 0 ]]; then
 fi
 export ZED_CHANNEL=$(<crates/zed/RELEASE_CHANNEL)
 export ZED_UPDATE_EXPLANATION="You need to fetch and rebuild Graft in $(pwd)"
-script/bundle-linux
+script/bundle-linux "${bundle_args[@]}"
 
 arch="$(uname -m)"
 commit=$(git rev-parse HEAD | cut -c 1-7)
