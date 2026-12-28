@@ -10264,6 +10264,64 @@ impl ThreadView {
             })
     }
 
+    /// The agent of a session without a project suggests one: the user can continue there.
+    fn render_suggested_project(
+        &self,
+        suggestion: agent_mods::SuggestProjectInput,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let name = suggestion.path.file_name().map_or_else(
+            || suggestion.path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let path = SharedString::from(
+            util::paths::PathExt::compact(&suggestion.path)
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let workspace = self.workspace.clone();
+        let agent = Agent::from(self.agent_id.clone());
+        h_flex()
+            .mx_5()
+            .my_1p5()
+            .p_2()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .bg(cx.theme().colors().element_background)
+            .child(Icon::new(IconName::FolderOpen).color(Color::Accent))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Label::new(path).size(LabelSize::Small).truncate())
+                    .child(
+                        Label::new(suggestion.reason.clone())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "suggested-project-button".into())
+                    .child(
+                        Button::new("continue-in-project", format!("Continue in {name}"))
+                            .style(ButtonStyle::Filled)
+                            .label_size(LabelSize::Small)
+                            .on_click(move |_, window, cx| {
+                                crate::projectless::continue_in_project(
+                                    suggestion.clone(),
+                                    agent.clone(),
+                                    workspace.clone(),
+                                    window,
+                                    cx,
+                                )
+                            }),
+                    ),
+            )
+    }
+
     fn render_any_tool_call(
         &self,
         active_session_id: &acp_v2::SessionId,
@@ -10313,6 +10371,8 @@ impl ThreadView {
                         tool_call,
                         cx,
                     ))
+                } else if let Some(suggestion) = crate::projectless::suggested_project(tool_call) {
+                    this.child(self.render_suggested_project(suggestion, cx))
                 } else if has_terminals {
                     this.children(tool_call.terminals().map(|terminal| {
                         self.render_terminal_tool_call(

@@ -1,6 +1,7 @@
 use crate::{
-    GUIDE_TOOL_NAME, INSTRUCTIONS_TOOL_NAME, InstalledMod, MCP_SERVER_NAME, ModManifest,
-    SAVE_MOD_TOOL_NAME, SET_SLOT_TOOL_NAME, SaveModInput, SetSlotInput, SlotName,
+    GUIDE_TOOL_NAME, INSTRUCTIONS_TOOL_NAME, InstalledMod, LIST_PROJECTS_TOOL_NAME,
+    MCP_SERVER_NAME, ModManifest, PROJECTS_FILE_FLAG, SAVE_MOD_TOOL_NAME, SET_SLOT_TOOL_NAME,
+    SUGGEST_PROJECT_TOOL_NAME, SaveModInput, SetSlotInput, SlotName, SuggestProjectInput,
     UPDATE_CARDS_TOOL_NAME, UpdateCardsInput, load_mods,
 };
 use anyhow::{Context as _, Result, bail};
@@ -40,12 +41,17 @@ pub fn run_mcp_server_if_invoked() {
 }
 
 fn run(args: Vec<String>) -> Result<()> {
-    let (mods_dir, hidden) = parse_args(args)?;
+    let Arguments {
+        mods_dir,
+        hidden,
+        projects_file,
+    } = parse_args(args)?;
     let (mods, errors) = load_mods(&mods_dir);
     for error in errors {
         eprintln!("{MCP_SERVER_NAME}: {error}");
     }
-    let server = Server::new(mods_dir, mods, hidden);
+    let mut server = Server::new(mods_dir, mods, hidden);
+    server.projects_file = projects_file;
 
     let stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
@@ -62,8 +68,15 @@ fn run(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-fn parse_args(args: Vec<String>) -> Result<(PathBuf, HashSet<String>)> {
+struct Arguments {
+    mods_dir: PathBuf,
+    hidden: HashSet<String>,
+    projects_file: Option<PathBuf>,
+}
+
+fn parse_args(args: Vec<String>) -> Result<Arguments> {
     let mut mods_dir = None;
+    let mut projects_file = None;
     let mut hidden = HashSet::default();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -76,16 +89,27 @@ fn parse_args(args: Vec<String>) -> Result<(PathBuf, HashSet<String>)> {
             "--hide" => {
                 hidden.insert(args.next().context("--hide needs a mod id")?);
             }
+            PROJECTS_FILE_FLAG => {
+                projects_file = Some(PathBuf::from(
+                    args.next().context("--projects-file needs a path")?,
+                ));
+            }
             other => bail!("unknown argument {other:?}"),
         }
     }
-    Ok((mods_dir.unwrap_or_else(crate::mods_dir), hidden))
+    Ok(Arguments {
+        mods_dir: mods_dir.unwrap_or_else(crate::mods_dir),
+        hidden,
+        projects_file,
+    })
 }
 
 struct Server {
     mods_dir: PathBuf,
     mods: Vec<InstalledMod>,
     hidden: HashSet<String>,
+    /// Lists the user's projects. Only set in a session that has no project itself.
+    projects_file: Option<PathBuf>,
 }
 
 impl Server {
@@ -94,7 +118,23 @@ impl Server {
             mods_dir,
             mods,
             hidden,
+            projects_file: None,
         }
+    }
+
+    fn tools(&self) -> Vec<Value> {
+        let mut tools = vec![
+            set_slot_tool(),
+            update_cards_tool(),
+            save_mod_tool(),
+            guide_tool(),
+            instructions_tool(),
+        ];
+        if self.projects_file.is_some() {
+            tools.push(list_projects_tool());
+            tools.push(suggest_project_tool());
+        }
+        tools
     }
 
     fn visible_mods(&self) -> impl Iterator<Item = &InstalledMod> {
@@ -122,13 +162,7 @@ impl Server {
         let result = match method {
             "initialize" => self.initialize(&params),
             "ping" => json!({}),
-            "tools/list" => json!({ "tools": [
-                set_slot_tool(),
-                update_cards_tool(),
-                save_mod_tool(),
-                guide_tool(),
-                instructions_tool(),
-            ] }),
+            "tools/list" => json!({ "tools": self.tools() }),
             "tools/call" => self.call_tool(&params),
             "resources/list" => json!({ "resources": [] }),
             "prompts/list" => json!({ "prompts": [] }),
@@ -160,7 +194,17 @@ impl Server {
     }
 
     fn instructions(&self) -> String {
-        let mut instructions = String::from(
+        let mut instructions = String::new();
+        if self.projects_file.is_some() {
+            instructions.push_str(
+                "The user started this session without a project: its folder is a scratch space \
+                 that such sessions share. Answer general questions right here. When the request \
+                 is about one of the user's projects, find it with list_projects, then call \
+                 suggest_project, which gives the user a button to continue there. Don't change a \
+                 project's files from here unless the user asks for that.\n\n",
+            );
+        }
+        instructions.push_str(
             "Graft, the editor the user is chatting in, has mods: UI around this conversation \
              that you fill, in the `band` (a strip above the message box) and the `panel` (a \
              side panel). set_mod_slot replaces a slot's content; update_mod_cards changes \
@@ -263,6 +307,12 @@ impl Server {
             SAVE_MOD_TOOL_NAME => self.save_mod(arguments),
             GUIDE_TOOL_NAME => Ok(MOD_GUIDE.to_string()),
             INSTRUCTIONS_TOOL_NAME => self.mod_instructions(arguments),
+            LIST_PROJECTS_TOOL_NAME if let Some(projects_file) = &self.projects_file => {
+                crate::projectless::list_projects(projects_file)
+            }
+            SUGGEST_PROJECT_TOOL_NAME if self.projects_file.is_some() => {
+                check_suggested_project(arguments)
+            }
             _ => return tool_result(true, &format!("unknown tool {name:?}")),
         };
         match result {
@@ -407,6 +457,40 @@ fn instructions_tool() -> Value {
     );
     tool["annotations"]["readOnlyHint"] = json!(true);
     tool
+}
+
+#[derive(schemars::JsonSchema)]
+struct ListProjectsInput {}
+
+fn list_projects_tool() -> Value {
+    let mut tool = tool_definition(
+        LIST_PROJECTS_TOOL_NAME,
+        schemars::schema_for!(ListProjectsInput),
+        "Lists the folders of the projects the user opened in Graft, last used first.",
+    );
+    tool["annotations"]["readOnlyHint"] = json!(true);
+    tool
+}
+
+fn suggest_project_tool() -> Value {
+    let mut tool = tool_definition(
+        SUGGEST_PROJECT_TOOL_NAME,
+        schemars::schema_for!(SuggestProjectInput),
+        "",
+    );
+    // It only shows a button.
+    tool["annotations"]["readOnlyHint"] = json!(true);
+    tool
+}
+
+fn check_suggested_project(arguments: Value) -> Result<String> {
+    let input = serde_json::from_value::<SuggestProjectInput>(arguments)
+        .context("reading the suggestion")?;
+    input.check()?;
+    Ok(format!(
+        "The user now sees a button to continue in {}. End your turn: they decide.",
+        input.path.display()
+    ))
 }
 
 fn slot_list(manifest: &ModManifest) -> String {
@@ -695,6 +779,43 @@ mod tests {
             );
         }
         assert!(response["result"]["tools"][0]["inputSchema"].is_object());
+    }
+
+    #[test]
+    fn suggests_projects_only_in_a_session_without_one() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let project = folder.path().join("shop");
+        std::fs::create_dir(&project).expect("a project folder");
+        let projects_file = folder.path().join("projects.json");
+        std::fs::write(
+            &projects_file,
+            json!([project, folder.path().join("deleted")]).to_string(),
+        )
+        .expect("the list of projects");
+
+        let mut server = test_server(&[]);
+        let suggest = |server: &Server, path: &Path| {
+            server.call_tool(&json!({
+                "name": SUGGEST_PROJECT_TOOL_NAME,
+                "arguments": {"path": path, "reason": "It has the cart.", "handoff": "Fix the cart."},
+            }))
+        };
+        assert_eq!(suggest(&server, &project)["isError"], true);
+        assert!(!server.instructions().contains("suggest_project"));
+
+        server.projects_file = Some(projects_file);
+        assert!(server.instructions().contains("suggest_project"));
+        assert_eq!(server.tools().len(), 7);
+        let list = server.call_tool(&json!({"name": LIST_PROJECTS_TOOL_NAME}));
+        let list = list["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(list.contains("shop"), "{list}");
+        assert!(!list.contains("deleted"), "{list}");
+        assert_eq!(suggest(&server, &project)["isError"], false);
+        assert_eq!(suggest(&server, Path::new("shop"))["isError"], true);
+        assert_eq!(
+            suggest(&server, &folder.path().join("deleted"))["isError"],
+            true
+        );
     }
 
     #[test]

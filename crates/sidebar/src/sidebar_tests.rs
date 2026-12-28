@@ -3376,6 +3376,94 @@ async fn test_new_entry_noops_without_open_project(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_session_without_a_project_continues_in_the_suggested_one(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/project-a", cx).await;
+    let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
+    fs.as_fake()
+        .insert_tree("/shop", serde_json::json!({ "src": {} }))
+        .await;
+    cx.update(|cx| {
+        cx.observe_new(
+            |workspace: &mut Workspace,
+             window: Option<&mut Window>,
+             cx: &mut gpui::Context<Workspace>| {
+                if let Some(window) = window {
+                    let panel = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+                    workspace.add_panel(panel, window, cx);
+                }
+            },
+        )
+        .detach();
+    });
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let active_workspace = |cx: &mut gpui::VisualTestContext| {
+        multi_workspace.read_with(cx, |multi_workspace, cx| {
+            let workspace = multi_workspace.workspace().clone();
+            let paths = workspace_path_list(&workspace, cx).paths().to_vec();
+            let panel = workspace.read(cx).panel::<AgentPanel>(cx);
+            (paths, panel.expect("the workspace has an agent panel"))
+        })
+    };
+
+    for _ in 0..2 {
+        sidebar.update_in(cx, |sidebar, window, cx| {
+            sidebar.new_thread_without_project(&NewThreadWithoutProject, window, cx)
+        });
+        cx.run_until_parked();
+    }
+    let (paths, panel) = active_workspace(cx);
+    assert_eq!(paths, [paths::no_project_dir().clone()]);
+    assert!(fs.is_dir(paths::no_project_dir()).await);
+    assert_eq!(
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace
+            .workspaces()
+            .count()),
+        2,
+        "sessions without a project share one workspace"
+    );
+    panel.read_with(cx, |panel, _| {
+        assert!(panel.active_conversation_view().is_some())
+    });
+    let entries = visible_entries_as_strings(&sidebar, cx);
+    assert!(
+        entries.iter().any(|entry| entry.contains("[No Project]")),
+        "{entries:?}"
+    );
+
+    let connection = StubAgentConnection::new();
+    let suggestion = serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "suggest",
+        "title": "suggest_project",
+        "status": "completed",
+        "rawInput": {"path": "/shop", "reason": "It has the cart.", "handoff": "Fix the cart."},
+    });
+    connection.set_next_prompt_updates(vec![
+        serde_json::from_value(suggestion).expect("a valid tool call"),
+    ]);
+    open_thread_with_connection(&panel, connection, cx);
+    send_message(&panel, cx);
+    cx.run_until_parked();
+    let card = cx
+        .debug_bounds("suggested-project-button")
+        .expect("the suggestion shows a button");
+    cx.simulate_click(card.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+
+    let (paths, panel) = active_workspace(cx);
+    assert_eq!(paths, [PathBuf::from("/shop")]);
+    panel.read_with(cx, |panel, cx| {
+        assert!(panel.active_conversation_view().is_some());
+        assert!(
+            !panel.active_thread_is_draft(cx),
+            "the handoff starts a thread, not a draft"
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_selection_clamps_after_entry_removal(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
     let (multi_workspace, cx) =

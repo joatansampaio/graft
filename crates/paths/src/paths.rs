@@ -166,6 +166,12 @@ pub fn data_dir() -> &'static PathBuf {
     })
 }
 
+/// Returns the folder where agent sessions without a project run.
+pub fn no_project_dir() -> &'static PathBuf {
+    static NO_PROJECT_DIR: OnceLock<PathBuf> = OnceLock::new();
+    NO_PROJECT_DIR.get_or_init(|| data_dir().join("no-project"))
+}
+
 pub fn state_dir() -> &'static PathBuf {
     static STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
     STATE_DIR.get_or_init(|| {

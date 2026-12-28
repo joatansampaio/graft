@@ -21,6 +21,7 @@ mod model_search;
 mod model_selector;
 mod model_selector_popover;
 mod profile_selector;
+pub mod projectless;
 mod session_notes;
 mod system_notifications;
 pub mod terminal_thread_metadata_store;

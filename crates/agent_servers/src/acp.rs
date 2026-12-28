@@ -76,15 +76,26 @@ fn mcp_configurations_for_project(
         .collect::<Vec<_>>();
     // The mods server is this machine's Graft binary, which a remote agent can't start.
     if is_local {
-        configurations.extend(mods_mcp_configuration(cx));
+        configurations.extend(mods_mcp_configuration(project, cx));
     }
     configurations
 }
 
-fn mods_mcp_configuration(cx: &App) -> Option<(String, Arc<ContextServerConfiguration>)> {
-    let (path, args) = agent_mods::AgentMods::try_global(cx)?
+fn mods_mcp_configuration(
+    project: &Entity<Project>,
+    cx: &App,
+) -> Option<(String, Arc<ContextServerConfiguration>)> {
+    let (path, mut args) = agent_mods::AgentMods::try_global(cx)?
         .mcp_server_command()
         .log_err()?;
+    let has_no_project = project
+        .read(cx)
+        .visible_worktrees(cx)
+        .any(|worktree| worktree.read(cx).abs_path().as_ref() == paths::no_project_dir());
+    if has_no_project {
+        args.push(agent_mods::PROJECTS_FILE_FLAG.to_string());
+        args.push(agent_mods::projects_file().to_string_lossy().into_owned());
+    }
     Some((
         agent_mods::MCP_SERVER_NAME.to_string(),
         Arc::new(ContextServerConfiguration::Custom {

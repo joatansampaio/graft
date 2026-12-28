@@ -1285,6 +1285,7 @@ fn joins_tool_call_group(entry: &AgentThreadEntry) -> bool {
                 )
                 && tool_call.authorization_id().is_none()
                 && !tool_call_has_image(tool_call)
+                && crate::projectless::suggested_project(tool_call).is_none()
         }
         AgentThreadEntry::AssistantMessage(message) => {
             !message.indented

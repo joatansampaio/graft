@@ -71,7 +71,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use util::ResultExt as _;
 use util::path_list::PathList;
 use util::paths::PathExt as _;
-use workspace::notifications::NotifyTaskExt as _;
+use workspace::notifications::{DetachAndPromptErr as _, NotifyTaskExt as _};
 use workspace::{
     CloseWindow, FocusWorkspaceSidebar, MoveProjectDown, MoveProjectUp, MultiWorkspace,
     MultiWorkspaceEvent, NextProject, NextThread, Open, OpenMode, PreviousProject, PreviousThread,
@@ -100,6 +100,8 @@ gpui::actions!(
     [
         /// Creates a new thread in the currently selected or active project group.
         NewThreadInGroup,
+        /// Creates a new thread that belongs to no project.
+        NewThreadWithoutProject,
         /// Toggles between the thread list and the thread history.
         ToggleThreadHistory,
     ]
@@ -8146,6 +8148,31 @@ impl Sidebar {
         }
     }
 
+    fn new_thread_without_project(
+        &mut self,
+        _: &NewThreadWithoutProject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        let open = agent_ui::projectless::open_no_project_workspace(&multi_workspace, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let workspace = open.await?;
+            this.update_in(cx, |this, window, cx| {
+                this.selection = None;
+                this.create_new_thread(&workspace, window, cx);
+            })
+        })
+        .detach_and_prompt_err(
+            "Failed to start the session",
+            window,
+            cx,
+            |error, _, _| Some(format!("{error:#}")),
+        );
+    }
+
     fn new_terminal_thread(
         &mut self,
         _: &NewTerminalThread,
@@ -8907,6 +8934,20 @@ impl Sidebar {
                     })),
             )
             .child(div().flex_1())
+            .child(
+                IconButton::new("new-thread-without-project", IconName::Chat)
+                    .icon_size(IconSize::Small)
+                    .tooltip(|_, cx| {
+                        Tooltip::for_action(
+                            "New Session Without a Project",
+                            &NewThreadWithoutProject,
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.new_thread_without_project(&NewThreadWithoutProject, window, cx);
+                    })),
+            )
             .child(self.render_recent_projects_button(cx))
     }
 
@@ -9407,6 +9448,7 @@ impl Render for Sidebar {
             .on_action(cx.listener(Self::archive_selected_thread))
             .on_action(cx.listener(Self::rename_selected_thread))
             .on_action(cx.listener(Self::new_thread_in_group))
+            .on_action(cx.listener(Self::new_thread_without_project))
             .on_action(cx.listener(Self::new_terminal_thread))
             .on_action(cx.listener(Self::toggle_archive))
             .on_action(cx.listener(Self::focus_sidebar_filter))

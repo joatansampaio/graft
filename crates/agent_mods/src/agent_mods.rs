@@ -2,12 +2,14 @@ mod commands;
 mod content;
 mod mcp_server;
 mod project_slots;
+mod projectless;
 mod slot_view;
 
 pub use commands::*;
 pub use content::*;
 pub use mcp_server::{MCP_SERVER_FLAG, run_mcp_server_if_invoked};
 pub use project_slots::*;
+pub use projectless::*;
 pub use slot_view::{
     ModEvent, ModInputs, ModUiState, SlotView, mock_code_review, mock_decision_inbox, mock_issue,
     mock_layout, mock_release_checklist, mock_review_board, mock_work_items, pending_questions,

@@ -3623,6 +3623,30 @@ impl AgentPanel {
         })
     }
 
+    /// Opens a new thread and sends `prompt` in it.
+    pub(crate) fn start_thread_with_prompt(
+        &mut self,
+        agent: Agent,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.external_thread(
+            Some(agent),
+            None,
+            None,
+            None,
+            Some(AgentInitialContent::ContentBlock {
+                blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(prompt))],
+                auto_submit: true,
+            }),
+            true,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
+    }
+
     fn external_thread(
         &mut self,
         agent_choice: Option<crate::Agent>,

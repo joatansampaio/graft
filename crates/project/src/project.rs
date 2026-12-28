@@ -6951,6 +6951,10 @@ impl ProjectGroupKey {
     ) -> SharedString {
         let mut names = Vec::with_capacity(self.paths.paths().len());
         for abs_path in self.paths.ordered_paths() {
+            if self.host.is_none() && abs_path == paths::no_project_dir() {
+                names.push("No Project".to_string());
+                continue;
+            }
             let detail = path_detail_map.get(abs_path).copied().unwrap_or(0);
             // Strip a `.git` extension for display (bare clones like `foo.git`
             // should display as `foo`, matching the titlebar).
