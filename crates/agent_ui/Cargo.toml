@@ -113,6 +113,7 @@ workspace.workspace = true
 git_ui_core.workspace = true
 zed_actions.workspace = true
 image.workspace = true
+image_viewer.workspace = true
 
 [dev-dependencies]
 agent_mods = { workspace = true, features = ["test-support"] }

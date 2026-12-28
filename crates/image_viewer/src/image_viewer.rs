@@ -3,15 +3,16 @@ mod image_viewer_settings;
 
 use std::{path::Path, sync::Arc};
 
-use anyhow::Context as _;
+use anyhow::{Context as _, Result};
 use editor::{
     Editor, EditorEvent, EditorSettings, RevealInFileManager, actions::SelectAll,
     items::entry_git_aware_label_color,
 };
 use file_icons::FileIcons;
+use futures::AsyncWriteExt as _;
 use gpui::{
-    AnyElement, App, Bounds, Context, DispatchPhase, Element, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, Font, GlobalElementId, ImageSource, InspectorElementId,
+    AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, Element, ElementId, Entity,
+    EventEmitter, FocusHandle, Focusable, Font, GlobalElementId, ImageSource, InspectorElementId,
     InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta,
     ScrollEvent, Style, Styled, Subscription, Task, WeakEntity, Window, actions, checkerboard, div,
@@ -24,13 +25,14 @@ use project::{
 };
 use settings::Settings;
 use theme_settings::ThemeSettings;
-use ui::{Tooltip, prelude::*};
+use ui::{CopyButton, Tooltip, prelude::*};
 use util::{ResultExt as _, paths::PathExt};
 use workspace::{
     ItemId, ItemSettings, Pane, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, Workspace,
     WorkspaceId, delete_unloaded_items,
     invalid_item_view::InvalidItemView,
     item::{HighlightedText, Item, ItemHandle, ProjectItem, SerializableItem, TabContentParams},
+    notifications::DetachAndPromptErr as _,
 };
 
 pub use crate::image_info::*;
@@ -51,6 +53,72 @@ actions!(
         ZoomToActualSize
     ]
 );
+
+/// Puts an image on the system clipboard. Raster images go as PNG, the one format that nearly
+/// every app can paste.
+pub fn copy_image(
+    image: impl Future<Output = Result<Arc<gpui::Image>>> + Send + 'static,
+    window: &Window,
+    cx: &App,
+) {
+    let is_wayland = cx.compositor_name() == "Wayland";
+    let copy = cx.spawn(async move |cx| {
+        let image = cx
+            .background_spawn(async move {
+                let image = pasteable_image(image.await?)?;
+                // GPUI only offers text to other apps on Wayland, so an image needs a helper.
+                if is_wayland {
+                    copy_with_wl_copy(&image).await?;
+                }
+                anyhow::Ok(image)
+            })
+            .await?;
+        if !is_wayland {
+            cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_image(&image)));
+        }
+        anyhow::Ok(())
+    });
+    copy.detach_and_prompt_err("Failed to copy the image", window, cx, |error, _, _| {
+        Some(format!("{error:#}"))
+    });
+}
+
+fn pasteable_image(image: Arc<gpui::Image>) -> Result<Arc<gpui::Image>> {
+    if matches!(
+        image.format,
+        gpui::ImageFormat::Png | gpui::ImageFormat::Svg
+    ) {
+        return Ok(image);
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::load_from_memory(&image.bytes)
+        .context("decoding the image")?
+        .write_to(&mut png, image::ImageFormat::Png)
+        .context("converting the image to PNG")?;
+    Ok(Arc::new(gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        png.into_inner(),
+    )))
+}
+
+async fn copy_with_wl_copy(image: &gpui::Image) -> Result<()> {
+    // `wl-copy` leaves a process behind that serves the clipboard. It would keep pipes for its
+    // output open, so it gets none.
+    let mut child = util::command::new_command("wl-copy")
+        .args(["--type", image.format.mime_type()])
+        .stdin(util::command::Stdio::piped())
+        .stdout(util::command::Stdio::null())
+        .stderr(util::command::Stdio::null())
+        .spawn()
+        .context("running wl-copy; install the wl-clipboard package to copy images")?;
+    let mut stdin = child.stdin.take().context("wl-copy has no input")?;
+    stdin.write_all(&image.bytes).await?;
+    stdin.close().await?;
+    drop(stdin);
+    let status = child.status().await?;
+    anyhow::ensure!(status.success(), "wl-copy failed with {status}");
+    Ok(())
+}
 
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 20.0;
@@ -979,6 +1047,19 @@ impl Render for ImageViewToolbarControls {
         h_flex()
             .gap_1()
             .child(
+                CopyButton::new("copy-image", "")
+                    .tooltip_label("Copy Image")
+                    .custom_on_click({
+                        let image_view = image_view.downgrade();
+                        move |window, cx| {
+                            if let Some(view) = image_view.upgrade() {
+                                let image = view.read(cx).image_item.read(cx).image.clone();
+                                copy_image(std::future::ready(Ok(image)), window, cx);
+                            }
+                        }
+                    }),
+            )
+            .child(
                 IconButton::new("zoom-out", IconName::Dash)
                     .icon_size(IconSize::Small)
                     .tooltip(|_window, cx| Tooltip::for_action("Zoom Out", &ZoomOut, cx))
@@ -1174,6 +1255,29 @@ mod tests {
             .expect("test image should open");
 
         (project, image_item)
+    }
+
+    #[test]
+    fn copied_images_are_png() {
+        let image = pasteable_image(test_image(255)).expect("a PNM image converts");
+        assert_eq!(image.format, gpui::ImageFormat::Png);
+        let pixels = image::load_from_memory(&image.bytes)
+            .expect("the copy decodes")
+            .to_rgb8();
+        assert_eq!(pixels.get_pixel(0, 0).0, [255, 0, 0]);
+    }
+
+    #[gpui::test]
+    async fn test_copying_an_image_fills_the_clipboard(cx: &mut TestAppContext) {
+        init_test(cx);
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| copy_image(std::future::ready(Ok(test_image(255))), window, cx));
+        cx.run_until_parked();
+        let item = cx.read_from_clipboard().expect("the clipboard has an item");
+        assert!(matches!(
+            item.entries(),
+            [gpui::ClipboardEntry::Image(image)] if image.format == gpui::ImageFormat::Png
+        ));
     }
 
     fn draw_window(cx: &mut VisualTestContext) {

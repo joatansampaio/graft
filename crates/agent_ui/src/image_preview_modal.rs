@@ -1,11 +1,12 @@
 use std::{path::PathBuf, rc::Rc, sync::Arc};
 
+use anyhow::{Context as _, Result};
 use gpui::{
     App, ClickEvent, Context, DismissEvent, EventEmitter, FocusHandle, Focusable, ImageSource,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Resource,
     ScrollDelta, ScrollEvent, SharedString, Size, Window, img, point, px, size,
 };
-use ui::{Tooltip, prelude::*};
+use ui::{CopyButton, Tooltip, prelude::*};
 use workspace::ModalView;
 
 const MIN_ZOOM: f32 = 0.25;
@@ -29,6 +30,26 @@ impl PreviewImage {
         match self {
             Self::File(path) => ImageSource::Resource(Resource::Path(Arc::from(path.as_path()))),
             Self::Bytes(image) => ImageSource::Image(image.clone()),
+        }
+    }
+
+    fn load(self) -> Result<Arc<gpui::Image>> {
+        match self {
+            Self::Bytes(image) => Ok(image),
+            Self::File(path) => {
+                let bytes =
+                    std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+                // SVG is text, so its bytes don't say what it is.
+                let format = match image::guess_format(&bytes) {
+                    Ok(format) => gpui::ImageFormat::from_mime_type(format.to_mime_type())
+                        .context("this image format can't be copied")?,
+                    Err(_) if path.extension().is_some_and(|extension| extension == "svg") => {
+                        gpui::ImageFormat::Svg
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                Ok(Arc::new(gpui::Image::from_bytes(format, bytes)))
+            }
         }
     }
 
@@ -201,6 +222,9 @@ impl Render for ImagePreviewModal {
             .w(dialog.width)
             .h(dialog.height)
             .elevation_3(cx)
+            // The usual border is close to the app's own colors, and an image can be too, so mix in
+            // the text color, which stands out from the background in every theme.
+            .border_color(theme.border.blend(theme.text.opacity(0.4)))
             .overflow_hidden()
             .child(
                 h_flex()
@@ -236,6 +260,21 @@ impl Render for ImagePreviewModal {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_zoom(this.zoom * ZOOM_STEP, cx)
                             })),
+                    )
+                    .child(
+                        CopyButton::new("image-preview-copy", "")
+                            .tooltip_label("Copy Image")
+                            .custom_on_click({
+                                let image = self.image.clone();
+                                move |window, cx| {
+                                    let image = image.clone();
+                                    image_viewer::copy_image(
+                                        async move { image.load() },
+                                        window,
+                                        cx,
+                                    )
+                                }
+                            }),
                     )
                     .child(
                         Button::new("image-preview-open-in-tab", "Open in New Tab")
