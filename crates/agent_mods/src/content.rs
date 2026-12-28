@@ -89,6 +89,13 @@ pub enum SlotItem {
         detail: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         icon: Option<String>,
+        /// What clicking the stat does, such as running a command that filters the slot to the
+        /// things it counts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<Action>,
+        /// Colors, gradients, borders and shadows, in the side panel; see `StyleData`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style: Option<StyleData>,
     },
     /// A link that opens an http(s) URL.
     Link {
@@ -106,6 +113,9 @@ pub enum SlotItem {
         label: Option<String>,
         #[serde(default)]
         tone: Tone,
+        /// A color that replaces the tone's, as for a pill's `color`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
     },
     /// A thin separator.
     Divider,
@@ -167,6 +177,12 @@ pub enum SlotItem {
         /// Shown when there are no rows.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         empty_text: Option<String>,
+        /// Draws a line between the rows.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dividers: bool,
+        /// The space between rows. Give rows with their own `style` some.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap: Option<Space>,
     },
     /// A small table. Every row needs as many cells as there are columns.
     Table {
@@ -367,6 +383,9 @@ pub struct BoxData {
     /// Shown when the pointer rests on the box.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tooltip: Option<String>,
+    /// Colors, gradients, borders and shadows; see `StyleData`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<StyleData>,
     #[serde(default)]
     pub items: Vec<SlotItem>,
 }
@@ -381,6 +400,52 @@ pub enum BorderSpec {
     Theme(bool),
     Colored(String),
 }
+
+/// How a box, stat, list row or card is painted. Every color takes the same names as a box's
+/// `background`: `surface`, `elevated`, `editor`, a tone, or a named or hex color.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StyleData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
+    /// Fills the background with a gradient instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient: Option<GradientData>,
+    /// How strongly tones and named or hex colors fill the background or gradient, from 0 to 1.
+    /// Defaults to 0.14, a faint tint that keeps text readable; 1 is the solid color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength: Option<f32>,
+    /// Draws a border: `true` for the theme's, or a color for a colored one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border: Option<BorderSpec>,
+    /// Draws a solid bar of this color along the left edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent: Option<String>,
+    /// How round the corners are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corners: Option<Space>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding: Option<Space>,
+    /// Lifts it off the background with a soft shadow.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shadow: bool,
+    /// Surrounds it with a soft light of this color, to draw the eye to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glow: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GradientData {
+    /// A color as for `background`, or `transparent`.
+    pub from: String,
+    /// A color as for `background`, or `transparent`.
+    pub to: String,
+    /// The direction in degrees: 90 (the default) runs left to right, 180 top to bottom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle: Option<f32>,
+}
+
+/// The gradient color that lets whatever is behind show through.
+pub const TRANSPARENT: &str = "transparent";
 
 /// A background or border color a mod named, read once its name is known to be valid.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -796,6 +861,9 @@ pub struct ListRow {
     /// actions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<SlotItem>,
+    /// Colors, gradients, borders and shadows; see `StyleData`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<StyleData>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -878,6 +946,9 @@ pub struct Card {
     /// layout. Card placeholders work in their actions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<SlotItem>,
+    /// Colors, gradients, borders and shadows; see `StyleData`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<StyleData>,
 }
 
 /// Changes to one card. Fields left out keep their current value. A new card without a `title`
@@ -911,6 +982,8 @@ pub struct CardPatch {
     pub pills: Option<Vec<PillData>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub items: Option<Vec<SlotItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<StyleData>,
 }
 
 impl CardPatch {
@@ -932,6 +1005,9 @@ impl CardPatch {
         }
         if let Some(progress) = self.progress {
             card.progress = Some(progress);
+        }
+        if let Some(style) = &self.style {
+            card.style = Some(style.clone());
         }
         if let Some(busy) = self.busy {
             card.busy = busy;
@@ -995,6 +1071,7 @@ impl SlotContent {
                 match item {
                     SlotItem::Cards(block) => blocks.push(block),
                     SlotItem::Group { items, .. } => collect(items, blocks),
+                    SlotItem::Box(data) => collect(&mut data.items, blocks),
                     SlotItem::Tabs { tabs, .. } => {
                         for tab in tabs {
                             collect(&mut tab.items, blocks);
@@ -1093,6 +1170,7 @@ impl Validator {
                 if let Some(action) = &data.action {
                     self.action(action)?;
                 }
+                self.style(data.style.as_ref())?;
                 self.optional_text("box tooltip", data.tooltip.as_deref(), MAX_LABEL_CHARS)?;
                 self.items(&data.items, depth + 1, in_tabs)?;
             }
@@ -1109,8 +1187,14 @@ impl Validator {
                 value,
                 detail,
                 icon,
+                action,
+                style,
                 ..
             } => {
+                if let Some(action) = action {
+                    self.action(action)?;
+                }
+                self.style(style.as_ref())?;
                 text_limit("stat label", label, MAX_LABEL_CHARS)?;
                 text_limit("stat value", value, MAX_LABEL_CHARS)?;
                 self.optional_text("stat detail", detail.as_deref(), MAX_LABEL_CHARS)?;
@@ -1122,8 +1206,14 @@ impl Validator {
                 self.optional_icon(icon.as_deref())?;
             }
             SlotItem::Button(action) => self.action(action)?,
-            SlotItem::Progress { value, label, .. } => {
+            SlotItem::Progress {
+                value,
+                label,
+                color,
+                ..
+            } => {
                 validate_fraction(*value)?;
+                self.optional_color(color.as_deref())?;
                 self.optional_text("progress label", label.as_deref(), MAX_LABEL_CHARS)?;
             }
             SlotItem::Divider => {}
@@ -1178,6 +1268,8 @@ impl Validator {
                 actions,
                 rows,
                 empty_text,
+                dividers: _,
+                gap: _,
             } => {
                 self.optional_id(id.as_deref())?;
                 for action in actions {
@@ -1463,6 +1555,7 @@ impl Validator {
         for action in &row.actions {
             self.action(action)?;
         }
+        self.style(row.style.as_ref())?;
         self.items(&row.items, depth + 1, in_tabs)
     }
 
@@ -1519,7 +1612,43 @@ impl Validator {
         for action in &card.actions {
             self.action(action)?;
         }
+        self.style(card.style.as_ref())?;
         self.items(&card.items, depth + 1, in_tabs)
+    }
+
+    fn style(&self, style: Option<&StyleData>) -> Result<()> {
+        let Some(style) = style else {
+            return Ok(());
+        };
+        if let Some(strength) = style.strength {
+            ensure!(
+                (0.0..=1.0).contains(&strength),
+                "a style's strength must be between 0 and 1, got {strength}"
+            );
+        }
+        if let Some(BorderSpec::Colored(color)) = &style.border {
+            parse_fill(color)?;
+        }
+        for color in [&style.background, &style.accent, &style.glow]
+            .into_iter()
+            .flatten()
+        {
+            parse_fill(color)?;
+        }
+        if let Some(gradient) = &style.gradient {
+            for color in [&gradient.from, &gradient.to] {
+                if color.trim() != TRANSPARENT {
+                    parse_fill(color)?;
+                }
+            }
+            if let Some(angle) = gradient.angle {
+                ensure!(
+                    (-360.0..=360.0).contains(&angle),
+                    "a gradient's angle must be between -360 and 360, got {angle}"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn optional_color(&self, color: Option<&str>) -> Result<()> {
@@ -1964,6 +2093,10 @@ pub fn expand_item_actions(items: &mut [SlotItem], expand: &dyn Fn(&str) -> Stri
                 }
                 expand_item_actions(&mut data.items, expand);
             }
+            SlotItem::Stat {
+                action: Some(stat_action),
+                ..
+            } => action(stat_action, expand),
             SlotItem::Group { items, .. } => expand_item_actions(items, expand),
             SlotItem::Tabs { tabs, .. } => {
                 for tab in tabs {

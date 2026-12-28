@@ -6,15 +6,16 @@ use crate::{
     expand_row_prompt, parse_color, parse_icon, row_key,
 };
 use crate::{
-    Align, BorderSpec, BoxData, Fill, Justify, Size, Space, TextData, Weight, Width,
-    expand_item_actions, parse_fill,
+    Align, BorderSpec, BoxData, Fill, Justify, Size, Space, StyleData, TRANSPARENT, TextData,
+    Weight, Width, expand_item_actions, parse_fill,
 };
 use collections::{BTreeSet, HashMap};
 use component::{Component, ComponentScope, example_group_with_title, single_example};
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, DismissEvent, ElementId, Entity,
-    Animation, AnimationExt as _, FontWeight, Hsla, SharedString, WeakEntity, Window, ease_in_out,
-    linear_color_stop, linear_gradient, pulsating_between, px, relative, rems,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClickEvent, Context,
+    DismissEvent, ElementId, Entity, FontWeight, Hsla, SharedString, WeakEntity, Window,
+    ease_in_out, linear_color_stop, linear_gradient, pulsating_between, px, relative, rems,
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
 use ui::{
@@ -633,29 +634,11 @@ impl SlotView {
             .as_ref()
             .and_then(|action| Self::action_event(action, &no_placeholders));
         let hover = colors.element_hover;
-        let fill = |name: &str| -> Option<Hsla> {
-            Some(match parse_fill(name).ok()? {
-                Fill::Surface => colors.surface_background,
-                Fill::Elevated => colors.elevated_surface_background,
-                Fill::Editor => colors.editor_background,
-                Fill::Tone(tone) => tone_background(tone, cx).unwrap_or(colors.element_background),
-                Fill::Color(color) => color.opacity(0.14),
-            })
-        };
-        let border = match &data.border {
-            None | Some(BorderSpec::Theme(false)) => None,
-            Some(BorderSpec::Theme(true)) => Some(colors.border_variant),
-            Some(BorderSpec::Colored(name)) => match parse_fill(name).ok() {
-                Some(Fill::Tone(tone)) => Some(
-                    tone_foreground(tone, cx)
-                        .map(|color| color.opacity(0.6))
-                        .unwrap_or(colors.border),
-                ),
-                Some(Fill::Color(color)) => Some(color.opacity(0.6)),
-                Some(_) => Some(colors.border),
-                None => None,
-            },
-        };
+        let border = data
+            .border
+            .as_ref()
+            .and_then(|border| border_color(border, cx));
+        let is_tinted = data.style.as_ref().is_some_and(StyleData::has_fill);
         let container = div()
             .id(self.element_id(&path))
             .flex()
@@ -696,9 +679,13 @@ impl SlotView {
             })
             .when(data.rounded, |this| this.rounded_md())
             .when_some(border, |this, color| this.border_1().border_color(color))
-            .when_some(data.background.as_deref().and_then(fill), |this, color| {
-                this.bg(color)
-            })
+            .when_some(
+                data.background
+                    .as_deref()
+                    .and_then(|name| fill_color(name, None, cx)),
+                |this, color| this.bg(color),
+            )
+            .map(|this| paint(this, data.style.as_ref(), cx))
             .when_some(data.tooltip.clone(), |this, tooltip| {
                 this.tooltip(Tooltip::text(tooltip))
             });
@@ -710,7 +697,7 @@ impl SlotView {
                 );
                 container
                     .cursor_pointer()
-                    .hover(move |style| style.bg(hover))
+                    .hover(move |style| hover_style(style, is_tinted, hover))
                     .on_click(move |event, window, cx| handler(event, window, cx))
             }
             _ => container,
@@ -761,7 +748,20 @@ impl SlotView {
                 tone,
                 detail,
                 icon,
-            } => self.render_stat(label, value, *tone, detail.as_deref(), icon.as_deref(), cx),
+                action,
+                style,
+            } => {
+                let stat = self.render_stat(
+                    label,
+                    value,
+                    *tone,
+                    detail.as_deref(),
+                    icon.as_deref(),
+                    style.as_ref(),
+                    cx,
+                );
+                self.render_clickable_stat(stat, action.as_ref(), style.as_ref(), path, cx)
+            }
             SlotItem::Link { label, url, icon } => {
                 Button::new(self.element_id(path), label.clone())
                     .style(ButtonStyle::Transparent)
@@ -779,8 +779,17 @@ impl SlotView {
                     .into_any_element()
             }
             SlotItem::Button(action) => self.render_action(action, path, &no_placeholders),
-            SlotItem::Progress { value, label, .. } => {
-                self.render_progress(*value, label, path, cx)
+            SlotItem::Progress {
+                value,
+                label,
+                tone,
+                color,
+            } => {
+                let fill = color
+                    .as_deref()
+                    .and_then(|color| parse_color(color).ok())
+                    .or_else(|| tone_foreground(*tone, cx));
+                self.render_progress(*value, label, fill, path, cx)
             }
             SlotItem::Divider => {
                 if self.is_band() {
@@ -831,6 +840,8 @@ impl SlotView {
                 actions,
                 rows,
                 empty_text,
+                dividers,
+                gap,
             } => {
                 let path = id
                     .as_ref()
@@ -843,6 +854,8 @@ impl SlotView {
                         actions,
                         rows,
                         empty_text: empty_text.as_deref(),
+                        dividers: *dividers,
+                        gap: *gap,
                     },
                     &path,
                     cx,
@@ -1400,6 +1413,39 @@ impl SlotView {
             .into_any_element()
     }
 
+    fn render_clickable_stat(
+        &self,
+        stat: Div,
+        action: Option<&Action>,
+        style: Option<&StyleData>,
+        path: &str,
+        cx: &App,
+    ) -> AnyElement {
+        let Some((action, event)) =
+            action.and_then(|action| Some((action, Self::action_event(action, &no_placeholders)?)))
+        else {
+            return stat.into_any_element();
+        };
+        let handler = self.confirmed_handler(
+            event,
+            Confirmation::new(&action.label, &action.confirm, &action.confirm_detail),
+        );
+        let hover = cx.theme().colors().element_hover;
+        let is_tinted = style.is_some_and(StyleData::has_fill);
+        stat.id(self.element_id(path))
+            .cursor_pointer()
+            .hover(move |style| hover_style(style, is_tinted, hover))
+            .tooltip(Tooltip::text(
+                action
+                    .tooltip
+                    .clone()
+                    .unwrap_or_else(|| action.label.clone()),
+            ))
+            .on_click(move |event, window, cx| handler(event, window, cx))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_stat(
         &self,
         label: &str,
@@ -1407,8 +1453,9 @@ impl SlotView {
         tone: Tone,
         detail: Option<&str>,
         icon: Option<&str>,
+        style: Option<&StyleData>,
         cx: &App,
-    ) -> AnyElement {
+    ) -> Div {
         let icon = icon_for(icon);
         if self.is_band() {
             return h_flex()
@@ -1426,8 +1473,7 @@ impl SlotView {
                         .size(LabelSize::Small)
                         .weight(FontWeight::SEMIBOLD)
                         .color(tone_color(tone)),
-                )
-                .into_any_element();
+                );
         }
         v_flex()
             .flex_1()
@@ -1437,6 +1483,7 @@ impl SlotView {
             .rounded_md()
             .border_1()
             .border_color(cx.theme().colors().border_variant)
+            .map(|this| paint(this, style, cx))
             .child(
                 h_flex()
                     .gap_1()
@@ -1462,13 +1509,13 @@ impl SlotView {
                         .color(Color::Muted),
                 )
             })
-            .into_any_element()
     }
 
     fn render_progress(
         &self,
         value: f32,
         label: &Option<String>,
+        fill: Option<Hsla>,
         path: &str,
         cx: &App,
     ) -> AnyElement {
@@ -1480,7 +1527,10 @@ impl SlotView {
                 div()
                     .when(is_band, |this| this.w(px(80.)))
                     .when(!is_band, |this| this.flex_1())
-                    .child(ProgressBar::new(self.element_id(path), value, 1.0, cx)),
+                    .child(
+                        ProgressBar::new(self.element_id(path), value, 1.0, cx)
+                            .when_some(fill, |bar, fill| bar.fg_color(fill)),
+                    ),
             )
             .child(
                 Label::new(
@@ -1713,6 +1763,8 @@ impl SlotView {
             actions,
             rows,
             empty_text,
+            dividers,
+            gap,
         } = *list;
         let key = self.state_key(path);
         let selected = self.state.selected_rows(&key, rows);
@@ -1778,10 +1830,11 @@ impl SlotView {
         }
 
         let hover = cx.theme().colors().element_hover;
+        let divider = cx.theme().colors().border_variant;
         let all_keys = rows.iter().map(row_key).collect::<Vec<_>>();
         let all_selected = !rows.is_empty() && selected.len() == rows.len();
         v_flex()
-            .gap_0p5()
+            .gap(gap.map_or(px(2.), space))
             .when(
                 title.is_some() || (selectable && !rows.is_empty()),
                 |this| {
@@ -1829,6 +1882,7 @@ impl SlotView {
                 let row_path = format!("{path}-row-{index}");
                 let row_body = |row_body: Div| {
                     row_body
+                        .when(!row.items.is_empty(), |this| this.items_start())
                         .when_some(icon_for(row.icon.as_deref()), |this, icon| {
                             this.child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
                         })
@@ -1898,6 +1952,12 @@ impl SlotView {
                     .id(self.element_id(&row_path))
                     .w_full()
                     .gap_1()
+                    // With items under the title, the end of the row belongs beside the title.
+                    .when(!row.items.is_empty(), |this| this.items_start())
+                    .when(dividers && index > 0, |this| {
+                        this.border_t_1().border_color(divider)
+                    })
+                    .map(|this| paint(this, row.style.as_ref(), cx))
                     .when(selectable, |this| {
                         this.child(
                             Checkbox::new(
@@ -2400,7 +2460,9 @@ impl SlotView {
                             .with_animation(
                                 self.element_id(&format!("{path}-sweep")),
                                 busy_animation(Duration::from_millis(1400)),
-                                move |streak, delta| streak.left(relative(-segment + delta * (1.0 + segment))),
+                                move |streak, delta| {
+                                    streak.left(relative(-segment + delta * (1.0 + segment)))
+                                },
                             ),
                     ),
                 )
@@ -2453,12 +2515,10 @@ impl SlotView {
                     .size(px(6.))
                     .rounded_full()
                     .bg(dot_color)
-                    .shadow(vec![gpui::BoxShadow::new(
-                        px(0.),
-                        px(0.),
-                        dot_color.opacity(0.6),
-                    )
-                    .blur_radius(px(4.))])
+                    .shadow(vec![
+                        gpui::BoxShadow::new(px(0.), px(0.), dot_color.opacity(0.6))
+                            .blur_radius(px(4.)),
+                    ])
                     .with_animation(
                         self.element_id(&format!("{path}-pulse")),
                         Animation::new(Duration::from_millis(1600))
@@ -2515,12 +2575,20 @@ impl SlotView {
             .rounded_md()
             .border_1()
             .border_color(colors.border_variant)
-            .child(div().h(px(2.)).w_full().rounded_sm().bg(accent))
+            // A style's own accent bar replaces the status strip.
+            .when(
+                card.style
+                    .as_ref()
+                    .is_none_or(|style| style.accent.is_none()),
+                |this| this.child(div().h(px(2.)).w_full().rounded_sm().bg(accent)),
+            )
             .bg(if is_selected {
                 colors.element_selected
             } else {
                 colors.editor_background
             })
+            // The selection color has to stay visible on a styled card.
+            .when(!is_selected, |this| paint(this, card.style.as_ref(), cx))
             .child(
                 h_flex()
                     .gap_1p5()
@@ -2767,6 +2835,8 @@ struct ListParts<'a> {
     actions: &'a [Action],
     rows: &'a [ListRow],
     empty_text: Option<&'a str>,
+    dividers: bool,
+    gap: Option<Space>,
 }
 
 /// Calls `visit` on every item, including those inside groups and tabs.
@@ -2775,6 +2845,7 @@ fn collect_form_items(items: &[SlotItem], visit: &mut dyn FnMut(&SlotItem)) {
         visit(item);
         match item {
             SlotItem::Group { items, .. } => collect_form_items(items, visit),
+            SlotItem::Box(data) => collect_form_items(&data.items, visit),
             SlotItem::Tabs { tabs, .. } => {
                 for tab in tabs {
                     collect_form_items(&tab.items, visit);
@@ -2907,6 +2978,139 @@ fn icon_size(size: Size) -> IconSize {
         Size::Md => IconSize::Medium,
         Size::Lg => IconSize::Custom(rems(1.25)),
         Size::Xl => IconSize::Custom(rems(1.75)),
+    }
+}
+
+impl StyleData {
+    fn has_fill(&self) -> bool {
+        self.background.is_some() || self.gradient.is_some()
+    }
+}
+
+/// Paints a style onto an element. The names were checked when the content arrived.
+fn paint<E: Styled + ParentElement + FluentBuilder>(
+    element: E,
+    style: Option<&StyleData>,
+    cx: &App,
+) -> E {
+    let Some(style) = style else {
+        return element;
+    };
+    let corners = style.corners.map(space);
+    let gradient = style.gradient.as_ref().and_then(|gradient| {
+        let from = gradient_color(&gradient.from, &gradient.to, style.strength, cx)?;
+        let to = gradient_color(&gradient.to, &gradient.from, style.strength, cx)?;
+        Some(linear_gradient(
+            gradient.angle.unwrap_or(90.),
+            linear_color_stop(from, 0.),
+            linear_color_stop(to, 1.),
+        ))
+    });
+    let background = style
+        .background
+        .as_deref()
+        .and_then(|name| fill_color(name, style.strength, cx));
+    let accent = style
+        .accent
+        .as_deref()
+        .and_then(|name| solid_color(name, cx));
+    let glow = style.glow.as_deref().and_then(|name| solid_color(name, cx));
+    let mut shadows = Vec::new();
+    if style.shadow {
+        shadows.push(
+            gpui::BoxShadow::new(px(0.), px(2.), gpui::black().opacity(0.25)).blur_radius(px(6.)),
+        );
+    }
+    if let Some(glow) = glow {
+        shadows.push(gpui::BoxShadow::new(px(0.), px(0.), glow.opacity(0.35)).blur_radius(px(10.)));
+    }
+    element
+        .when_some(background, |this, color| this.bg(color))
+        .when_some(gradient, |this, gradient| this.bg(gradient))
+        .when_some(
+            style
+                .border
+                .as_ref()
+                .and_then(|border| border_color(border, cx)),
+            |this, color| this.border_1().border_color(color),
+        )
+        .when_some(style.padding, |this, padding| this.p(space(padding)))
+        .when_some(corners, |this, corners| this.rounded(corners))
+        .when(!shadows.is_empty(), |this| this.shadow(shadows))
+        .when_some(accent, |this, color| {
+            this.relative().child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(3.))
+                    .rounded_l(corners.unwrap_or_default())
+                    .bg(color),
+            )
+        })
+}
+
+/// A tinted element keeps its colors on hover and only fades a little.
+fn hover_style(
+    style: gpui::StyleRefinement,
+    is_tinted: bool,
+    hover: Hsla,
+) -> gpui::StyleRefinement {
+    if is_tinted {
+        style.opacity(0.8)
+    } else {
+        style.bg(hover)
+    }
+}
+
+const DEFAULT_FILL_STRENGTH: f32 = 0.14;
+
+fn fill_color(name: &str, strength: Option<f32>, cx: &App) -> Option<Hsla> {
+    let colors = cx.theme().colors();
+    Some(match (parse_fill(name).ok()?, strength) {
+        (Fill::Surface, _) => colors.surface_background,
+        (Fill::Elevated, _) => colors.elevated_surface_background,
+        (Fill::Editor, _) => colors.editor_background,
+        (Fill::Tone(tone), None) => tone_background(tone, cx).unwrap_or(colors.element_background),
+        (Fill::Tone(tone), Some(strength)) => tone_foreground(tone, cx)
+            .unwrap_or(colors.text_muted)
+            .opacity(strength),
+        (Fill::Color(color), strength) => color.opacity(strength.unwrap_or(DEFAULT_FILL_STRENGTH)),
+    })
+}
+
+/// A gradient's end. `transparent` takes the other end's hue, so the blend doesn't turn gray.
+fn gradient_color(name: &str, other: &str, strength: Option<f32>, cx: &App) -> Option<Hsla> {
+    if name.trim() != TRANSPARENT {
+        return fill_color(name, strength, cx);
+    }
+    if other.trim() == TRANSPARENT {
+        return Some(gpui::transparent_black());
+    }
+    Some(fill_color(other, strength, cx)?.opacity(0.))
+}
+
+fn solid_color(name: &str, cx: &App) -> Option<Hsla> {
+    match parse_fill(name).ok()? {
+        Fill::Tone(tone) => Some(tone_foreground(tone, cx).unwrap_or(cx.theme().colors().border)),
+        Fill::Color(color) => Some(color),
+        Fill::Surface | Fill::Elevated | Fill::Editor => Some(cx.theme().colors().border),
+    }
+}
+
+fn border_color(border: &BorderSpec, cx: &App) -> Option<Hsla> {
+    let colors = cx.theme().colors();
+    match border {
+        BorderSpec::Theme(false) => None,
+        BorderSpec::Theme(true) => Some(colors.border_variant),
+        BorderSpec::Colored(name) => Some(match parse_fill(name).ok()? {
+            Fill::Tone(tone) => tone_foreground(tone, cx)
+                .map(|color| color.opacity(0.6))
+                .unwrap_or(colors.border),
+            Fill::Color(color) => color.opacity(0.6),
+            Fill::Surface | Fill::Elevated | Fill::Editor => colors.border,
+        }),
     }
 }
 

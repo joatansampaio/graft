@@ -53,6 +53,8 @@ The panel remembers which mod you picked, what you folded, which tabs you chose 
 
 Cards are for pieces of work: one per review, per failing test, per migration step. Each card shows a status, progress, a few lines about what's happening, fields and its own buttons. While a card is busy, its progress bar and status are animated. The cards block on top shows how many are done, an overall progress bar, and buttons that apply to every card.
 
+A mod can also paint boxes, stats, list rows and cards with its own colors: backgrounds, gradients, borders, an accent bar on the left edge, shadows and a glow. Stats can be clickable, for example to filter a list to the items they count.
+
 When a block is selectable, tick cards to choose which ones the block's buttons apply to. With nothing ticked, they apply to all cards. A button like "Approve selected" sends the agent a prompt listing the chosen cards.
 
 Cards update in place. The agent creates them, then starts a subagent per card and tells each one which card it owns. Each subagent calls `update_mod_cards` as it works, so you watch every card move while the main agent continues.

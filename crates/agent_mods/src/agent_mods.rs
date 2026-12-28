@@ -422,8 +422,8 @@ pub struct ModManifest {
 
 /// A program that a mod's buttons run directly. Graft runs it in the mods folder with these
 /// environment variables: `GRAFT_MOD_ID`, `GRAFT_SLOT`, `GRAFT_INPUT` (the button's `input`, with
-/// placeholders filled in), `GRAFT_PROJECT_DIR` (the project's first folder, when there is one)
-/// and `GRAFT_CONTENT` (the slot's current content as JSON). Its standard output is empty or a
+/// placeholders filled in), `GRAFT_PROJECT_DIR` (the project's first folder, when there is one),
+/// `GRAFT_SESSION_ID` (the agent's id for the conversation, when it has one) and `GRAFT_CONTENT` (the slot's current content as JSON). Its standard output is empty or a
 /// JSON object that says what to do next; see `CommandOutput`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ModCommand {
@@ -1102,6 +1102,58 @@ mod tests {
             entries[0].open.as_ref().map(|open| open.path.as_str()),
             Some("src/kr-715.rs")
         );
+    }
+
+    #[test]
+    fn card_updates_reach_cards_inside_boxes() {
+        let mut content: SlotContent = serde_json::from_value(serde_json::json!({"items": [
+            {"type": "box", "items": [
+                {"type": "cards", "id": "work", "cards": [{"id": "one", "title": "One"}]}
+            ]}
+        ]}))
+        .expect("content parses");
+        content.apply_card_changes(
+            "work",
+            &[CardPatch {
+                id: "one".into(),
+                body: Some("Fixed".into()),
+                ..CardPatch::default()
+            }],
+            &[],
+        );
+        assert_eq!(content.items.len(), 1);
+        let blocks = content.cards_blocks_mut();
+        assert_eq!(blocks[0].cards[0].body.as_deref(), Some("Fixed"));
+    }
+
+    #[test]
+    fn styles_and_clickable_stats_are_checked() {
+        let parse = |style: serde_json::Value| {
+            let content: SlotContent = serde_json::from_value(serde_json::json!({"items": [
+                {"type": "stat", "label": "Over", "value": "2", "style": style,
+                 "action": {"label": "Show", "command": "refresh", "input": "red"}},
+                {"type": "list", "dividers": true, "rows": [{"title": "One", "style": style}]},
+                {"type": "box", "style": style},
+                {"type": "progress", "value": 0.5, "color": "orange"},
+            ]}))
+            .expect("content parses");
+            content.validate()
+        };
+        parse(serde_json::json!({
+            "gradient": {"from": "red", "to": "transparent", "angle": 90}, "strength": 0.3,
+            "border": "error", "accent": "#ff8800", "corners": "md", "padding": "md",
+            "shadow": true, "glow": "warning"
+        }))
+        .expect("a full style is valid");
+        for bad in [
+            serde_json::json!({"background": "mauvelous"}),
+            serde_json::json!({"accent": "transparent"}),
+            serde_json::json!({"strength": 2}),
+            serde_json::json!({"gradient": {"from": "red", "to": "nope"}}),
+            serde_json::json!({"gradient": {"from": "red", "to": "blue", "angle": 900}}),
+        ] {
+            assert!(parse(bad.clone()).is_err(), "{bad}");
+        }
     }
 
     #[test]

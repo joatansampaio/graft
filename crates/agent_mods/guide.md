@@ -93,6 +93,23 @@ the rest (below) are ready-made components you can mix in anywhere, including in
 - `icon`: a Graft icon `name`, with `size` and a `tone` or `color`.
 - `spacer`: grows to push the items after it to the far end of a row or column.
 
+A `style` object on a `box`, `stat`, list row or card paints the whole element:
+
+- `background`: a color, or `gradient`: `{"from": "red", "to": "transparent", "angle": 90}`. The
+  angle is in degrees: 90 (the default) runs left to right, 180 top to bottom.
+- `strength`: how strongly tones and named or hex colors fill it, from 0 to 1. The default is a
+  faint 0.14. Keep it under about 0.4 behind text, or the text gets hard to read.
+- `accent`: a solid bar along the left edge. `border`: `true` or a color.
+- `corners` and `padding`: the same sizes as a box's `padding`.
+- `shadow`: `true` for a soft shadow. `glow`: a soft light of a color, for the one or two things
+  that need the user.
+
+Colors are the ones a box's `background` takes: `surface`, `elevated`, `editor`, a tone, or a named
+or hex color. Example:
+`{"type": "box", "style": {"gradient": {"from": "orange", "to": "transparent"}, "accent": "orange", "corners": "md", "padding": "md"}, "items": […]}`.
+To separate plain rows, set `"dividers": true` on the list; for styled rows, set its `gap` (a size
+such as `sm`) instead. A card whose style has an `accent` loses the colored strip at its top.
+
 Cards and list rows take `items` too, drawn inside them, so a card's or row's body can be any
 layout; actions in those items can use the card's or row's placeholders.
 
@@ -162,6 +179,9 @@ A review lane, built from primitives:
 - `text` presets: `normal`, `bold`, `italic`, `small`, `mono` (see "Layout" for full styling).
   Line breaks are kept.
 - `stat` shows a big number in the panel and `label value` in the band. Put a few in a row group.
+  With an `action` (the same shape as a button) the user can click it in the panel, for example to
+  run a command that filters the slot to what it counts; mark the active one with a `style`.
+- `progress` can take a `tone`, or a `color` as a pill does.
 - A `pill` (and a card's `status`) can take a `color` instead of a tone: `gray`, `brown`, `red`,
   `orange`, `yellow`, `green`, `teal`, `blue`, `indigo`, `purple`, `pink`, or a hex color such as
   `#8b5a2b`.
@@ -762,8 +782,9 @@ them directly; you aren't involved.
   anyone asking. Keep it quick.
 
 Graft passes the command `GRAFT_MOD_ID`, `GRAFT_SLOT`, `GRAFT_INPUT` (the button's `input`),
-`GRAFT_PROJECT_DIR` (the project's folder) and `GRAFT_CONTENT` (the slot's current content as
-JSON) as environment variables. The command prints nothing, or one JSON object:
+`GRAFT_PROJECT_DIR` (the project's folder), `GRAFT_SESSION_ID` (the agent's id for the
+conversation, when it has one) and `GRAFT_CONTENT` (the slot's current content as JSON) as
+environment variables. The command prints nothing, or one JSON object:
 
 ```json
 {"content": {"title": "Builds", "items": [{"type": "pill", "label": "main: passing", "tone": "success"}]}, "message": "Updated just now"}

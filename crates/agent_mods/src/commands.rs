@@ -102,6 +102,8 @@ pub struct CommandRun {
     pub command: ModCommand,
     pub input: Option<String>,
     pub project_dir: Option<PathBuf>,
+    /// The agent's id for the conversation, when it has one.
+    pub session_id: Option<String>,
     pub content: Option<SlotContent>,
 }
 
@@ -142,6 +144,9 @@ impl CommandRun {
             .kill_on_drop(true);
         if let Some(project_dir) = &self.project_dir {
             command.env("GRAFT_PROJECT_DIR", project_dir);
+        }
+        if let Some(session_id) = &self.session_id {
+            command.env("GRAFT_SESSION_ID", session_id);
         }
         if let Some(content) = &self.content
             && let Ok(json) = serde_json::to_string(content)
@@ -287,11 +292,14 @@ mod tests {
             },
             input: Some("KR-1".into()),
             project_dir: None,
+            session_id: Some("session-7".into()),
             content: None,
         };
 
         let stdout = futures::executor::block_on(
-            run(r#"printf '{"message": "%s in %s"}' "$GRAFT_INPUT" "$(basename "$PWD")""#)
+            run(
+                r#"printf '{"message": "%s in %s for %s"}' "$GRAFT_INPUT" "$(basename "$PWD")" "$GRAFT_SESSION_ID""#,
+            )
                 .run(futures::future::pending()),
         )
         .expect("command runs");
@@ -300,7 +308,10 @@ mod tests {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        assert_eq!(output.message, Some(format!("KR-1 in {dir_name}")));
+        assert_eq!(
+            output.message,
+            Some(format!("KR-1 in {dir_name} for session-7"))
+        );
 
         let error = futures::executor::block_on(
             run("echo 'token missing' >&2; exit 3").run(futures::future::pending()),

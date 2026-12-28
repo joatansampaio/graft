@@ -640,6 +640,12 @@ impl ThreadView {
             command: command.clone(),
             input,
             project_dir: self.project_dir(cx),
+            session_id: Some(
+                self.parent_session_id
+                    .clone()
+                    .unwrap_or_else(|| self.thread.read(cx).session_id().clone())
+                    .to_string(),
+            ),
             content: slots.get(mod_id, slot).cloned(),
         };
         if !quiet {
