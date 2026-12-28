@@ -14,6 +14,28 @@ pub struct TerminalSandboxWarning {
     pub docs_url: SharedString,
 }
 
+/// What a command's one-line row shows in place of its card.
+struct CommandSummary {
+    title: SharedString,
+    command: SharedString,
+}
+
+/// Lines and characters of a command that the summary row's tooltip shows.
+const COMMAND_PREVIEW_LINES: usize = 12;
+const COMMAND_PREVIEW_LINE_CHARS: usize = 100;
+
+fn command_preview(command: &str) -> String {
+    let mut lines = command
+        .lines()
+        .take(COMMAND_PREVIEW_LINES)
+        .map(|line| util::truncate_and_trailoff(line, COMMAND_PREVIEW_LINE_CHARS))
+        .collect::<Vec<_>>();
+    if command.lines().nth(COMMAND_PREVIEW_LINES).is_some() {
+        lines.push("…".into());
+    }
+    lines.join("\n")
+}
+
 #[derive(IntoElement, RegisterComponent)]
 pub struct TerminalToolHeader {
     id: SharedString,
@@ -30,6 +52,7 @@ pub struct TerminalToolHeader {
     on_stop: Option<ClickHandler>,
     stop_description: SharedString,
     command_slot: Option<AnyElement>,
+    summary: Option<CommandSummary>,
     rounded_top: bool,
     rounded_bottom: bool,
 }
@@ -56,6 +79,7 @@ impl TerminalToolHeader {
             on_stop: None,
             stop_description: "Also possible by placing your cursor inside the terminal and using regular terminal bindings.".into(),
             command_slot: None,
+            summary: None,
             rounded_top: false,
             rounded_bottom: false,
         }
@@ -114,6 +138,20 @@ impl TerminalToolHeader {
         self
     }
 
+    /// Draws one line with `title` instead of the card. Clicking anywhere on it expands it, and
+    /// pointing at it shows the start of `command`.
+    pub fn summary(
+        mut self,
+        title: impl Into<SharedString>,
+        command: impl Into<SharedString>,
+    ) -> Self {
+        self.summary = Some(CommandSummary {
+            title: title.into(),
+            command: command.into(),
+        });
+        self
+    }
+
     pub fn command_slot(mut self, element: impl IntoElement) -> Self {
         self.command_slot = Some(element.into_any_element());
         self
@@ -141,6 +179,7 @@ impl RenderOnce for TerminalToolHeader {
             on_stop,
             stop_description,
             command_slot,
+            summary,
             rounded_top,
             rounded_bottom,
         } = self;
@@ -153,119 +192,154 @@ impl RenderOnce for TerminalToolHeader {
             .element_background
             .blend(cx.theme().colors().editor_foreground.opacity(0.025));
 
+        let is_summary = summary.is_some();
         let header_row = h_flex()
             .id(child_id("header"))
-            .pt_1()
-            .pl_1p5()
-            .pr_1()
             .flex_none()
             .gap_1()
-            .justify_between()
-            .rounded_t_md()
-            .child(
-                div().w_full().min_w_0().overflow_hidden().child(
-                    Label::new(working_dir)
-                        .buffer_font(cx)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted)
-                        .truncate_start(),
-                ),
-            )
-            .child(
-                Disclosure::new(child_id("disclosure"), is_expanded)
-                    .opened_icon(IconName::ChevronUp)
-                    .closed_icon(IconName::ChevronDown)
-                    .visible_on_hover(&hover_group)
-                    .when_some(on_toggle_expand, |this, handler| this.on_click(handler)),
-            )
-            .when(show_elapsed, |header| {
-                let elapsed = elapsed.unwrap_or_default();
-                header.child(
-                    Label::new(format!("({})", duration_alt_display(elapsed)))
-                        .buffer_font(cx)
-                        .color(Color::Muted)
-                        .size(LabelSize::XSmall)
-                        .mr_0p5()
-                        .when(truncated_tooltip.is_some(), |s| s.mr_0()),
+            .justify_between();
+        let header_row = if let Some(CommandSummary { title, command }) = summary {
+            let hover_bg = cx.theme().colors().element_hover;
+            header_row
+                .debug_selector(|| "terminal-tool-summary".into())
+                .py_0p5()
+                .px_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover_bg))
+                .child(
+                    Icon::new(IconName::ToolTerminal)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
                 )
-            })
-            .when(running, |header| {
-                header
-                    .gap_1p5()
-                    .child(
-                        Icon::new(IconName::LoadCircle)
-                            .size(IconSize::Small)
+                .child(
+                    div().flex_1().min_w_0().overflow_hidden().child(
+                        Label::new(title)
+                            .size(LabelSize::Small)
                             .color(Color::Muted)
-                            .with_rotate_animation(2),
+                            .truncate(),
+                    ),
+                )
+                .tooltip(move |_, cx| {
+                    Tooltip::with_meta(
+                        "Click to Show the Command and Its Output",
+                        None,
+                        command_preview(&command),
+                        cx,
                     )
-                    .when_some(on_stop, |header, handler| {
-                        header
-                            .child(Divider::vertical().color(DividerColor::Border).ml_1())
-                            .child(
-                                IconButton::new(child_id("stop"), IconName::Stop)
-                                    .icon_size(IconSize::Small)
-                                    .icon_color(Color::Error)
-                                    .tooltip(move |_window, cx| {
-                                        Tooltip::with_meta(
-                                            "Stop This Command",
-                                            None,
-                                            stop_description.clone(),
-                                            cx,
-                                        )
-                                    })
-                                    .on_click(handler),
-                            )
-                    })
-            })
-            .when_some(truncated_tooltip, |header, tooltip| {
-                header.child(
-                    IconButton::new(child_id("truncated"), IconName::Info)
+                })
+                .when_some(on_toggle_expand, |this, handler| this.on_click(handler))
+        } else {
+            header_row
+                .pt_1()
+                .pl_1p5()
+                .pr_1()
+                .rounded_t_md()
+                .child(
+                    div().w_full().min_w_0().overflow_hidden().child(
+                        Label::new(working_dir)
+                            .buffer_font(cx)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .truncate_start(),
+                    ),
+                )
+                .child(
+                    Disclosure::new(child_id("disclosure"), is_expanded)
+                        .opened_icon(IconName::ChevronUp)
+                        .closed_icon(IconName::ChevronDown)
+                        .visible_on_hover(&hover_group)
+                        .when_some(on_toggle_expand, |this, handler| this.on_click(handler)),
+                )
+        }
+        .when(show_elapsed, |header| {
+            let elapsed = elapsed.unwrap_or_default();
+            header.child(
+                Label::new(format!("({})", duration_alt_display(elapsed)))
+                    .buffer_font(cx)
+                    .color(Color::Muted)
+                    .size(LabelSize::XSmall)
+                    .mr_0p5()
+                    .when(truncated_tooltip.is_some(), |s| s.mr_0()),
+            )
+        })
+        .when(running, |header| {
+            header
+                .gap_1p5()
+                .child(
+                    Icon::new(IconName::LoadCircle)
+                        .size(IconSize::Small)
+                        .color(Color::Muted)
+                        .with_rotate_animation(2),
+                )
+                .when_some(on_stop, |header, handler| {
+                    header
+                        .child(Divider::vertical().color(DividerColor::Border).ml_1())
+                        .child(
+                            IconButton::new(child_id("stop"), IconName::Stop)
+                                .icon_size(IconSize::Small)
+                                .icon_color(Color::Error)
+                                .tooltip(move |_window, cx| {
+                                    Tooltip::with_meta(
+                                        "Stop This Command",
+                                        None,
+                                        stop_description.clone(),
+                                        cx,
+                                    )
+                                })
+                                .on_click(handler),
+                        )
+                })
+        })
+        .when_some(truncated_tooltip, |header, tooltip| {
+            header.child(
+                IconButton::new(child_id("truncated"), IconName::Info)
+                    .cursor_style(CursorStyle::Arrow)
+                    .style(ButtonStyle::Transparent)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .tooltip(Tooltip::text(tooltip)),
+            )
+        })
+        .when(failed, |header| {
+            header
+                .debug_selector(|| format!("terminal-tool-failed-{exit_code:?}"))
+                .child(
+                    IconButton::new(child_id("failed"), IconName::Close)
                         .cursor_style(CursorStyle::Arrow)
                         .style(ButtonStyle::Transparent)
                         .icon_size(IconSize::Small)
-                        .icon_color(Color::Muted)
-                        .tooltip(Tooltip::text(tooltip)),
+                        .icon_color(Color::Error)
+                        .when_some(exit_code, |this, code| {
+                            this.tooltip(Tooltip::text(format!("Exited with code {code}")))
+                        }),
                 )
-            })
-            .when(failed, |header| {
-                header
-                    .debug_selector(|| format!("terminal-tool-failed-{exit_code:?}"))
-                    .child(
-                        IconButton::new(child_id("failed"), IconName::Close)
-                            .cursor_style(CursorStyle::Arrow)
-                            .style(ButtonStyle::Transparent)
-                            .icon_size(IconSize::Small)
-                            .icon_color(Color::Error)
-                            .when_some(exit_code, |this, code| {
-                                this.tooltip(Tooltip::text(format!("Exited with code {code}")))
-                            }),
-                    )
-            })
-            .when_some(sandbox_warning, |header, warning| {
-                let TerminalSandboxWarning {
-                    title,
-                    detail,
-                    docs_url,
-                } = warning;
-                header.child(
-                    IconButton::new(child_id("sandbox-not-applied"), IconName::LockOff)
-                        .icon_size(IconSize::Small)
-                        .tooltip(move |_window, cx| {
-                            Tooltip::with_meta(
-                                title.clone(),
-                                None,
-                                format!("{detail} Click to learn more about sandboxing."),
-                                cx,
-                            )
-                        })
-                        .on_click(move |_, _, cx| cx.open_url(&docs_url)),
-                )
-            });
+        })
+        .when_some(sandbox_warning, |header, warning| {
+            let TerminalSandboxWarning {
+                title,
+                detail,
+                docs_url,
+            } = warning;
+            header.child(
+                IconButton::new(child_id("sandbox-not-applied"), IconName::LockOff)
+                    .icon_size(IconSize::Small)
+                    .tooltip(move |_window, cx| {
+                        Tooltip::with_meta(
+                            title.clone(),
+                            None,
+                            format!("{detail} Click to learn more about sandboxing."),
+                            cx,
+                        )
+                    })
+                    .on_click(move |_, _, cx| cx.open_url(&docs_url)),
+            )
+        });
 
         v_flex()
             .group(hover_group)
             .text_xs()
-            .bg(header_bg)
+            .when(!is_summary, |header| header.bg(header_bg))
             .when(rounded_top, |header| header.rounded_t_md())
             .when(rounded_bottom, |header| header.rounded_b_md())
             .child(header_row)

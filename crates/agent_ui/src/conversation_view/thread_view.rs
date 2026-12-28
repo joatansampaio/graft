@@ -863,6 +863,37 @@ enum ThreadControlsPosition {
     ThreadBottom,
 }
 
+/// The command in a command tool call's label, which is a fenced code block.
+fn command_text(label: &str) -> &str {
+    label
+        .strip_prefix("```\n")
+        .and_then(|label| label.strip_suffix("\n```"))
+        .unwrap_or(label)
+}
+
+/// What the agent says a command does, for agents that say it.
+fn command_description(tool_call: &ToolCall) -> Option<SharedString> {
+    let description = tool_call.raw_input.as_ref()?.get("description")?.as_str()?;
+    let line = description
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    Some(line.to_string().into())
+}
+
+/// A command's name on one line: its description, or else its first line.
+fn command_title(tool_call: &ToolCall, command: &str) -> SharedString {
+    command_description(tool_call).unwrap_or_else(|| {
+        command
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("Run a command")
+            .to_string()
+            .into()
+    })
+}
+
 /// How a tool call is rendered relative to its surroundings.
 ///
 /// `Standalone` draws its own border/margin/location header. `Embedded` is
@@ -9835,6 +9866,24 @@ impl ThreadView {
         })
     }
 
+    /// Whether a command shows as one line. It shows in full while the user has to approve it,
+    /// and while they search the thread, so matches in commands stay visible.
+    fn shows_command_summary(
+        &self,
+        tool_call: &ToolCall,
+        needs_confirmation: bool,
+        layout: ToolCallLayout,
+        cx: &App,
+    ) -> bool {
+        !needs_confirmation
+            && layout == ToolCallLayout::Standalone
+            && !self.thread_search_visible
+            && !self
+                .entry_view_state
+                .read(cx)
+                .is_tool_call_content_visible(tool_call)
+    }
+
     fn render_collapsible_command(
         &self,
         group: SharedString,
@@ -9843,14 +9892,7 @@ impl ThreadView {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        // The label's markdown source is a fenced code block (```\n...\n```);
-        // strip the fences so the copy button yields just the command text.
-        let command_source = command.read(cx).source();
-        let command_text = command_source
-            .strip_prefix("```\n")
-            .and_then(|s| s.strip_suffix("\n```"))
-            .unwrap_or(&command_source)
-            .to_string();
+        let command_text = command_text(command.read(cx).source()).to_string();
 
         let mut style =
             MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_agent_buffer_font(cx);
@@ -9962,14 +10004,14 @@ impl ThreadView {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "current directory".to_string());
+        // The description is what the user clicked, so the open card keeps it.
+        let header_label = match command_description(tool_call) {
+            Some(description) => format!("{description} · {working_dir}"),
+            None => working_dir,
+        };
+        let shows_summary = self.shows_command_summary(tool_call, needs_confirmation, layout, cx);
 
-        let command_element = self.render_collapsible_command(
-            header_group.clone(),
-            false,
-            tool_call.label.clone(),
-            window,
-            cx,
-        );
+        let command_group = header_group.clone();
 
         let is_expanded = self
             .entry_view_state
@@ -10009,7 +10051,7 @@ impl ThreadView {
         let header = TerminalToolHeader::new(
             terminal.entity_id().to_string(),
             header_group,
-            working_dir,
+            header_label,
             is_expanded,
         )
         .rounded_corners(is_standalone, is_standalone && !has_content_below)
@@ -10056,7 +10098,23 @@ impl ThreadView {
         .when_some(tool_call.sandbox_not_applied.as_ref(), |header, reason| {
             header.sandbox_warning(self.sandbox_not_applied_warning(reason, cx))
         })
-        .command_slot(command_element);
+        .map(|header| {
+            if shows_summary {
+                let command = command_text(tool_call.label.read(cx).source()).to_string();
+                header.summary(command_title(tool_call, &command), command)
+            } else {
+                header.command_slot(self.render_collapsible_command(
+                    command_group,
+                    false,
+                    tool_call.label.clone(),
+                    window,
+                    cx,
+                ))
+            }
+        });
+        if shows_summary {
+            return div().mx_5().my_0p5().child(header).into_any();
+        }
 
         let terminal_content = terminal_view.filter(|_| is_expanded).map(|terminal_view| {
             let element = if terminal_view
@@ -10335,6 +10393,37 @@ impl ThreadView {
             })
             .unwrap_or((false, focus_handle.clone()));
 
+        if is_terminal_tool && self.shows_command_summary(tool_call, needs_confirmation, layout, cx)
+        {
+            let command = command_text(tool_call.label.read(cx).source()).to_string();
+            let id = tool_call.id.clone();
+            return div().mx_5().my_0p5().child(
+                TerminalToolHeader::new(card_header_id.clone(), card_header_id, "", false)
+                    .summary(command_title(tool_call, &command), command)
+                    .running(matches!(
+                        tool_call.status(),
+                        ToolCallStatus::Pending | ToolCallStatus::InProgress
+                    ))
+                    .when(failed_or_canceled, |header| header.failed(None))
+                    .when(tool_call.can_cancel(), |header| {
+                        let id = id.clone();
+                        header
+                            .on_stop(cx.listener(move |this, _, _, cx| {
+                                this.cancel_tool_call(id.clone(), cx);
+                            }))
+                            .stop_description("Asks the agent to stop this command.")
+                    })
+                    .on_toggle_expand(cx.listener(move |this, _, window, cx| {
+                        this.entry_view_state.update(cx, |state, _cx| {
+                            state.set_tool_call_expanded(&id, true);
+                        });
+                        this.materialize_tool_call_views(entry_ix, window, cx);
+                        this.refresh_thread_search(window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+
         let use_card_layout = needs_confirmation || is_edit || is_terminal_tool;
 
         let has_image_content = tool_call.content().iter().any(|c| c.image().is_some());
@@ -10597,7 +10686,28 @@ impl ThreadView {
                             window,
                             cx,
                         )
-                        .bg(self.tool_card_header_bg(cx)),
+                        .bg(self.tool_card_header_bg(cx))
+                        .when(!needs_confirmation, |this| {
+                            let id = tool_call.id.clone();
+                            this.child(
+                                div().absolute().top_1().right_8().child(
+                                    IconButton::new(
+                                        ("collapse-command", entry_ix),
+                                        IconName::ChevronUp,
+                                    )
+                                    .icon_size(IconSize::Small)
+                                    .icon_color(Color::Muted)
+                                    .tooltip(Tooltip::text("Show as One Line"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.entry_view_state.update(cx, |state, _cx| {
+                                            state.set_tool_call_expanded(&id, false);
+                                        });
+                                        this.refresh_thread_search(window, cx);
+                                        cx.notify();
+                                    })),
+                                ),
+                            )
+                        }),
                     )
                 } else {
                     this.child(

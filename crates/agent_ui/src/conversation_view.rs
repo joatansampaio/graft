@@ -15009,6 +15009,47 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_a_command_shows_as_one_line_until_clicked(cx: &mut TestAppContext) {
+        use agent_client_protocol::v2::schema as acp_v2;
+
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let command = "echo line\n".repeat(30);
+        let update: acp_v2::ToolCallUpdate = serde_json::from_value(json!({
+            "toolCallId": "build",
+            "title": format!("```\n{command}\n```"),
+            "kind": "execute",
+            "status": "completed",
+            "rawInput": {"command": command, "description": "Build the app"},
+        }))
+        .expect("tool call should deserialize");
+        thread
+            .update(cx, |thread, cx| thread.upsert_wire_tool_call(update, cx))
+            .expect("tool call should apply");
+        cx.run_until_parked();
+
+        let summary = cx
+            .debug_bounds("terminal-tool-summary")
+            .expect("the command shows as a summary");
+        assert!(summary.size.height < px(40.), "one line, got {summary:?}");
+
+        cx.simulate_click(summary.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("terminal-tool-summary").is_none());
+        let card = cx
+            .debug_bounds("tool-call-build-standalone")
+            .expect("the command shows in full");
+        assert!(
+            card.size.height > px(200.),
+            "every line shows, got {card:?}"
+        );
+    }
+
+    #[gpui::test]
     async fn test_runs_of_tool_calls_fold_into_one_line(cx: &mut TestAppContext) {
         use agent_client_protocol::v2::schema as acp_v2;
 
