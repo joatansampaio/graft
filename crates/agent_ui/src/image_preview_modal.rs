@@ -11,7 +11,7 @@ use gpui::{
 use ui::{CopyButton, Divider, Tooltip, prelude::*};
 use workspace::ModalView;
 
-use crate::image_annotation::{self, Annotation, Shape, TEXT_FONT, TEXT_LINE_HEIGHT};
+use crate::image_annotation::{self, Annotation, InkColor, Shape, TEXT_FONT, TEXT_LINE_HEIGHT};
 
 const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 8.;
@@ -114,6 +114,10 @@ pub(crate) struct ImagePreviewModal {
     tool: Option<Tool>,
     /// An index into `THICKNESSES`.
     thickness: usize,
+    color: InkColor,
+    /// The highlight has its own color, because a good one for it is a bad one for lines.
+    highlight_color: InkColor,
+    palette_open: bool,
     annotations: Vec<Annotation>,
     /// The drawings before each change, for undo.
     history: Vec<Vec<Annotation>>,
@@ -142,6 +146,9 @@ impl ImagePreviewModal {
             drag_from: None,
             tool: None,
             thickness: DEFAULT_THICKNESS,
+            color: InkColor::Red,
+            highlight_color: InkColor::Yellow,
+            palette_open: false,
             annotations: Vec::new(),
             history: Vec::new(),
             annotation_drag: None,
@@ -221,12 +228,31 @@ impl ImagePreviewModal {
 
     pub(crate) fn toggle_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_text(window, cx);
+        self.palette_open = false;
         self.tool = (self.tool != Some(tool)).then_some(tool);
         cx.notify();
     }
 
     fn set_thickness(&mut self, thickness: usize, cx: &mut Context<Self>) {
         self.thickness = thickness.min(THICKNESSES.len() - 1);
+        cx.notify();
+    }
+
+    fn current_color(&self) -> InkColor {
+        if self.tool == Some(Tool::Shape(Shape::Highlight)) {
+            self.highlight_color
+        } else {
+            self.color
+        }
+    }
+
+    pub(crate) fn set_color(&mut self, color: InkColor, cx: &mut Context<Self>) {
+        if self.tool == Some(Tool::Shape(Shape::Highlight)) {
+            self.highlight_color = color;
+        } else {
+            self.color = color;
+        }
+        self.palette_open = false;
         cx.notify();
     }
 
@@ -314,6 +340,7 @@ impl ImagePreviewModal {
                 origin: draft.origin,
                 font_size,
                 text: text.into(),
+                color: self.color,
             });
         }
         window.focus(&self.focus_handle, cx);
@@ -374,6 +401,7 @@ impl ImagePreviewModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.palette_open = false;
         self.commit_text(window, cx);
         match self.tool {
             None => self.drag_from = Some(event.position),
@@ -391,6 +419,7 @@ impl ImagePreviewModal {
                         start: position,
                         end: position,
                         thickness,
+                        color: self.current_color(),
                     });
                 }
             }
@@ -499,6 +528,10 @@ impl ImagePreviewModal {
         }
         match key {
             "z" if event.keystroke.modifiers.secondary(cx) => self.undo(window, cx),
+            "escape" if self.palette_open => {
+                self.palette_open = false;
+                cx.notify();
+            }
             "escape" => self.dismiss(cx),
             "+" | "=" => self.set_zoom(self.zoom * ZOOM_STEP, cx),
             "-" => self.set_zoom(self.zoom / ZOOM_STEP, cx),
@@ -575,7 +608,7 @@ impl ImagePreviewModal {
                             .get(self.thickness)
                             .copied()
                             .unwrap_or_default()))
-                        .bg(image_annotation::ink()),
+                        .bg(self.current_color().hsla()),
                 ),
             )
             .child(
@@ -587,6 +620,7 @@ impl ImagePreviewModal {
                         cx.listener(|this, _, _, cx| this.set_thickness(this.thickness + 1, cx)),
                     ),
             )
+            .child(self.render_color_button(disabled, cx))
             .child(
                 IconButton::new("image-preview-undo", IconName::Undo)
                     .icon_size(IconSize::Small)
@@ -595,6 +629,69 @@ impl ImagePreviewModal {
                     .on_click(cx.listener(|this, _, window, cx| this.undo(window, cx))),
             )
             .into_any_element()
+    }
+
+    fn render_color_button(&self, disabled: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().colors();
+        let border = theme.border.blend(theme.text.opacity(0.4));
+        let hover = theme.element_hover;
+        let selected = theme.element_selected;
+        let current = self.current_color();
+        let swatch = move |color: InkColor| {
+            div()
+                .size(px(14.))
+                .rounded_full()
+                .border_1()
+                .border_color(border)
+                .bg(color.hsla())
+        };
+        let button = move |id: SharedString, color: InkColor| {
+            h_flex()
+                .id(id)
+                .size(px(24.))
+                .justify_center()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .child(swatch(color))
+        };
+        let palette = self.palette_open.then(|| {
+            gpui::deferred(
+                h_flex()
+                    .absolute()
+                    .top(px(30.))
+                    .right_0()
+                    .p_1()
+                    .occlude()
+                    .elevation_2(cx)
+                    .children(InkColor::ALL.map(|color| {
+                        button(
+                            format!("image-preview-color-{}", color.name()).into(),
+                            color,
+                        )
+                        .when(color == current, |this| this.bg(selected))
+                        .debug_selector(|| format!("image-preview-color-{}", color.name()))
+                        .tooltip(Tooltip::text(color.name()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_color(color, cx)))
+                    })),
+            )
+        });
+        div()
+            .relative()
+            .child(
+                button("image-preview-color".into(), current)
+                    .debug_selector(|| "image-preview-color".into())
+                    .tooltip(Tooltip::text("Color"))
+                    .when(self.palette_open, |this| this.bg(selected))
+                    .when(disabled, |this| this.opacity(0.4).cursor_default())
+                    .when(!disabled, |this| {
+                        this.on_click(cx.listener(|this, _, _, cx| {
+                            this.palette_open = !this.palette_open;
+                            cx.notify();
+                        }))
+                    }),
+            )
+            .children(palette)
     }
 
     /// Everything drawn on the image. `image` is where the image is in the canvas.
@@ -640,6 +737,7 @@ impl ImagePreviewModal {
                 origin,
                 font_size,
                 text,
+                color,
             } = annotation
             {
                 let position = place(origin);
@@ -652,7 +750,7 @@ impl ImagePreviewModal {
                         .font_family(TEXT_FONT)
                         .text_size(px(font_size * scale))
                         .line_height(relative(TEXT_LINE_HEIGHT))
-                        .text_color(image_annotation::ink())
+                        .text_color(color.hsla())
                         .child(text.clone()),
                 );
             }
@@ -664,7 +762,7 @@ impl ImagePreviewModal {
         {
             let position = image.origin + place(&draft.origin);
             let text = TextStyle {
-                color: image_annotation::ink(),
+                color: self.color.hsla(),
                 font_family: TEXT_FONT.into(),
                 font_size: px(font_size * scale).into(),
                 line_height: relative(TEXT_LINE_HEIGHT),
@@ -678,7 +776,7 @@ impl ImagePreviewModal {
                     .top(position.y - px(1.))
                     .w((canvas_width - position.x).max(px(MIN_TEXT_INPUT_WIDTH)))
                     .border_1()
-                    .border_color(image_annotation::ink().opacity(0.5))
+                    .border_color(self.color.hsla().opacity(0.5))
                     .cursor_text()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(EditorElement::new(

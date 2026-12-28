@@ -15011,7 +15011,7 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_drawings_on_an_image_go_along_when_copied(cx: &mut TestAppContext) {
         use crate::{
-            image_annotation::{Annotation, Shape},
+            image_annotation::{Annotation, InkColor, Shape},
             image_preview_modal::{ImagePreviewModal, PreviewImage, Tool},
         };
 
@@ -15073,6 +15073,7 @@ pub(crate) mod tests {
                     start: point(20., 20.),
                     end: point(100., 80.),
                     thickness: 4.,
+                    color: InkColor::Red,
                 }]
             );
         });
@@ -15081,7 +15082,15 @@ pub(crate) mod tests {
             modal.toggle_tool(Tool::Text, window, cx)
         });
         cx.simulate_click(at(20., 120.), gpui::Modifiers::default());
-        cx.simulate_input("+1 0");
+        cx.simulate_input("+1");
+        for selector in ["image-preview-color", "image-preview-color-Blue"] {
+            cx.run_until_parked();
+            let button = cx.debug_bounds(selector).expect("the color button shows");
+            cx.simulate_click(button.center(), gpui::Modifiers::default());
+        }
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("image-preview-color-Blue").is_none());
+        cx.simulate_input(" 0");
         assert_eq!(
             modal.read_with(cx, |modal, _| modal.zoom()),
             1.,
@@ -15092,11 +15101,21 @@ pub(crate) mod tests {
         cx.simulate_input("no");
         cx.simulate_keystrokes("escape");
         modal.read_with(cx, |modal, _| {
-            let [_, Annotation::Text { origin, text, .. }] = modal.annotations() else {
+            let [
+                _,
+                Annotation::Text {
+                    origin,
+                    text,
+                    color,
+                    ..
+                },
+            ] = modal.annotations()
+            else {
                 panic!("expected one text, got {:?}", modal.annotations());
             };
             assert_eq!(*origin, point(20., 120.));
-            assert_eq!(text.as_ref(), "+1 0");
+            assert_eq!(text.as_ref(), "+1 0", "a color change keeps the text input");
+            assert_eq!(*color, InkColor::Blue);
         });
 
         modal.update_in(cx, |modal, window, cx| modal.copy(window, cx));

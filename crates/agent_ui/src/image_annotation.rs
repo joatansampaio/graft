@@ -14,12 +14,57 @@ pub(crate) const TEXT_FONT: &str = "IBM Plex Sans";
 const TEXT_ASCENT: f32 = 1.025;
 pub(crate) const TEXT_LINE_HEIGHT: f32 = 1.3;
 
-const INK: u32 = 0xff3b30;
-const HIGHLIGHT: u32 = 0xffd60a;
 const HIGHLIGHT_ALPHA: u8 = 0x66;
 
-pub(crate) fn ink() -> Hsla {
-    rgb(INK).into()
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum InkColor {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Black,
+    White,
+}
+
+impl InkColor {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Red,
+        Self::Orange,
+        Self::Yellow,
+        Self::Green,
+        Self::Blue,
+        Self::Black,
+        Self::White,
+    ];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Red => "Red",
+            Self::Orange => "Orange",
+            Self::Yellow => "Yellow",
+            Self::Green => "Green",
+            Self::Blue => "Blue",
+            Self::Black => "Black",
+            Self::White => "White",
+        }
+    }
+
+    fn hex(self) -> u32 {
+        match self {
+            Self::Red => 0xff3b30,
+            Self::Orange => 0xff9500,
+            Self::Yellow => 0xffd60a,
+            Self::Green => 0x34c759,
+            Self::Blue => 0x0a84ff,
+            Self::Black => 0x000000,
+            Self::White => 0xffffff,
+        }
+    }
+
+    pub(crate) fn hsla(self) -> Hsla {
+        rgb(self.hex()).into()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,11 +83,13 @@ pub(crate) enum Annotation {
         start: Point<f32>,
         end: Point<f32>,
         thickness: f32,
+        color: InkColor,
     },
     Text {
         origin: Point<f32>,
         font_size: f32,
         text: SharedString,
+        color: InkColor,
     },
 }
 
@@ -144,6 +191,7 @@ impl Annotation {
             origin,
             font_size,
             text,
+            color,
         } = self
         else {
             return false;
@@ -151,7 +199,7 @@ impl Annotation {
         let run = TextRun {
             len: text.len(),
             font: font(TEXT_FONT),
-            color: ink(),
+            color: color.hsla(),
             background_color: None,
             underline: None,
             strikethrough: None,
@@ -173,6 +221,7 @@ impl Annotation {
             start,
             end,
             thickness,
+            ..
         } = self
         else {
             return false;
@@ -227,6 +276,7 @@ impl Annotation {
             start,
             end,
             thickness,
+            color,
         } = self
         else {
             return;
@@ -247,7 +297,7 @@ impl Annotation {
             Shape::Highlight => {
                 window.paint_quad(fill(
                     Bounds::from_corners(top_left, bottom_right),
-                    rgba((HIGHLIGHT << 8) | u32::from(HIGHLIGHT_ALPHA)),
+                    rgba((color.hex() << 8) | u32::from(HIGHLIGHT_ALPHA)),
                 ));
             }
             Shape::Rectangle => {
@@ -301,7 +351,7 @@ impl Annotation {
         }
         for path in paths {
             match path.build() {
-                Ok(path) => window.paint_path(path, ink()),
+                Ok(path) => window.paint_path(path, color.hsla()),
                 Err(error) => log::error!("drawing an image annotation: {error:#}"),
             }
         }
@@ -314,12 +364,14 @@ impl Annotation {
                 start,
                 end,
                 thickness,
+                color,
             } => {
+                let color = color.hex();
                 let Bounds { origin, size } = corners(*start, *end);
                 match shape {
                     Shape::Highlight => write!(
                         svg,
-                        r##"<rect x="{}" y="{}" width="{}" height="{}" fill="#{HIGHLIGHT:06x}" fill-opacity="{}"/>"##,
+                        r##"<rect x="{}" y="{}" width="{}" height="{}" fill="#{color:06x}" fill-opacity="{}"/>"##,
                         origin.x,
                         origin.y,
                         size.width,
@@ -328,7 +380,7 @@ impl Annotation {
                     ),
                     Shape::Rectangle => write!(
                         svg,
-                        r##"<path d="M{left} {top}H{right}V{bottom}H{left}Z" fill="none" stroke="#{INK:06x}" stroke-width="{thickness}"/>"##,
+                        r##"<path d="M{left} {top}H{right}V{bottom}H{left}Z" fill="none" stroke="#{color:06x}" stroke-width="{thickness}"/>"##,
                         left = origin.x,
                         top = origin.y,
                         right = origin.x + size.width,
@@ -336,7 +388,7 @@ impl Annotation {
                     ),
                     Shape::Ellipse => write!(
                         svg,
-                        r##"<ellipse cx="{}" cy="{}" rx="{}" ry="{}" fill="none" stroke="#{INK:06x}" stroke-width="{thickness}"/>"##,
+                        r##"<ellipse cx="{}" cy="{}" rx="{}" ry="{}" fill="none" stroke="#{color:06x}" stroke-width="{thickness}"/>"##,
                         origin.x + size.width / 2.,
                         origin.y + size.height / 2.,
                         size.width / 2.,
@@ -352,7 +404,7 @@ impl Annotation {
                         };
                         write!(
                             svg,
-                            r##"<path d="M{} {}L{} {}" stroke="#{INK:06x}" stroke-width="{thickness}"/><path d="M{} {}L{} {}L{} {}Z" fill="#{INK:06x}"/>"##,
+                            r##"<path d="M{} {}L{} {}" stroke="#{color:06x}" stroke-width="{thickness}"/><path d="M{} {}L{} {}L{} {}Z" fill="#{color:06x}"/>"##,
                             start.x,
                             start.y,
                             shaft_end.x,
@@ -371,10 +423,12 @@ impl Annotation {
                 origin,
                 font_size,
                 text,
+                color,
             } => {
+                let color = color.hex();
                 write!(
                     svg,
-                    r##"<text xml:space="preserve" x="{}" y="{}" font-family="{TEXT_FONT}" font-size="{font_size}" fill="#{INK:06x}">"##,
+                    r##"<text xml:space="preserve" x="{}" y="{}" font-family="{TEXT_FONT}" font-size="{font_size}" fill="#{color:06x}">"##,
                     origin.x,
                     origin.y + font_size * TEXT_ASCENT,
                 )?;
@@ -499,6 +553,11 @@ mod tests {
             start: point(start.0, start.1),
             end: point(end.0, end.1),
             thickness: 6.,
+            color: match shape {
+                Shape::Highlight => InkColor::Yellow,
+                Shape::Ellipse => InkColor::Blue,
+                _ => InkColor::Red,
+            },
         };
         let annotations = [
             shape(Shape::Rectangle, (20., 20.), (120., 100.)),
@@ -510,6 +569,7 @@ mod tests {
                 origin: point(20., 200.),
                 font_size: 30.,
                 text: "a < b & \u{e7}\u{e3}o".into(),
+                color: InkColor::Black,
             },
         ];
         let copy = draw_on_image(
@@ -529,7 +589,11 @@ mod tests {
         assert_eq!(copy.dimensions(), (300, 250));
         assert_eq!(pixel(70, 20), red, "the top of the rectangle");
         assert_eq!(pixel(70, 60), white, "the rectangle is not filled");
-        assert_eq!(pixel(160, 60), red, "the left of the ellipse");
+        assert_eq!(
+            pixel(160, 60),
+            [0x0a, 0x84, 0xff, 0xff],
+            "the left of the ellipse, in its own color"
+        );
         assert_eq!(pixel(210, 60), white, "the ellipse is not filled");
         assert_eq!(pixel(40, 160), red, "the shaft of the arrow");
         assert_eq!(pixel(100, 167), red, "the head is wider than the shaft");
@@ -549,6 +613,7 @@ mod tests {
             start: point(5., 5.),
             end: point(5., 5.),
             thickness: 4.,
+            color: InkColor::Red,
         };
         let mut svg = String::new();
         annotation.write_svg(&mut svg).expect("writing to a string");
