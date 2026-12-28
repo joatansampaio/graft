@@ -15009,6 +15009,170 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_drawings_on_an_image_go_along_when_copied(cx: &mut TestAppContext) {
+        use crate::{
+            image_annotation::{Annotation, Shape},
+            image_preview_modal::{ImagePreviewModal, PreviewImage, Tool},
+        };
+
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let workspace = thread_view.read_with(cx, |view, _| {
+            view.workspace.upgrade().expect("the workspace is alive")
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(200, 200, image::Rgba([255; 4]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("a PNG in memory");
+        let image = Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            png.into_inner(),
+        ));
+        cx.simulate_resize(size(px(1400.), px(900.)));
+        thread_view.update_in(cx, |view, window, cx| {
+            view.open_image_preview(PreviewImage::Bytes(image), None, window, cx)
+        });
+        cx.run_until_parked();
+        let modal = workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_modal::<ImagePreviewModal>(cx)
+            })
+            .expect("the image opens in a dialog");
+        let image_bounds = modal
+            .read_with(cx, |modal, _| modal.image_bounds())
+            .expect("the image is painted");
+        let at = |x: f32, y: f32| image_bounds.origin + point(px(x), px(y));
+        let drag = |cx: &mut VisualTestContext, from, to| {
+            let modifiers = gpui::Modifiers::default();
+            cx.simulate_mouse_down(from, gpui::MouseButton::Left, modifiers);
+            cx.simulate_mouse_move(to, gpui::MouseButton::Left, modifiers);
+            cx.simulate_mouse_up(to, gpui::MouseButton::Left, modifiers);
+        };
+
+        modal.update_in(cx, |modal, window, cx| {
+            modal.toggle_tool(Tool::Shape(Shape::Rectangle), window, cx)
+        });
+        drag(cx, at(20., 20.), at(100., 80.));
+        drag(cx, at(120., 120.), at(180., 180.));
+        modal.read_with(cx, |modal, _| {
+            assert_eq!(modal.annotations().len(), 2);
+            assert_eq!(
+                modal.pan(),
+                gpui::Point::default(),
+                "a tool draws, it doesn't pan"
+            );
+        });
+        cx.simulate_keystrokes("secondary-z");
+        modal.read_with(cx, |modal, _| {
+            assert_eq!(
+                modal.annotations(),
+                [Annotation::Shape {
+                    shape: Shape::Rectangle,
+                    start: point(20., 20.),
+                    end: point(100., 80.),
+                    thickness: 4.,
+                }]
+            );
+        });
+
+        modal.update_in(cx, |modal, window, cx| {
+            modal.toggle_tool(Tool::Text, window, cx)
+        });
+        cx.simulate_click(at(20., 120.), gpui::Modifiers::default());
+        cx.simulate_input("+1 0");
+        assert_eq!(
+            modal.read_with(cx, |modal, _| modal.zoom()),
+            1.,
+            "the zoom keys are text while the user types"
+        );
+        cx.simulate_keystrokes("enter");
+        cx.simulate_click(at(20., 160.), gpui::Modifiers::default());
+        cx.simulate_input("no");
+        cx.simulate_keystrokes("escape");
+        modal.read_with(cx, |modal, _| {
+            let [_, Annotation::Text { origin, text, .. }] = modal.annotations() else {
+                panic!("expected one text, got {:?}", modal.annotations());
+            };
+            assert_eq!(*origin, point(20., 120.));
+            assert_eq!(text.as_ref(), "+1 0");
+        });
+
+        modal.update_in(cx, |modal, window, cx| modal.copy(window, cx));
+        cx.run_until_parked();
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| {
+                item.entries().iter().find_map(|entry| match entry {
+                    gpui::ClipboardEntry::Image(image) => Some(image.clone()),
+                    _ => None,
+                })
+            })
+            .expect("the clipboard has an image");
+        let copied = image::load_from_memory(copied.bytes())
+            .expect("a valid PNG")
+            .into_rgba8();
+        assert_eq!(copied.get_pixel(60, 20).0, [0xff, 0x3b, 0x30, 0xff]);
+        assert_eq!(copied.get_pixel(60, 50).0, [0xff; 4]);
+
+        modal.update_in(cx, |modal, window, cx| {
+            modal.toggle_tool(Tool::Text, window, cx)
+        });
+        drag(cx, at(20., 20.), at(50., 40.));
+        modal.read_with(cx, |modal, _| {
+            assert_eq!(modal.pan(), point(px(30.), px(20.)), "no tool pans");
+            assert_eq!(modal.annotations().len(), 2);
+        });
+        cx.simulate_keystrokes("0");
+        cx.run_until_parked();
+
+        modal.update_in(cx, |modal, window, cx| {
+            modal.toggle_tool(Tool::Shape(Shape::Arrow), window, cx)
+        });
+        drag(cx, at(40., 50.), at(80., 50.));
+        modal.update_in(cx, |modal, window, cx| {
+            modal.toggle_tool(Tool::Hand, window, cx)
+        });
+        let starts = |cx: &mut VisualTestContext| {
+            modal.read_with(cx, |modal, _| {
+                modal
+                    .annotations()
+                    .iter()
+                    .map(|annotation| match annotation {
+                        Annotation::Shape { start, .. } => (start.x, start.y),
+                        Annotation::Text { origin, .. } => (origin.x, origin.y),
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        drag(cx, at(60., 50.), at(70., 65.));
+        assert_eq!(
+            starts(cx),
+            [(20., 20.), (20., 120.), (50., 65.)],
+            "the arrow moves, not the rectangle around it"
+        );
+        drag(cx, at(20., 40.), at(30., 40.));
+        drag(cx, at(24., 130.), at(24., 140.));
+        assert_eq!(starts(cx), [(30., 20.), (20., 130.), (50., 65.)]);
+        cx.simulate_click(at(60., 65.), gpui::Modifiers::default());
+        cx.simulate_keystrokes("secondary-z secondary-z");
+        assert_eq!(
+            starts(cx),
+            [(20., 20.), (20., 120.), (50., 65.)],
+            "undo puts moved drawings back, and a click is no change"
+        );
+        drag(cx, at(150., 30.), at(160., 40.));
+        modal.read_with(cx, |modal, _| {
+            assert_eq!(
+                modal.pan(),
+                point(px(10.), px(10.)),
+                "the hand moves the image where there is no drawing"
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_a_command_shows_as_one_line_until_clicked(cx: &mut TestAppContext) {
         use agent_client_protocol::v2::schema as acp_v2;
 

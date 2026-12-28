@@ -1,13 +1,17 @@
-use std::{path::PathBuf, rc::Rc, sync::Arc};
+use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
 
 use anyhow::{Context as _, Result};
+use editor::{Editor, EditorElement, EditorStyle};
 use gpui::{
-    App, ClickEvent, Context, DismissEvent, EventEmitter, FocusHandle, Focusable, ImageSource,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Resource,
-    ScrollDelta, ScrollEvent, SharedString, Size, Window, img, point, px, size,
+    App, Bounds, ClickEvent, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, Resource, ScrollDelta, ScrollEvent, SharedString, Size, TextStyle, Window, canvas, img,
+    point, px, relative, size,
 };
-use ui::{CopyButton, Tooltip, prelude::*};
+use ui::{CopyButton, Divider, Tooltip, prelude::*};
 use workspace::ModalView;
+
+use crate::image_annotation::{self, Annotation, Shape, TEXT_FONT, TEXT_LINE_HEIGHT};
 
 const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 8.;
@@ -17,6 +21,35 @@ const WINDOW_SHARE: f32 = 0.85;
 const HEADER_HEIGHT: f32 = 40.;
 const CANVAS_PADDING: f32 = 16.;
 const SCROLL_LINE_PIXELS: f32 = 20.;
+/// Line widths, in pixels of the image at the size that fits the dialog.
+const THICKNESSES: [f32; 8] = [2., 3., 4., 6., 8., 12., 16., 24.];
+const DEFAULT_THICKNESS: usize = 2;
+/// A drag shorter than this on screen is a click, not a shape.
+const MIN_SHAPE_SIZE: f32 = 3.;
+/// How close to a line, on screen, the hand can grab it.
+const GRAB_TOLERANCE: f32 = 4.;
+const MIN_TEXT_INPUT_WIDTH: f32 = 120.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Tool {
+    /// Drags what the user drew.
+    Hand,
+    Shape(Shape),
+    Text,
+}
+
+/// A drawing the user drags with the hand.
+struct AnnotationDrag {
+    index: usize,
+    from: Point<f32>,
+    moved: bool,
+}
+
+/// Text the user is still typing.
+struct TextDraft {
+    origin: Point<f32>,
+    editor: Entity<Editor>,
+}
 
 /// Where the image comes from: a file the agent read or wrote, or the bytes a tool returned.
 #[derive(Clone)]
@@ -68,7 +101,8 @@ impl PreviewImage {
 }
 
 /// A dialog that shows an image from the conversation larger, with zoom and pan, and a button
-/// that opens it in a tab. Clicking an image in the thread opens it.
+/// that opens it in a tab. Clicking an image in the thread opens it. What the user draws on the
+/// image goes along when they copy it, and is gone when the dialog closes.
 pub(crate) struct ImagePreviewModal {
     image: PreviewImage,
     title: SharedString,
@@ -77,6 +111,17 @@ pub(crate) struct ImagePreviewModal {
     zoom: f32,
     pan: Point<Pixels>,
     drag_from: Option<Point<Pixels>>,
+    tool: Option<Tool>,
+    /// An index into `THICKNESSES`.
+    thickness: usize,
+    annotations: Vec<Annotation>,
+    /// The drawings before each change, for undo.
+    history: Vec<Vec<Annotation>>,
+    annotation_drag: Option<AnnotationDrag>,
+    shape_draft: Option<Annotation>,
+    text_draft: Option<TextDraft>,
+    /// Where the image was last painted in the window, to turn mouse positions into image pixels.
+    image_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     open_in_tab: Rc<dyn Fn(&mut Window, &mut App)>,
     focus_handle: FocusHandle,
 }
@@ -95,6 +140,14 @@ impl ImagePreviewModal {
             zoom: 1.,
             pan: Point::default(),
             drag_from: None,
+            tool: None,
+            thickness: DEFAULT_THICKNESS,
+            annotations: Vec::new(),
+            history: Vec::new(),
+            annotation_drag: None,
+            shape_draft: None,
+            text_draft: None,
+            image_bounds: Rc::default(),
             open_in_tab,
             focus_handle: cx.focus_handle(),
         }
@@ -103,6 +156,21 @@ impl ImagePreviewModal {
     #[cfg(test)]
     pub(crate) fn zoom(&self) -> f32 {
         self.zoom
+    }
+
+    #[cfg(test)]
+    pub(crate) fn annotations(&self) -> &[Annotation] {
+        &self.annotations
+    }
+
+    #[cfg(test)]
+    pub(crate) fn image_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.image_bounds.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pan(&self) -> Point<Pixels> {
+        self.pan
     }
 
     fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
@@ -118,6 +186,273 @@ impl ImagePreviewModal {
         self.zoom = 1.;
         self.pan = Point::default();
         cx.notify();
+    }
+
+    /// How many pixels on screen one pixel of the image takes.
+    fn shown_scale(&self) -> Option<f32> {
+        let bounds = self.image_bounds.get()?;
+        let scale = f32::from(bounds.size.width) / self.natural_size?.width as f32;
+        (scale > 0.).then_some(scale)
+    }
+
+    /// The position in the image's own pixels, moved to the closest edge if it is outside.
+    fn position_in_image(&self, position: Point<Pixels>) -> Option<Point<f32>> {
+        let bounds = self.image_bounds.get()?;
+        let natural = self.natural_size?;
+        let scale = self.shown_scale()?;
+        let offset = position - bounds.origin;
+        Some(point(
+            (f32::from(offset.x) / scale).clamp(0., natural.width as f32),
+            (f32::from(offset.y) / scale).clamp(0., natural.height as f32),
+        ))
+    }
+
+    /// The thickness in the image's own pixels, so a line looks as thick on a large screenshot as
+    /// on a small one.
+    fn thickness_in_image(&self) -> Option<f32> {
+        let thickness = THICKNESSES.get(self.thickness)?;
+        Some(thickness * self.zoom / self.shown_scale()?)
+    }
+
+    fn font_size_in_image(&self) -> Option<f32> {
+        let thickness = THICKNESSES.get(self.thickness)?;
+        Some((10. + thickness * 3.) * self.zoom / self.shown_scale()?)
+    }
+
+    pub(crate) fn toggle_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_text(window, cx);
+        self.tool = (self.tool != Some(tool)).then_some(tool);
+        cx.notify();
+    }
+
+    fn set_thickness(&mut self, thickness: usize, cx: &mut Context<Self>) {
+        self.thickness = thickness.min(THICKNESSES.len() - 1);
+        cx.notify();
+    }
+
+    fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.text_draft.is_some() {
+            self.cancel_text(window, cx);
+        } else {
+            self.annotation_drag = None;
+            if let Some(annotations) = self.history.pop() {
+                self.annotations = annotations;
+            }
+            cx.notify();
+        }
+    }
+
+    fn add_annotation(&mut self, annotation: Annotation) {
+        self.history.push(self.annotations.clone());
+        self.annotations.push(annotation);
+    }
+
+    fn start_annotation_drag(&mut self, position: Point<Pixels>, window: &Window) -> bool {
+        let is_on_image = self
+            .image_bounds
+            .get()
+            .is_some_and(|bounds| bounds.contains(&position));
+        if !is_on_image {
+            return false;
+        }
+        let (Some(from), Some(scale)) = (self.position_in_image(position), self.shown_scale())
+        else {
+            return false;
+        };
+        self.annotation_drag = image_annotation::annotation_at(
+            &self.annotations,
+            from,
+            GRAB_TOLERANCE / scale,
+            window,
+        )
+        .map(|index| AnnotationDrag {
+            index,
+            from,
+            moved: false,
+        });
+        self.annotation_drag.is_some()
+    }
+
+    fn drag_annotation(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(position) = self.position_in_image(position) else {
+            return;
+        };
+        let Some(drag) = &mut self.annotation_drag else {
+            return;
+        };
+        if drag.from == position {
+            return;
+        }
+        if !drag.moved {
+            drag.moved = true;
+            self.history.push(self.annotations.clone());
+        }
+        if let Some(annotation) = self.annotations.get_mut(drag.index) {
+            annotation.translate(position - drag.from);
+        }
+        drag.from = position;
+        cx.notify();
+    }
+
+    fn start_text(&mut self, origin: Point<f32>, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = cx.new(|cx| Editor::single_line(window, cx));
+        window.focus(&editor.focus_handle(cx), cx);
+        self.text_draft = Some(TextDraft { origin, editor });
+        cx.notify();
+    }
+
+    fn commit_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(font_size) = self.font_size_in_image() else {
+            return;
+        };
+        let Some(draft) = self.text_draft.take() else {
+            return;
+        };
+        let text = draft.editor.read(cx).text(cx);
+        if !text.trim().is_empty() {
+            self.add_annotation(Annotation::Text {
+                origin: draft.origin,
+                font_size,
+                text: text.into(),
+            });
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn cancel_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.text_draft.take().is_some() {
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    fn finish_shape(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.shape_draft.take() else {
+            return;
+        };
+        if let Annotation::Shape { start, end, .. } = &draft
+            && let Some(scale) = self.shown_scale()
+        {
+            let delta = *end - *start;
+            if delta.x.hypot(delta.y) * scale >= MIN_SHAPE_SIZE {
+                self.add_annotation(draft);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_text(window, cx);
+        let image = self.image.clone();
+        let annotations = self.annotations.clone();
+        let natural_size = self.natural_size;
+        let svg_renderer = cx.svg_renderer();
+        image_viewer::copy_image(
+            async move {
+                let image = image.load()?;
+                match natural_size {
+                    Some(natural_size) if !annotations.is_empty() => {
+                        image_annotation::draw_on_image(
+                            &image,
+                            &annotations,
+                            natural_size,
+                            &svg_renderer,
+                        )
+                    }
+                    _ => Ok(image),
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_text(window, cx);
+        match self.tool {
+            None => self.drag_from = Some(event.position),
+            Some(Tool::Hand) => {
+                if !self.start_annotation_drag(event.position, window) {
+                    self.drag_from = Some(event.position);
+                }
+            }
+            Some(Tool::Shape(shape)) => {
+                if let Some(position) = self.position_in_image(event.position)
+                    && let Some(thickness) = self.thickness_in_image()
+                {
+                    self.shape_draft = Some(Annotation::Shape {
+                        shape,
+                        start: position,
+                        end: position,
+                        thickness,
+                    });
+                }
+            }
+            Some(Tool::Text) => {
+                if let Some(position) = self.position_in_image(event.position) {
+                    self.start_text(position, window, cx);
+                    // The dialog takes the focus on a click, which would leave the new input.
+                    window.prevent_default();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.shape_draft.is_some() {
+            if event.dragging() {
+                self.extend_shape(event.position, cx);
+            } else {
+                self.finish_shape(cx);
+            }
+            return;
+        }
+        if self.annotation_drag.is_some() {
+            if event.dragging() {
+                self.drag_annotation(event.position, cx);
+            } else {
+                self.annotation_drag = None;
+                cx.notify();
+            }
+            return;
+        }
+        let Some(from) = self.drag_from else {
+            return;
+        };
+        if !event.dragging() {
+            self.drag_from = None;
+            return;
+        }
+        self.pan += event.position - from;
+        self.drag_from = Some(event.position);
+        cx.notify();
+    }
+
+    fn extend_shape(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let position = self.position_in_image(position);
+        if let Some(Annotation::Shape { end, .. }) = &mut self.shape_draft
+            && let Some(position) = position
+        {
+            *end = position;
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.extend_shape(event.position, cx);
+        self.finish_shape(cx);
+        self.drag_annotation(event.position, cx);
+        let stopped_dragging = self.annotation_drag.take().is_some();
+        if self.drag_from.take().is_some() || stopped_dragging {
+            cx.notify();
+        }
     }
 
     fn dismiss(&mut self, cx: &mut Context<Self>) {
@@ -151,14 +486,213 @@ impl ImagePreviewModal {
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        match event.keystroke.key.as_str() {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if self.text_draft.is_some() {
+            match key {
+                "escape" => self.cancel_text(window, cx),
+                "enter" => self.commit_text(window, cx),
+                // The rest is text, also the keys that zoom.
+                _ => cx.propagate(),
+            }
+            return;
+        }
+        match key {
+            "z" if event.keystroke.modifiers.secondary(cx) => self.undo(window, cx),
             "escape" => self.dismiss(cx),
             "+" | "=" => self.set_zoom(self.zoom * ZOOM_STEP, cx),
             "-" => self.set_zoom(self.zoom / ZOOM_STEP, cx),
             "0" => self.reset(cx),
             _ => cx.propagate(),
         }
+    }
+}
+
+impl ImagePreviewModal {
+    fn render_annotation_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        // Without its size, positions in the image are unknown.
+        let disabled = self.natural_size.is_none();
+        let tools = [
+            (
+                "image-preview-hand",
+                IconName::Hand,
+                "Move a Drawing",
+                Tool::Hand,
+            ),
+            (
+                "image-preview-rectangle",
+                IconName::Square,
+                "Draw a Square",
+                Tool::Shape(Shape::Rectangle),
+            ),
+            (
+                "image-preview-ellipse",
+                IconName::CircleOutline,
+                "Draw a Circle",
+                Tool::Shape(Shape::Ellipse),
+            ),
+            (
+                "image-preview-arrow",
+                IconName::ArrowUpRight,
+                "Draw an Arrow",
+                Tool::Shape(Shape::Arrow),
+            ),
+            (
+                "image-preview-highlight",
+                IconName::Highlighter,
+                "Highlight an Area",
+                Tool::Shape(Shape::Highlight),
+            ),
+            ("image-preview-text", IconName::Font, "Add Text", Tool::Text),
+        ];
+        h_flex()
+            .gap_1()
+            .children(tools.map(|(id, icon, tooltip, tool)| {
+                IconButton::new(id, icon)
+                    .icon_size(IconSize::Small)
+                    .disabled(disabled)
+                    .toggle_state(self.tool == Some(tool))
+                    .tooltip(Tooltip::text(tooltip))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.toggle_tool(tool, window, cx)),
+                    )
+            }))
+            .child(
+                IconButton::new("image-preview-thinner", IconName::Dash)
+                    .icon_size(IconSize::Small)
+                    .disabled(disabled || self.thickness == 0)
+                    .tooltip(Tooltip::text("Thinner Lines and Smaller Text"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_thickness(this.thickness.saturating_sub(1), cx)
+                    })),
+            )
+            .child(
+                // A sample of the line, in a box that keeps the buttons in place.
+                h_flex().w(px(24.)).h(px(24.)).justify_center().child(
+                    div()
+                        .w(px(18.))
+                        .h(px(THICKNESSES
+                            .get(self.thickness)
+                            .copied()
+                            .unwrap_or_default()))
+                        .bg(image_annotation::ink()),
+                ),
+            )
+            .child(
+                IconButton::new("image-preview-thicker", IconName::Plus)
+                    .icon_size(IconSize::Small)
+                    .disabled(disabled || self.thickness + 1 >= THICKNESSES.len())
+                    .tooltip(Tooltip::text("Thicker Lines and Larger Text"))
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.set_thickness(this.thickness + 1, cx)),
+                    ),
+            )
+            .child(
+                IconButton::new("image-preview-undo", IconName::Undo)
+                    .icon_size(IconSize::Small)
+                    .disabled(self.history.is_empty() && self.text_draft.is_none())
+                    .tooltip(Tooltip::text("Undo the Last Change"))
+                    .on_click(cx.listener(|this, _, window, cx| this.undo(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    /// Everything drawn on the image. `image` is where the image is in the canvas.
+    fn render_annotations(
+        &self,
+        image: Bounds<Pixels>,
+        scale: f32,
+        canvas_width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let shapes = self
+            .annotations
+            .iter()
+            .chain(&self.shape_draft)
+            .filter(|annotation| matches!(annotation, Annotation::Shape { .. }))
+            .cloned()
+            .collect::<Vec<_>>();
+        let image_bounds = self.image_bounds.clone();
+        // The copy ends at the edges of the image, so what is drawn past them must not show here.
+        let mut drawings = div()
+            .absolute()
+            .left(image.origin.x)
+            .top(image.origin.y)
+            .w(image.size.width)
+            .h(image.size.height)
+            .overflow_hidden()
+            .child(
+                canvas(
+                    move |bounds, _, _| image_bounds.set(Some(bounds)),
+                    move |bounds, _, window, _| {
+                        for shape in &shapes {
+                            shape.paint(bounds.origin, scale, window);
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            );
+
+        let place = |origin: &Point<f32>| point(px(origin.x * scale), px(origin.y * scale));
+        for annotation in &self.annotations {
+            if let Annotation::Text {
+                origin,
+                font_size,
+                text,
+            } = annotation
+            {
+                let position = place(origin);
+                drawings = drawings.child(
+                    div()
+                        .absolute()
+                        .left(position.x)
+                        .top(position.y)
+                        .whitespace_nowrap()
+                        .font_family(TEXT_FONT)
+                        .text_size(px(font_size * scale))
+                        .line_height(relative(TEXT_LINE_HEIGHT))
+                        .text_color(image_annotation::ink())
+                        .child(text.clone()),
+                );
+            }
+        }
+
+        let mut elements = vec![drawings.into_any_element()];
+        if let Some(draft) = &self.text_draft
+            && let Some(font_size) = self.font_size_in_image()
+        {
+            let position = image.origin + place(&draft.origin);
+            let text = TextStyle {
+                color: image_annotation::ink(),
+                font_family: TEXT_FONT.into(),
+                font_size: px(font_size * scale).into(),
+                line_height: relative(TEXT_LINE_HEIGHT),
+                ..TextStyle::default()
+            };
+            elements.push(
+                div()
+                    .absolute()
+                    // The border goes around the text, so the text doesn't move when it's done.
+                    .left(position.x - px(1.))
+                    .top(position.y - px(1.))
+                    .w((canvas_width - position.x).max(px(MIN_TEXT_INPUT_WIDTH)))
+                    .border_1()
+                    .border_color(image_annotation::ink().opacity(0.5))
+                    .cursor_text()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(EditorElement::new(
+                        &draft.editor,
+                        EditorStyle {
+                            local_player: cx.theme().players().local(),
+                            text,
+                            ..EditorStyle::default()
+                        },
+                    ))
+                    .into_any_element(),
+            );
+        }
+        elements
     }
 }
 
@@ -179,7 +713,7 @@ impl Render for ImagePreviewModal {
             viewport.width * WINDOW_SHARE,
             viewport.height * WINDOW_SHARE,
         );
-        let canvas = size(
+        let canvas_size = size(
             dialog.width - px(CANVAS_PADDING * 2.),
             dialog.height - px(HEADER_HEIGHT + CANVAS_PADDING * 2.),
         );
@@ -187,38 +721,59 @@ impl Render for ImagePreviewModal {
         let fitted = self.natural_size.map(|natural| {
             let width = natural.width as f32;
             let height = natural.height as f32;
-            let scale = (f32::from(canvas.width) / width)
-                .min(f32::from(canvas.height) / height)
+            let scale = (f32::from(canvas_size.width) / width)
+                .min(f32::from(canvas_size.height) / height)
                 .min(1.);
             size(px(width * scale), px(height * scale))
         });
-        let theme = cx.theme().colors();
 
-        let image = match fitted {
+        let content = match fitted {
             Some(fitted) => {
                 let shown = size(fitted.width * self.zoom, fitted.height * self.zoom);
-                let left = (canvas.width - shown.width) / 2. + self.pan.x;
-                let top = (canvas.height - shown.height) / 2. + self.pan.y;
-                img(self.image.source())
+                let left = (canvas_size.width - shown.width) / 2. + self.pan.x;
+                let top = (canvas_size.height - shown.height) / 2. + self.pan.y;
+                let image = img(self.image.source())
                     .absolute()
                     .left(left)
                     .top(top)
                     .w(shown.width)
                     .h(shown.height)
-                    .into_any_element()
+                    .into_any_element();
+                let scale = self
+                    .natural_size
+                    .map_or(1., |natural| f32::from(shown.width) / natural.width as f32);
+                let bounds = Bounds::new(point(left, top), shown);
+                let mut content = vec![image];
+                content.extend(self.render_annotations(bounds, scale, canvas_size.width, cx));
+                content
             }
             // Without its size, the image just fits the dialog.
-            None => img(self.image.source())
-                .size_full()
-                .object_fit(gpui::ObjectFit::Contain)
-                .into_any_element(),
+            None => vec![
+                img(self.image.source())
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .into_any_element(),
+            ],
         };
+        let annotation_controls = self.render_annotation_controls(cx);
+        let theme = cx.theme().colors();
 
         v_flex()
             .id("image-preview")
             .key_context("ImagePreview")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .when(self.text_draft.is_some(), |this| {
+                this.on_action(
+                    cx.listener(|this, _: &menu::Confirm, window, cx| this.commit_text(window, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &menu::Cancel, window, cx| this.cancel_text(window, cx)),
+                )
+                .on_action(cx.listener(
+                    |this, _: &editor::actions::Cancel, window, cx| this.cancel_text(window, cx),
+                ))
+            })
             .w(dialog.width)
             .h(dialog.height)
             .elevation_3(cx)
@@ -233,12 +788,16 @@ impl Render for ImagePreviewModal {
                     .gap_1()
                     .border_b_1()
                     .border_color(theme.border)
+                    // Keep the focus in the text input while the user changes its size.
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .child(
                         Label::new(self.title.clone())
                             .size(LabelSize::Small)
                             .truncate()
                             .flex_1(),
                     )
+                    .child(annotation_controls)
+                    .child(Divider::vertical())
                     .child(
                         IconButton::new("image-preview-zoom-out", IconName::Dash)
                             .icon_size(IconSize::Small)
@@ -265,15 +824,8 @@ impl Render for ImagePreviewModal {
                         CopyButton::new("image-preview-copy", "")
                             .tooltip_label("Copy Image")
                             .custom_on_click({
-                                let image = self.image.clone();
-                                move |window, cx| {
-                                    let image = image.clone();
-                                    image_viewer::copy_image(
-                                        async move { image.load() },
-                                        window,
-                                        cx,
-                                    )
-                                }
+                                let modal = cx.entity();
+                                move |window, cx| modal.update(cx, |this, cx| this.copy(window, cx))
                             }),
                     )
                     .child(
@@ -296,35 +848,18 @@ impl Render for ImagePreviewModal {
                         .relative()
                         .size_full()
                         .overflow_hidden()
-                        .cursor_grab()
+                        .map(|this| match self.tool {
+                            _ if self.annotation_drag.is_some() => this.cursor_grabbing(),
+                            None | Some(Tool::Hand) => this.cursor_grab(),
+                            Some(Tool::Shape(_)) => this.cursor_crosshair(),
+                            Some(Tool::Text) => this.cursor_text(),
+                        })
                         .on_scroll(cx.listener(Self::on_scroll))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                                this.drag_from = Some(event.position);
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                            let Some(from) = this.drag_from else {
-                                return;
-                            };
-                            if !event.dragging() {
-                                this.drag_from = None;
-                                return;
-                            }
-                            this.pan += event.position - from;
-                            this.drag_from = Some(event.position);
-                            cx.notify();
-                        }))
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.drag_from = None;
-                                cx.notify();
-                            }),
-                        )
-                        .child(image),
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                        .on_mouse_move(cx.listener(Self::on_mouse_move))
+                        .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                        .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                        .children(content),
                 ),
             )
     }
