@@ -151,8 +151,22 @@ impl ActionLog {
             .tracked_buffers
             .entry(buffer.clone())
             .or_insert_with(|| {
-                let open_lsp_handle = self.project.update(cx, |project, cx| {
-                    project.register_buffer_with_language_servers(&buffer, cx)
+                // A file outside the project gets a language server of its own, which can index
+                // the whole codebase around that file, so an agent that looks through another
+                // codebase would start one server after another.
+                let is_outside_project = buffer
+                    .read(cx)
+                    .file()
+                    .and_then(|file| {
+                        self.project
+                            .read(cx)
+                            .worktree_for_id(file.worktree_id(cx), cx)
+                    })
+                    .is_some_and(|worktree| !worktree.read(cx).is_visible());
+                let open_lsp_handle = (!is_outside_project).then(|| {
+                    self.project.update(cx, |project, cx| {
+                        project.register_buffer_with_language_servers(&buffer, cx)
+                    })
                 });
 
                 let text_snapshot = buffer.read(cx).text_snapshot();
@@ -1272,7 +1286,7 @@ pub struct TrackedBuffer {
     diff: Entity<BufferDiff>,
     snapshot: text::BufferSnapshot,
     diff_update: mpsc::UnboundedSender<(ChangeAuthor, text::BufferSnapshot)>,
-    _open_lsp_handle: OpenLspBufferHandle,
+    _open_lsp_handle: Option<OpenLspBufferHandle>,
     _maintain_diff: Task<()>,
     _subscription: Subscription,
 }
@@ -2993,6 +3007,62 @@ mod tests {
 
         // Verify undo state is cleared
         assert!(!action_log.read_with(cx, |log, _| log.has_pending_undo()));
+    }
+
+    #[gpui::test]
+    async fn test_files_outside_the_project_start_no_language_server(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/"),
+            json!({
+                "project": {"main.rs": "fn main() {}"},
+                "other": {"one": {"a.rs": "fn a() {}"}, "two": {"b.rs": "fn b() {}"}},
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let languages = project.read_with(cx, |project, _| project.languages().clone());
+        languages.add(language::rust_lang());
+        let mut fake_servers =
+            languages.register_fake_lsp("Rust", language::FakeLspAdapter::default());
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+
+        for path in [path!("/other/one/a.rs"), path!("/other/two/b.rs")] {
+            let buffer = project
+                .update(cx, |project, cx| project.open_local_buffer(path, cx))
+                .await
+                .unwrap();
+            cx.run_until_parked();
+            action_log.update(cx, |log, cx| {
+                log.buffer_read(buffer.clone(), cx);
+                buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "pub ")], None, cx));
+                log.buffer_edited(buffer.clone(), cx);
+            });
+            cx.run_until_parked();
+            assert!(
+                fake_servers.next().now_or_never().is_none(),
+                "{path} started a language server"
+            );
+            action_log.read_with(cx, |log, cx| {
+                assert!(
+                    log.changed_buffers(cx)
+                        .any(|(changed, _)| changed == buffer)
+                );
+            });
+        }
+
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/project/main.rs"), cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        action_log.update(cx, |log, cx| log.buffer_read(buffer, cx));
+        cx.run_until_parked();
+        assert!(fake_servers.next().now_or_never().flatten().is_some());
     }
 
     #[gpui::test]
