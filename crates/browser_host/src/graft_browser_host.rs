@@ -22,10 +22,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// How long a page has to paint after its height changed before it's asked to.
+const REPAINT_DELAY: Duration = Duration::from_millis(100);
+
 struct HostState {
     width: u32,
     height: u32,
     scale_factor: f32,
+    fit_content: bool,
+    content_height: Option<u32>,
+    /// When the content's height changed, until the page paints.
+    height_changed_at: Option<Instant>,
     events: File,
     frame_file: File,
     frame_in_flight: bool,
@@ -67,6 +74,15 @@ impl HostState {
             // Graft went away, so nobody will ever see this page again.
             std::process::exit(0);
         }
+    }
+
+    /// How many rows of a frame Graft shows, or none if that isn't known yet.
+    fn visible_rows(&self, rows: u32) -> Option<u32> {
+        if !self.fit_content {
+            return Some(rows);
+        }
+        let content_rows = (self.content_height? as f32 * self.scale_factor).round() as u32;
+        Some(content_rows.clamp(1, rows))
     }
 
     fn present_frame(&mut self, pixels: &[u8], width: u32, height: u32) {
@@ -176,9 +192,13 @@ wrap_render_handler! {
             // SAFETY: CEF passes a BGRA buffer of width * height pixels that
             // stays valid for the duration of this call.
             let pixels = unsafe { std::slice::from_raw_parts(buffer, length) };
-            self.state
-                .borrow_mut()
-                .present_frame(pixels, width as u32, height as u32);
+            let mut state = self.state.borrow_mut();
+            let Some(rows) = state.visible_rows(height as u32) else {
+                return;
+            };
+            state.height_changed_at = None;
+            let pixels = &pixels[..width as usize * rows as usize * 4];
+            state.present_frame(pixels, width as u32, rows);
         }
     }
 }
@@ -226,7 +246,10 @@ wrap_display_handler! {
             let Some(height) = height else {
                 return 0;
             };
-            self.state.borrow_mut().send(&Event::ContentHeight(height));
+            let mut state = self.state.borrow_mut();
+            state.content_height = Some(height);
+            state.height_changed_at = Some(Instant::now());
+            state.send(&Event::ContentHeight(height));
             1
         }
 
@@ -465,12 +488,14 @@ fn handle_command(command: Command, browser: &mut Browser, state: &SharedState) 
             width,
             height,
             scale_factor,
+            fit_content,
         } => {
             let zoom_level = {
                 let mut state = state.borrow_mut();
                 state.width = width;
                 state.height = height;
                 state.scale_factor = scale_factor;
+                state.fit_content = fit_content;
                 state.zoom_level()
             };
             host.set_zoom_level(zoom_level);
@@ -630,6 +655,9 @@ fn run_browser(
         width: 800,
         height: 600,
         scale_factor: 1.0,
+        fit_content: false,
+        content_height: None,
+        height_changed_at: None,
         events,
         frame_file,
         frame_in_flight: false,
@@ -663,11 +691,13 @@ fn run_browser(
                 width,
                 height,
                 scale_factor,
+                fit_content,
             })) => {
                 let mut state = state.borrow_mut();
                 state.width = width;
                 state.height = height;
                 state.scale_factor = scale_factor;
+                state.fit_content = fit_content;
                 break;
             }
             Ok(Some(command)) => early_commands.push(command),
@@ -717,6 +747,18 @@ fn run_browser(
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => break 'run,
                 Err(mpsc::TryRecvError::Empty) => break,
             }
+        }
+        // A height can change without a visible change on the page, and then nothing paints.
+        let needs_repaint = {
+            let mut state = state.borrow_mut();
+            state.fit_content
+                && state
+                    .height_changed_at
+                    .take_if(|changed_at| changed_at.elapsed() > REPAINT_DELAY)
+                    .is_some()
+        };
+        if needs_repaint && let Some(host) = browser.host() {
+            host.invalidate(PaintElementType::default());
         }
         std::thread::sleep(Duration::from_millis(4));
     }

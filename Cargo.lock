@@ -551,6 +551,7 @@ dependencies = [
  "project",
  "prompt_store",
  "proto",
+ "regex",
  "release_channel",
  "remote",
  "remote_connection",

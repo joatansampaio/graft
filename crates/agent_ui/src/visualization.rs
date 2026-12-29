@@ -3,18 +3,19 @@
 
 use std::{
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant, SystemTime},
 };
 
 use acp_thread::{ToolCall, ToolCallStatus};
 use agent_mods::{ShowVisualizationInput, VisualizationLibrary};
 use anyhow::{Context as _, Result};
-use browser_view::{BrowserView, BrowserViewEvent, Embedding};
+use browser_view::{BrowserView, BrowserViewEvent, Embedding, InlineWindow};
 use gpui::{
-    Bounds, Context, Corners, Entity, Hsla, Pixels, RenderImage, Subscription, Task, WeakEntity,
-    Window, canvas, px, size,
+    Bounds, Context, Corners, Entity, EventEmitter, Focusable as _, Hsla, Pixels, RenderImage,
+    Subscription, Task, WeakEntity, Window, canvas, ease_out_quint, px, size,
 };
+use regex::Regex;
 use settings::Settings as _;
 use theme::Appearance;
 use theme_settings::ThemeSettings;
@@ -36,6 +37,7 @@ const HEIGHT_SCRIPT: &str = include_str!("visualization/height.js");
 const INITIAL_HEIGHT: Pixels = px(320.);
 const MIN_HEIGHT: Pixels = px(40.);
 const MAX_HEIGHT: Pixels = px(1200.);
+const RESIZE_DURATION: Duration = Duration::from_millis(180);
 /// How long a page must stay in view before it starts, so scrolling past it costs nothing.
 const START_DELAY: Duration = Duration::from_millis(250);
 const VISIBILITY_INTERVAL: Duration = Duration::from_millis(1500);
@@ -44,6 +46,20 @@ const PROBE_TIME: Duration = Duration::from_millis(500);
 /// How long a page out of view keeps its process, and with it what the user did in it.
 const KEEP_HIDDEN: Duration = Duration::from_secs(120);
 const KEEP_PAGE_FILES: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Whether a page asks how tall its window is. Such a page needs a window of the height it shows
+/// at, while any other page can have a taller one that never changes.
+fn depends_on_window_height(html: &str) -> bool {
+    static WINDOW_HEIGHT: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i-u)\d[dsl]?v(h|b|min|max)\b|\binnerHeight\b|\bdocumentElement\.clientHeight\b",
+        )
+        .log_err()
+    });
+    WINDOW_HEIGHT
+        .as_ref()
+        .is_some_and(|window_height| window_height.is_match(html))
+}
 
 pub(crate) fn is_visualization(tool_call: &ToolCall) -> bool {
     matches!(tool_call.status(), ToolCallStatus::Completed)
@@ -111,7 +127,13 @@ impl PageTheme {
 
 /// Wraps what the agent wrote in a page with the user's theme and the libraries. The policy keeps
 /// the page off the network in any browser it opens in, not only in Graft.
-fn build_page(input: &ShowVisualizationInput, theme: &PageTheme) -> String {
+fn build_page(input: &ShowVisualizationInput, theme: &PageTheme, fit_content: bool) -> String {
+    // The window is taller than what shows of it, so fixed elements have to go by the body.
+    let fixed_elements = if fit_content {
+        "<style>body { transform: translate(0); }</style>\n"
+    } else {
+        ""
+    };
     let variables = theme
         .variables
         .iter()
@@ -149,7 +171,7 @@ fn build_page(input: &ShowVisualizationInput, theme: &PageTheme) -> String {
 *, *::before, *::after {{ box-sizing: border-box; }}
 body {{ margin: 0; padding: 12px; background: var(--background); color: var(--text); font: 14px/1.5 var(--font); }}
 </style>
-{libraries}<script>{HEIGHT_SCRIPT}</script>
+{fixed_elements}{libraries}<script>{HEIGHT_SCRIPT}</script>
 </head>
 <body>
 {html}
@@ -194,6 +216,10 @@ pub(crate) struct VisualizationView {
     /// The last picture of a page that doesn't run now.
     picture: Option<Arc<RenderImage>>,
     content_height: Option<Pixels>,
+    /// The height the page shows at now, on its way to the height it needs.
+    shown_height: Pixels,
+    resize: Option<ResizeAnimation>,
+    depends_on_window_height: bool,
     /// The theme the running page was made for.
     theme_id: Option<String>,
     error: Option<SharedString>,
@@ -204,6 +230,18 @@ pub(crate) struct VisualizationView {
     lifecycle: Option<Task<()>>,
     browser_events: Option<Subscription>,
 }
+
+struct ResizeAnimation {
+    from: Pixels,
+    started_at: Instant,
+}
+
+pub(crate) enum VisualizationEvent {
+    /// The page changes its height while the user works with it, so it must stay where it is.
+    ResizedInUse,
+}
+
+impl EventEmitter<VisualizationEvent> for VisualizationView {}
 
 #[cfg(test)]
 #[derive(Debug, PartialEq)]
@@ -228,12 +266,16 @@ impl VisualizationView {
             }
         })
         .detach();
-        Self {
+        let depends_on_window_height = depends_on_window_height(&input.html);
+        let mut this = Self {
             input,
             workspace,
             browser: None,
             picture: None,
             content_height: None,
+            shown_height: INITIAL_HEIGHT,
+            resize: None,
+            depends_on_window_height,
             theme_id: None,
             error: None,
             seen: false,
@@ -241,7 +283,9 @@ impl VisualizationView {
             starting: None,
             lifecycle: None,
             browser_events: None,
-        }
+        };
+        this.shown_height = this.height();
+        this
     }
 
     #[cfg(test)]
@@ -264,6 +308,76 @@ impl VisualizationView {
             .or(self.content_height)
             .unwrap_or(INITIAL_HEIGHT)
             .clamp(MIN_HEIGHT, MAX_HEIGHT)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shown_height(&self) -> Pixels {
+        self.shown_height
+    }
+
+    fn inline_window(&self) -> InlineWindow {
+        let fit_content = self.input.height.is_none() && !self.depends_on_window_height;
+        InlineWindow {
+            height: if fit_content {
+                MAX_HEIGHT
+            } else {
+                self.height()
+            },
+            fit_content,
+        }
+    }
+
+    /// Moves the block to the height the page needs.
+    fn resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let inline_window = self.inline_window();
+        if let Some(browser) = &self.browser {
+            browser.update(cx, |browser, cx| {
+                browser.set_inline_window(inline_window, cx)
+            });
+        }
+        if self.shown_height == self.height() {
+            self.resize = None;
+            return;
+        }
+        let is_running = self.resize.is_some();
+        self.resize = Some(ResizeAnimation {
+            from: self.shown_height,
+            started_at: cx.background_executor().now(),
+        });
+        if cx.reduce_motion() {
+            self.step_resize(window, cx);
+        } else if !is_running {
+            cx.on_next_frame(window, Self::step_resize);
+        }
+    }
+
+    fn step_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(resize) = &self.resize else {
+            return;
+        };
+        let target = self.height();
+        let elapsed = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(resize.started_at);
+        let progress = elapsed.as_secs_f32() / RESIZE_DURATION.as_secs_f32();
+        if progress >= 1. || cx.reduce_motion() {
+            self.shown_height = target;
+            self.resize = None;
+        } else {
+            self.shown_height =
+                (resize.from + (target - resize.from) * ease_out_quint()(progress)).round();
+            cx.on_next_frame(window, Self::step_resize);
+        }
+        // The list follows its end again whenever it's there, so every step has to say this.
+        if self
+            .browser
+            .as_ref()
+            .is_some_and(|browser| browser.focus_handle(cx).is_focused(window))
+        {
+            cx.emit(VisualizationEvent::ResizedInUse);
+        }
+        cx.notify();
     }
 
     /// Called while painting a page that is in view.
@@ -372,7 +486,7 @@ impl VisualizationView {
     fn show_page(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) {
         let embedding = Embedding {
             background: cx.theme().colors().editor_background,
-            inline: true,
+            inline: Some(self.inline_window()),
         };
         let browser = cx.new(|cx| BrowserView::isolated(url, embedding, window, cx));
         self.browser_events =
@@ -381,6 +495,11 @@ impl VisualizationView {
                     match event {
                         BrowserViewEvent::ContentHeight(height) => {
                             this.content_height = Some(*height);
+                            this.resize(window, cx);
+                        }
+                        BrowserViewEvent::FillsWindow => {
+                            this.depends_on_window_height = true;
+                            this.resize(window, cx);
                         }
                         BrowserViewEvent::Ready => {
                             if let Some(picture) = this.picture.take() {
@@ -399,7 +518,8 @@ impl VisualizationView {
     fn write_page(&self, cx: &App) -> Task<Result<Url>> {
         let input = self.input.clone();
         let theme = PageTheme::current(cx);
-        cx.background_spawn(async move { write_page(build_page(&input, &theme)) })
+        let fit_content = self.inline_window().fit_content;
+        cx.background_spawn(async move { write_page(build_page(&input, &theme, fit_content)) })
     }
 
     fn open_in_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -429,7 +549,7 @@ impl VisualizationView {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let page = build_page(&self.input, &PageTheme::current(cx));
+        let page = build_page(&self.input, &PageTheme::current(cx), false);
         let name = self
             .input
             .title
@@ -547,7 +667,7 @@ impl VisualizationView {
         div()
             .relative()
             .w_full()
-            .h(self.height())
+            .h(self.shown_height)
             .overflow_hidden()
             .children(self.browser.clone())
             .child(
@@ -624,7 +744,7 @@ mod tests {
             is_dark: true,
             variables: vec![("background", "#101010".into())],
         };
-        let page = build_page(&input, &theme);
+        let page = build_page(&input, &theme, true);
         assert!(page.contains("color-scheme: dark; --background: #101010;"));
         assert!(page.contains("<title>Sales &lt;/title&gt;&lt;script&gt;</title>"));
         assert!(page.contains("https://d3js.org"));
@@ -633,5 +753,22 @@ mod tests {
         let policy = page.find("Content-Security-Policy").expect("a policy");
         let script = page.find("<script>").expect("a script");
         assert!(policy < script, "the policy must cover every script");
+    }
+
+    #[test]
+    fn a_page_that_measures_its_window_is_recognized() {
+        for html in [
+            "<style>main { min-height: 100vh }</style>",
+            "<style>main { height: calc(50DVH - 1px) }</style>",
+            "<script>canvas.height = window.innerHeight</script>",
+        ] {
+            assert!(depends_on_window_height(html), "{html}");
+        }
+        for html in [
+            "<style>main { height: 100px; width: 50vw }</style>",
+            "<p>5 vhs tapes</p>",
+        ] {
+            assert!(!depends_on_window_height(html), "{html}");
+        }
     }
 }

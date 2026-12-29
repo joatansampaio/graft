@@ -1699,6 +1699,10 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) {
         match &event.view_event {
+            ViewEvent::VisualizationResizedInUse => {
+                // Following the end would move the page away from the user's pointer.
+                self.list_state.pause_following_tail();
+            }
             ViewEvent::NewDiff(tool_call_id) => {
                 if AgentSettings::get_global(cx).expand_edit_card {
                     self.entry_view_state.update(cx, |state, _cx| {

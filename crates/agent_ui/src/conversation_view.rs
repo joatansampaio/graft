@@ -15613,7 +15613,7 @@ pub(crate) mod tests {
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
-        let html = "<div style='height:176px'>Hello</div>";
+        let html = "<div style='height:176px' onclick='this.style.height=\"276px\"'>Hello</div>";
         for update in [
             json!({"toolCallId": "ls", "title": "ls", "kind": "execute", "status": "completed"}),
             json!({
@@ -15712,6 +15712,82 @@ pub(crate) mod tests {
             });
             cx.notify();
         });
+    }
+
+    /// Runs a real page, like the test above.
+    #[gpui::test]
+    #[ignore = "needs the browser host"]
+    async fn test_a_visualization_grows_in_place(cx: &mut TestAppContext) {
+        use crate::visualization::VisualizationState;
+
+        cx.executor().allow_parking();
+        let (thread_view, visualization, cx) = show_visualization(cx).await;
+        let run_until_height = |expected: gpui::Pixels, cx: &mut VisualTestContext| {
+            let mut heights = Vec::new();
+            for _ in 0..1000 {
+                cx.executor().advance_clock(Duration::from_millis(16));
+                cx.run_until_parked();
+                cx.update(|window, cx| window.simulate_next_frame(cx));
+                cx.run_until_parked();
+                let (state, shown) =
+                    visualization.read_with(cx, |view, cx| (view.state(cx), view.shown_height()));
+                if heights.last() != Some(&shown) {
+                    heights.push(shown);
+                }
+                if state == VisualizationState::Running(expected) && shown == expected {
+                    return heights;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("expected {expected:?}, got {heights:?}");
+        };
+        run_until_height(px(200.), cx);
+
+        cx.update(|_, cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    group_tool_calls: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+        let list_state = thread_view.read_with(cx, |view, _| view.list_state.clone());
+        let top = |cx: &mut VisualTestContext| {
+            cx.debug_bounds("visualization")
+                .expect("the page is in view")
+                .origin
+                .y
+        };
+        let first_top = top(cx);
+        for index in 0..80 {
+            if top(cx) < first_top {
+                break;
+            }
+            add_tool_call(
+                &thread_view,
+                json!({
+                    "toolCallId": format!("command-{index}"),
+                    "title": "ls",
+                    "kind": "execute",
+                    "status": "completed",
+                }),
+                cx,
+            );
+        }
+        let top_before = top(cx);
+        assert!(top_before < first_top, "the conversation must overflow");
+        assert!(list_state.is_following_tail());
+
+        let bounds = cx.debug_bounds("visualization").expect("in view");
+        cx.simulate_click(
+            gpui::point(bounds.center().x, bounds.bottom() - px(60.)),
+            gpui::Modifiers::default(),
+        );
+        let heights = run_until_height(px(300.), cx);
+        assert!(heights.len() > 3, "it must grow in steps: {heights:?}");
+        assert!(heights.is_sorted(), "{heights:?}");
+        assert_eq!(top(cx), top_before, "the page must stay under the pointer");
     }
 
     #[gpui::test]

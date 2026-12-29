@@ -75,7 +75,7 @@ pub fn open_isolated(
 ) {
     let embedding = Embedding {
         background,
-        inline: false,
+        inline: None,
     };
     let view = cx.new(|cx| BrowserView::isolated(url, embedding, window, cx));
     workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
@@ -104,6 +104,8 @@ pub enum BrowserViewEvent {
     /// The page shows its first picture, or never will.
     Ready,
     Exited,
+    /// The page is as tall as any window it gets, so its content has no height of its own.
+    FillsWindow,
 }
 
 /// The file the host writes frame pixels to, in the runtime directory, which is
@@ -163,7 +165,16 @@ pub struct Embedding {
     pub background: Hsla,
     /// Without a toolbar, and with the wheel left to the surrounding content until the user clicks
     /// the page.
-    pub inline: bool,
+    pub inline: Option<InlineWindow>,
+}
+
+/// The window a page inside other content is laid out in. It doesn't depend on how much of the
+/// page shows, so the block around the page can change its height smoothly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InlineWindow {
+    pub height: Pixels,
+    /// Show only as much of the window as the page's content fills.
+    pub fit_content: bool,
 }
 
 pub struct BrowserView {
@@ -176,7 +187,8 @@ pub struct BrowserView {
     status: Status,
     frame: Option<Arc<RenderImage>>,
     content_bounds: Option<Bounds<Pixels>>,
-    sent_size: Option<(u32, u32, f32)>,
+    sent_size: Option<(u32, u32, f32, bool)>,
+    shown_height: Option<Pixels>,
     cursor: CursorStyle,
     is_loading: bool,
     can_go_back: bool,
@@ -227,7 +239,20 @@ impl BrowserView {
     }
 
     fn is_inline(&self) -> bool {
-        self.embedding.is_some_and(|embedding| embedding.inline)
+        self.inline_window().is_some()
+    }
+
+    fn inline_window(&self) -> Option<InlineWindow> {
+        self.embedding.and_then(|embedding| embedding.inline)
+    }
+
+    pub fn set_inline_window(&mut self, inline_window: InlineWindow, cx: &mut Context<Self>) {
+        if let Some(embedding) = &mut self.embedding
+            && embedding.inline != Some(inline_window)
+        {
+            embedding.inline = Some(inline_window);
+            cx.notify();
+        }
     }
 
     fn with_embedding(
@@ -261,6 +286,7 @@ impl BrowserView {
             frame: None,
             content_bounds: None,
             sent_size: None,
+            shown_height: None,
             cursor: CursorStyle::Arrow,
             is_loading: true,
             can_go_back: false,
@@ -401,6 +427,16 @@ impl BrowserView {
     }
 
     fn show_frame(&mut self, image: Arc<RenderImage>, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .inline_window()
+            .is_some_and(|inline| inline.fit_content)
+        {
+            // The frame ends where the content does, so the height and the picture change together.
+            let height = px(image.size(0).height.0 as f32 / window.scale_factor());
+            if self.shown_height.replace(height) != Some(height) {
+                cx.emit(BrowserViewEvent::ContentHeight(height));
+            }
+        }
         if let Some(previous) = self.frame.replace(image) {
             // Every frame is a new image, so release the previous one from the
             // sprite atlas instead of letting frames pile up there.
@@ -415,7 +451,15 @@ impl BrowserView {
         match event {
             Event::Frame { .. } => {}
             Event::ContentHeight(height) => {
-                cx.emit(BrowserViewEvent::ContentHeight(px(height as f32)));
+                let height = px(height as f32);
+                match self.inline_window() {
+                    Some(inline) if inline.fit_content => {
+                        if height == inline.height {
+                            cx.emit(BrowserViewEvent::FillsWindow);
+                        }
+                    }
+                    _ => cx.emit(BrowserViewEvent::ContentHeight(height)),
+                }
             }
             Event::Title(title) => {
                 self.title = (!title.is_empty()).then(|| title.into());
@@ -453,14 +497,18 @@ impl BrowserView {
     fn set_content_bounds(&mut self, bounds: Bounds<Pixels>, scale_factor: f32) {
         self.content_bounds = Some(bounds);
         let width = f32::from(bounds.size.width).round().max(1.) as u32;
-        let height = f32::from(bounds.size.height).round().max(1.) as u32;
-        let new_size = (width, height, scale_factor);
+        let inline_window = self.inline_window();
+        let height = inline_window.map_or(bounds.size.height, |inline| inline.height);
+        let height = f32::from(height).round().max(1.) as u32;
+        let fit_content = inline_window.is_some_and(|inline| inline.fit_content);
+        let new_size = (width, height, scale_factor, fit_content);
         if self.sent_size != Some(new_size) {
             self.sent_size = Some(new_size);
             self.send(Command::Resize {
                 width,
                 height,
                 scale_factor,
+                fit_content,
             });
         }
     }
@@ -814,6 +862,7 @@ impl Item for BrowserView {
         match event {
             BrowserViewEvent::TitleChanged => f(ItemEvent::UpdateTab),
             BrowserViewEvent::ContentHeight(_)
+            | BrowserViewEvent::FillsWindow
             | BrowserViewEvent::Ready
             | BrowserViewEvent::Exited => {}
         }

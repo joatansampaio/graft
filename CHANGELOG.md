@@ -6,6 +6,12 @@ Add new work under "Unreleased" as it lands. Move it under a date heading when y
 
 ## Unreleased
 
+## 2026-12-29
+
+### Fixed
+
+- Live pages change their height smoothly. They no longer flash a scrollbar or a stretched picture, and they stay in place when you click in them.
+
 ## 2026-12-28
 
 ### Added

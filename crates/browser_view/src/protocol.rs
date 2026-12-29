@@ -35,6 +35,10 @@ pub enum Command {
         width: u32,
         height: u32,
         scale_factor: f32,
+        /// Cut frames off below the page's content, so the page can change its height without
+        /// resizing the view. Chromium stretches some frames after a resize.
+        #[serde(default)]
+        fit_content: bool,
     },
     MouseMove {
         x: i32,

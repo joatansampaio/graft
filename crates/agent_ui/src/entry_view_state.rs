@@ -28,7 +28,7 @@ use ui::{Context, TextSize};
 use workspace::Workspace;
 
 use crate::message_editor::{MessageEditor, MessageEditorEvent, SharedSessionCapabilities};
-use crate::visualization::VisualizationView;
+use crate::visualization::{VisualizationEvent, VisualizationView};
 
 /// Top padding, in rems, inside agent terminals. The tool card adds it to the
 /// scrollable terminal's height so the number of visible rows doesn't change.
@@ -434,6 +434,13 @@ impl EntryViewState {
                 {
                     let workspace = self.workspace.clone();
                     let view = cx.new(|cx| VisualizationView::new(input, workspace, window, cx));
+                    cx.subscribe(&view, move |_, _, event, cx| match event {
+                        VisualizationEvent::ResizedInUse => cx.emit(EntryViewEvent {
+                            entry_index: index,
+                            view_event: ViewEvent::VisualizationResizedInUse,
+                        }),
+                    })
+                    .detach();
                     self.visualizations.insert(id.clone(), view);
                 }
                 let tool_call = match thread.read(cx).entries().get(index) {
@@ -770,6 +777,7 @@ pub struct EntryViewEvent {
 }
 
 pub enum ViewEvent {
+    VisualizationResizedInUse,
     NewDiff(acp_v2::ToolCallId),
     NewTerminal(acp_v2::ToolCallId),
     TerminalMovedToBackground(acp_v2::ToolCallId),
