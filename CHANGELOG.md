@@ -10,6 +10,7 @@ Add new work under "Unreleased" as it lands. Move it under a date heading when y
 
 ### Added
 
+- **Steer Claude while it works.** Enter sends your message into the running turn, and Claude reads it at its next step without stopping. Ctrl-Alt-Enter queues the message until Claude finishes, as before.
 - **Live pages in the conversation.** Agents can show charts, diagrams, animations and interactive pages in the chat, in your theme's colors. D3 and Chart.js come with Graft. The pages are shut off from the network and from your files.
 - **Draw on images.** The image dialog has a square, a circle, an arrow, a highlight and text, with a choice of color and thickness. A hand moves what you drew, and undo takes it back. The copy button copies the image with the drawings.
 - **Copy an image** from the image viewer and the image dialog.

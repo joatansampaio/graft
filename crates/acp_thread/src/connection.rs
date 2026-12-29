@@ -306,6 +306,17 @@ pub trait AgentConnection {
         None
     }
 
+    /// Whether `steer` can add a message to a running turn of this session.
+    fn supports_steering(&self, _session_id: &acp_v2::SessionId) -> bool {
+        false
+    }
+
+    /// Adds a message to the running turn without interrupting it. The agent reads the
+    /// message at its next step, and the turn's own prompt response still ends the turn.
+    fn steer(&self, _params: acp_v2::PromptRequest, _cx: &mut App) -> Task<Result<SteerOutcome>> {
+        Task::ready(Err(anyhow::anyhow!("Steering is not supported")))
+    }
+
     /// Requests cancellation; success does not establish that execution stopped.
     fn cancel(&self, session_id: &acp_v2::SessionId, cx: &mut App) -> Result<()>;
 
@@ -396,6 +407,14 @@ pub trait AgentConnection {
     }
 
     fn into_any(self: Rc<Self>) -> Rc<dyn Any>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SteerOutcome {
+    /// The agent took the message into the running turn.
+    Injected,
+    /// No turn was running, so the agent dropped the message. It must be sent as a prompt.
+    NoRunningTurn,
 }
 
 impl dyn AgentConnection {
@@ -1074,6 +1093,9 @@ mod test_support {
         cancel_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
         shutdown_calls: Arc<AtomicUsize>,
         next_cancel_error: Arc<Mutex<Option<anyhow::Error>>>,
+        steer_calls: Arc<Mutex<Vec<Vec<acp_v2::ContentBlock>>>>,
+        next_steer_response: Arc<Mutex<Option<oneshot::Receiver<Result<SteerOutcome>>>>>,
+        supports_steering: bool,
         supports_receipt_submissions: bool,
         supports_retry: bool,
         supports_load_session: bool,
@@ -1125,6 +1147,9 @@ mod test_support {
                 cancel_calls: Default::default(),
                 shutdown_calls: Default::default(),
                 next_cancel_error: Default::default(),
+                steer_calls: Default::default(),
+                next_steer_response: Default::default(),
+                supports_steering: false,
                 permission_requests: HashMap::default(),
                 sessions: Arc::default(),
                 supports_receipt_submissions: false,
@@ -1251,6 +1276,21 @@ mod test_support {
 
         pub fn take_cancel_calls(&self) -> Vec<acp_v2::SessionId> {
             std::mem::take(&mut *self.cancel_calls.lock())
+        }
+
+        pub fn with_steering(mut self) -> Self {
+            self.supports_steering = true;
+            self
+        }
+
+        pub fn take_steer_calls(&self) -> Vec<Vec<acp_v2::ContentBlock>> {
+            std::mem::take(&mut *self.steer_calls.lock())
+        }
+
+        pub fn defer_next_steer_response(&self) -> oneshot::Sender<Result<SteerOutcome>> {
+            let (sender, receiver) = oneshot::channel();
+            assert!(self.next_steer_response.lock().replace(receiver).is_none());
+            sender
         }
 
         pub fn set_next_cancel_error(&self, error: anyhow::Error) {
@@ -1517,6 +1557,18 @@ mod test_support {
 
         fn validate_prompt_content(&self, content: &[acp_v2::ContentBlock]) -> Result<()> {
             crate::content::validate_prompt_content_for_v1(content)
+        }
+
+        fn supports_steering(&self, _session_id: &acp_v2::SessionId) -> bool {
+            self.supports_steering
+        }
+
+        fn steer(&self, params: acp_v2::PromptRequest, cx: &mut App) -> Task<Result<SteerOutcome>> {
+            self.steer_calls.lock().push(params.prompt);
+            match self.next_steer_response.lock().take() {
+                Some(response) => cx.spawn(async move |_| response.await?),
+                None => Task::ready(Ok(SteerOutcome::Injected)),
+            }
         }
 
         fn prompt(

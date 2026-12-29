@@ -143,6 +143,8 @@ has "ACP v1 sessions send the system prompt" crates/agent_servers/src/acp/v1.rs 
 has "ACP v2 sessions send the system prompt" crates/agent_servers/src/acp/v2.rs '\.system_prompt\(self\.client_system_prompt\(\)\)'
 has "Agents can show live pages in the conversation" crates/agent_mods/src/mcp_server.rs 'show_visualization_tool\(\)'
 has "Live pages are shut off from the network" crates/browser_host/src/graft_browser_host.rs 'fn is_isolated'
+has "Enter steers agents that support it" crates/agent_ui/src/conversation_view/thread_view.rs 'fn steer_with_editor'
+has "ACP v1 sends steered messages" crates/agent_servers/src/acp/v1.rs '"_session/steering"'
 default "Project diff single file mode setting" git_panel project_diff_single_file false
 has "Project diff toolbar has the single file toggle" crates/git_ui/src/project_diff.rs 'set_extra_diff_style_control\('
 has "Diff style controls render the extra toggle" crates/editor/src/split.rs '\.children\(extra_control\)'

@@ -94,12 +94,12 @@ use crate::{
     Agent, AgentDiffPane, AgentInitialContent, AgentPanel, AgentPanelEvent, AllowAlways, AllowOnce,
     AuthorizeToolCall, ClearMessageQueue, CycleFavoriteModels, CycleModeSelector,
     CycleThinkingEffort, EditFirstQueuedMessage, ExpandMessageEditor, Follow, KeepAll, NewThread,
-    OpenAddContextMenu, OpenAgentDiff, RejectAll, RejectOnce, RemoveFirstQueuedMessage,
-    ResetThreadToDefaults, SaveThreadAsDefaults, ScrollOutputLineDown, ScrollOutputLineUp,
-    ScrollOutputPageDown, ScrollOutputPageUp, ScrollOutputToBottom, ScrollOutputToNextMessage,
-    ScrollOutputToPreviousMessage, ScrollOutputToTop, SendImmediately, SendNextQueuedMessage,
-    ToggleFastMode, ToggleProfileSelector, ToggleSteerFirstQueuedMessage, ToggleThinkingEffortMenu,
-    ToggleThinkingMode, UndoLastReject,
+    OpenAddContextMenu, OpenAgentDiff, QueueMessage, RejectAll, RejectOnce,
+    RemoveFirstQueuedMessage, ResetThreadToDefaults, SaveThreadAsDefaults, ScrollOutputLineDown,
+    ScrollOutputLineUp, ScrollOutputPageDown, ScrollOutputPageUp, ScrollOutputToBottom,
+    ScrollOutputToNextMessage, ScrollOutputToPreviousMessage, ScrollOutputToTop, SendImmediately,
+    SendNextQueuedMessage, ToggleFastMode, ToggleProfileSelector, ToggleSteerFirstQueuedMessage,
+    ToggleThinkingEffortMenu, ToggleThinkingMode, UndoLastReject,
 };
 
 const STOPWATCH_THRESHOLD: Duration = Duration::from_secs(30);
@@ -6112,6 +6112,142 @@ pub(crate) mod tests {
             assert!(view.message_queue.front_wants_steer());
         });
         assert!(!native_thread.read_with(cx, |thread, _| thread.end_turn_at_next_boundary()));
+    }
+
+    async fn setup_generating_steerable_view(
+        cx: &mut TestAppContext,
+    ) -> (
+        StubAgentConnection,
+        Entity<ThreadView>,
+        Entity<MessageEditor>,
+        &mut VisualTestContext,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new().with_steering();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        let editor = message_editor(&conversation_view, cx);
+        let view = active_thread(&conversation_view, cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("first", window, cx)
+        });
+        view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        (connection, view, editor, cx)
+    }
+
+    #[gpui::test]
+    async fn test_enter_steers_while_generating(cx: &mut TestAppContext) {
+        let (connection, view, editor, cx) = setup_generating_steerable_view(cx).await;
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("use tabs", window, cx)
+        });
+        view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        assert_eq!(connection.take_steer_calls(), [vec!["use tabs".into()]]);
+        assert!(connection.take_cancel_calls().is_empty());
+        assert!(editor.read_with(cx, |editor, cx| editor.is_empty(cx)));
+        view.read_with(cx, |view, cx| {
+            assert!(view.message_queue.is_empty());
+            assert_eq!(view.thread.read(cx).entries().len(), 2);
+            assert_eq!(view.thread.read(cx).status(), ThreadStatus::Generating);
+        });
+
+        // A command needs its own turn, so it waits.
+        let session_id = view.read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
+        cx.update(|_, cx| {
+            connection.send_update(
+                session_id,
+                acp_v1::SessionUpdate::AvailableCommandsUpdate(
+                    acp_v1::AvailableCommandsUpdate::new(vec![acp_v1::AvailableCommand::new(
+                        "compact", "Compact",
+                    )]),
+                ),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("/compact", window, cx)
+        });
+        view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        assert!(connection.take_steer_calls().is_empty());
+        view.read_with(cx, |view, _| assert_eq!(view.message_queue.len(), 1));
+    }
+
+    #[gpui::test]
+    async fn test_queued_message_can_steer(cx: &mut TestAppContext) {
+        let (connection, view, editor, cx) = setup_generating_steerable_view(cx).await;
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("later", window, cx);
+            window.focus(&editor.focus_handle(cx), cx);
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(QueueMessage);
+        cx.run_until_parked();
+        assert!(connection.take_steer_calls().is_empty());
+        view.read_with(cx, |view, _| assert_eq!(view.message_queue.len(), 1));
+
+        cx.dispatch_action(ToggleSteerFirstQueuedMessage);
+        cx.run_until_parked();
+        assert_eq!(connection.take_steer_calls(), [vec!["later".into()]]);
+        view.read_with(cx, |view, _| assert!(view.message_queue.is_empty()));
+    }
+
+    #[gpui::test]
+    async fn test_message_is_sent_when_the_turn_ends_before_it_steers(cx: &mut TestAppContext) {
+        let (connection, view, editor, cx) = setup_generating_steerable_view(cx).await;
+        let session_id = view.read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
+        let steer_response = connection.defer_next_steer_response();
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("just missed", window, cx)
+        });
+        view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        steer_response
+            .send(Ok(acp_thread::SteerOutcome::NoRunningTurn))
+            .expect("steer request");
+        cx.run_until_parked();
+
+        view.read_with(cx, |view, cx| {
+            assert!(view.message_queue.is_empty());
+            let thread = view.thread.read(cx);
+            assert_eq!(thread.status(), ThreadStatus::Generating);
+            assert_eq!(thread.entries().len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_failed_steering_keeps_the_message(cx: &mut TestAppContext) {
+        let (connection, view, editor, cx) = setup_generating_steerable_view(cx).await;
+        let session_id = view.read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
+        let steer_response = connection.defer_next_steer_response();
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("keep me", window, cx)
+        });
+        view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        steer_response
+            .send(Err(anyhow!("steering failed")))
+            .expect("steer request");
+        cx.run_until_parked();
+        connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.message_queue.len(), 1);
+            assert!(view.thread_error.is_some());
+            assert_eq!(view.thread.read(cx).status(), ThreadStatus::Idle);
+        });
     }
 
     #[gpui::test]

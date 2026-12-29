@@ -3859,6 +3859,8 @@ pub fn refusal_fallback_model_from_meta(meta: &Option<acp_v2::Meta>) -> Option<S
 struct RunningTurn {
     id: u32,
     first_entry_index: usize,
+    /// False while the turn still waits for the previous one to be cancelled.
+    has_started: bool,
     send_task: Task<()>,
 }
 
@@ -5999,17 +6001,15 @@ impl AcpThread {
         };
 
         let language_registry = self.project.read(cx).languages().clone();
-        let entries_len = self.entries.len();
         self.flush_streaming_text(cx);
-        if let Some(last_entry) = self.entries.last_mut()
-            && let AgentThreadEntry::AssistantMessage(AssistantMessage {
+        if let Some(idx) = self.assistant_chunk_entry_index(message_id.as_ref())
+            && let Some(AgentThreadEntry::AssistantMessage(AssistantMessage {
                 chunks,
                 indented: existing_indented,
                 is_subagent_output: _,
-            }) = last_entry
+            })) = self.entries.get_mut(idx)
             && *existing_indented == indented
         {
-            let idx = entries_len - 1;
             cx.emit(AcpThreadEvent::EntryUpdated(idx));
             match (chunks.last_mut(), is_thought) {
                 (
@@ -6083,12 +6083,12 @@ impl AcpThread {
         is_thought: bool,
         indented: bool,
     ) -> Option<(&mut MessageContent, StreamingTextTarget)> {
-        let (entry_index, last_entry) = self.entries.iter_mut().enumerate().next_back()?;
-        if let AgentThreadEntry::AssistantMessage(AssistantMessage {
+        let entry_index = self.assistant_chunk_entry_index(message_id)?;
+        if let Some(AgentThreadEntry::AssistantMessage(AssistantMessage {
             chunks,
             indented: existing_indented,
             ..
-        }) = last_entry
+        })) = self.entries.get_mut(entry_index)
             && *existing_indented == indented
             && let Some((chunk_index, chunk)) = chunks.iter_mut().enumerate().next_back()
         {
@@ -7795,6 +7795,98 @@ impl AcpThread {
         })
     }
 
+    pub fn supports_steering(&self) -> bool {
+        matches!(
+            self.submissions.transport(),
+            SubmissionTransport::Completion
+        ) && self.connection.supports_steering(self.session_id())
+    }
+
+    /// Adds a message to the running turn. The caller keeps the message, and must send it
+    /// another way, unless the outcome is `SteerOutcome::Injected`.
+    pub fn steer(
+        &mut self,
+        message: Vec<acp_v2::ContentBlock>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<SteerOutcome>> {
+        if let Err(error) = self.validate_prompt_content(&message) {
+            return Task::ready(Err(error));
+        }
+        // Until this turn starts, the agent would take the message into the cancelled one.
+        if !self
+            .running_turn
+            .as_ref()
+            .is_some_and(|turn| turn.has_started)
+        {
+            return Task::ready(Ok(SteerOutcome::NoRunningTurn));
+        }
+        let request = acp_v2::PromptRequest::new(self.session_id().clone(), message.clone());
+        let request = self.connection.steer(request, cx);
+        cx.spawn(async move |this, cx| {
+            let outcome = request.await?;
+            if outcome == SteerOutcome::Injected {
+                this.update(cx, |this, cx| this.push_steered_message(message, cx))?;
+            }
+            Ok(outcome)
+        })
+    }
+
+    fn push_steered_message(&mut self, message: Vec<acp_v2::ContentBlock>, cx: &mut Context<Self>) {
+        let language_registry = self.project.read(cx).languages().clone();
+        let path_style = self.project.read(cx).path_style(cx);
+        let mut content = MessageContent::default();
+        for block in message {
+            content.append_prompt(block, &language_registry, path_style, cx);
+        }
+        self.push_entry(
+            AgentThreadEntry::UserMessage(UserMessage {
+                identity: MessageIdentity::Legacy(None),
+                meta: None,
+                client_id: None,
+                is_optimistic: true,
+                content,
+                indented: false,
+            }),
+            cx,
+        );
+    }
+
+    /// The entry that an assistant chunk can extend. Usually this is the last entry, but a
+    /// steered message can arrive while the agent streams a reply, and must not split it.
+    fn assistant_chunk_entry_index(&self, message_id: Option<&acp_v1::MessageId>) -> Option<usize> {
+        let last_index = self.entries.len().checked_sub(1)?;
+        let Some(message_id) = message_id else {
+            return Some(last_index);
+        };
+        let before_steered = self.entries.iter().rposition(|entry| {
+            !matches!(
+                entry,
+                AgentThreadEntry::UserMessage(UserMessage {
+                    is_optimistic: true,
+                    ..
+                })
+            )
+        });
+        let continued = before_steered.filter(|index| {
+            let Some(AgentThreadEntry::AssistantMessage(message)) = self.entries.get(*index) else {
+                return false;
+            };
+            matches!(
+                message.chunks.last(),
+                Some(
+                    AssistantMessageChunk::Message {
+                        identity: MessageIdentity::Legacy(Some(existing_id)),
+                        ..
+                    } | AssistantMessageChunk::Thought {
+                        identity: MessageIdentity::Legacy(Some(existing_id)),
+                        ..
+                    }
+                ) if existing_id == message_id
+            )
+        });
+        Some(continued.unwrap_or(last_index))
+    }
+
     pub fn can_retry(&self, cx: &App) -> bool {
         let supports_retry = match self.submissions.transport() {
             SubmissionTransport::Receipt(submissions) => submissions.supports_retry(),
@@ -7868,9 +7960,20 @@ impl AcpThread {
         self.running_turn = Some(RunningTurn {
             id: turn_id,
             first_entry_index,
+            has_started: false,
             send_task: cx.spawn(async move |this, cx| {
                 let response = match cancel_task.await {
-                    Ok(()) => f(this, cx).await,
+                    Ok(()) => {
+                        this.update(cx, |this, _| {
+                            if let Some(turn) = &mut this.running_turn
+                                && turn.id == turn_id
+                            {
+                                turn.has_started = true;
+                            }
+                        })
+                        .log_err();
+                        f(this, cx).await
+                    }
                     Err(error) => Err(error),
                 };
                 if let Err(Err(error)) = tx.send(response) {
@@ -22869,6 +22972,116 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(cx.active_idle_sleep_preventions(), 0);
         }
+    }
+
+    #[gpui::test]
+    async fn test_steered_message_does_not_split_a_streaming_reply(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let connection = Rc::new(StubAgentConnection::new().with_steering());
+        let thread = cx
+            .update(|cx| {
+                connection.clone().new_session(
+                    project,
+                    PathList::new(&[Path::new(path!("/test"))]),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+
+        let idle = thread.update(cx, |thread, cx| thread.steer(vec!["too early".into()], cx));
+        assert_eq!(idle.await.unwrap(), SteerOutcome::NoRunningTurn);
+
+        let turn = thread.update(cx, |thread, cx| thread.send_raw("first", cx));
+        cx.run_until_parked();
+        let send_reply = |text: &str, id: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                connection.send_update(
+                    session_id.clone(),
+                    acp_v1::SessionUpdate::AgentMessageChunk(
+                        acp_v1::ContentChunk::new(text.into())
+                            .message_id(acp_v1::MessageId::new(id)),
+                    ),
+                    cx,
+                )
+            });
+        };
+
+        send_reply("Hello ", "reply-1", cx);
+        let steer = thread.update(cx, |thread, cx| thread.steer(vec!["use tabs".into()], cx));
+        assert_eq!(steer.await.unwrap(), SteerOutcome::Injected);
+        send_reply("world", "reply-1", cx);
+        send_reply("Tabs it is", "reply-2", cx);
+        cx.run_until_parked();
+
+        assert_eq!(connection.take_steer_calls(), [vec!["use tabs".into()]]);
+        assert!(connection.take_cancel_calls().is_empty());
+        thread.read_with(cx, |thread, cx| {
+            assert_eq!(thread.status(), ThreadStatus::Generating);
+            let entries = thread
+                .entries()
+                .iter()
+                .map(|entry| entry.to_markdown(cx).trim().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                entries,
+                [
+                    "## User\n\nfirst",
+                    "## Assistant\n\nHello world",
+                    "## User\n\nuse tabs",
+                    "## Assistant\n\nTabs it is",
+                ]
+            );
+        });
+
+        connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+        turn.await.unwrap();
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.status(), ThreadStatus::Idle)
+        });
+    }
+
+    #[gpui::test]
+    async fn test_steering_waits_until_the_turn_starts(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let connection = Rc::new(StubAgentConnection::new().with_steering());
+        let thread = cx
+            .update(|cx| {
+                connection.clone().new_session(
+                    project,
+                    PathList::new(&[Path::new(path!("/test"))]),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+
+        let finish_first = connection.defer_next_prompt_response();
+        let first = thread.update(cx, |thread, cx| thread.send_raw("first", cx));
+        cx.run_until_parked();
+        let _second = thread.update(cx, |thread, cx| thread.send_raw("second", cx));
+        cx.run_until_parked();
+
+        let steer = thread.update(cx, |thread, cx| thread.steer(vec!["steer".into()], cx));
+        assert_eq!(steer.await.unwrap(), SteerOutcome::NoRunningTurn);
+        assert!(connection.take_steer_calls().is_empty());
+
+        finish_first
+            .send(Ok(acp_v1::PromptResponse::new(
+                acp_v1::StopReason::Cancelled,
+            )))
+            .unwrap();
+        first.await.unwrap();
+        cx.run_until_parked();
+        let steer = thread.update(cx, |thread, cx| thread.steer(vec!["steer".into()], cx));
+        assert_eq!(steer.await.unwrap(), SteerOutcome::Injected);
     }
 
     #[gpui::test]

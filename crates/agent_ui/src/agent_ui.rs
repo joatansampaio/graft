@@ -483,14 +483,16 @@ actions!(
         OpenAddContextMenu,
         /// Interrupts the current generation and sends the message immediately.
         SendImmediately,
+        /// Queues the message until the agent finishes, instead of steering the agent with it.
+        QueueMessage,
         /// Sends the next queued message immediately.
         SendNextQueuedMessage,
         /// Removes the first message from the queue (the next one to be sent).
         RemoveFirstQueuedMessage,
         /// Edits the first message in the queue (the next one to be sent).
         EditFirstQueuedMessage,
-        /// Toggles steering for the first queued message: when on, it interrupts
-        /// the agent at its next step instead of waiting for it to finish.
+        /// Steers the agent with the first queued message at its next step, instead of
+        /// waiting for it to finish. For the built-in agent, this toggles.
         ToggleSteerFirstQueuedMessage,
         /// Clears all messages from the queue.
         ClearMessageQueue,

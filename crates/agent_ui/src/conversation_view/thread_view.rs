@@ -11,8 +11,8 @@ use std::{cell::RefCell, ops::Range, path::Path};
 use acp_thread::{
     Elicitation, ElicitationEntryId, ElicitationStatus, ForegroundActivity, OutputTokensUpdate,
     SandboxAuthorizationDetails, SandboxFallbackAuthorizationDetails, SandboxNotAppliedReason,
-    SessionMessageSide, SubmissionId, SubmissionResponse, SubmissionState, ToolCallLocation,
-    decode_path_escapes,
+    SessionMessageSide, SteerOutcome, SubmissionId, SubmissionResponse, SubmissionState,
+    ToolCallLocation, decode_path_escapes,
 };
 use agent::{
     SandboxStatusKey, SandboxStatusRefresh, SkillLoadingIssue, SkillLoadingIssueKind,
@@ -2333,7 +2333,11 @@ impl ThreadView {
 
         if is_generating {
             cx.emit(AcpThreadViewEvent::Interacted);
-            self.queue_message(message_editor, window, cx);
+            if self.can_steer_with(&message_editor.read(cx).text(cx), cx) {
+                self.steer_with_editor(message_editor, window, cx);
+            } else {
+                self.queue_message(message_editor, window, cx);
+            }
             return;
         }
 
@@ -2999,6 +3003,122 @@ impl ThreadView {
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
+    }
+
+    /// Whether a message with this text can go to the agent now, without stopping its turn.
+    /// The native agent steers by ending its turn early instead, so it isn't included.
+    fn can_steer_with(&self, text: &str, cx: &App) -> bool {
+        let thread = self.thread.read(cx);
+        thread.status() == ThreadStatus::Generating
+            && thread.supports_steering()
+            && !starts_with_command(text)
+    }
+
+    fn can_steer_with_entry(&self, entry: &QueueEntry, cx: &App) -> bool {
+        let text = match entry.content.first() {
+            Some(acp_v2::ContentBlock::Text(text)) => text.text.as_str(),
+            _ => "",
+        };
+        self.can_steer_with(text, cx)
+    }
+
+    fn steer_with_editor(
+        &mut self,
+        message_editor: Entity<MessageEditor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let contents = self.resolve_message_contents(&message_editor, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let contents = contents.await;
+            this.update_in(cx, |this, window, cx| match contents {
+                Ok((content, _)) if content.is_empty() => {}
+                Ok((content, tracked_buffers)) => {
+                    message_editor.update(cx, |message_editor, cx| {
+                        message_editor.clear(window, cx);
+                    });
+                    this.set_editor_is_expanded(false, cx);
+                    this.steer_with_content(content, tracked_buffers, window, cx);
+                }
+                Err(error) => this.handle_thread_error(error, cx),
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn steer_with_content(
+        &mut self,
+        content: Vec<acp_v2::ContentBlock>,
+        tracked_buffers: Vec<Entity<Buffer>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let steer = self
+            .thread
+            .update(cx, |thread, cx| thread.steer(content.clone(), cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = steer.await;
+            this.update_in(cx, |this, window, cx| match outcome {
+                Ok(SteerOutcome::Injected) => {
+                    this.thread.update(cx, |thread, cx| {
+                        thread.action_log().update(cx, |action_log, cx| {
+                            for buffer in tracked_buffers {
+                                action_log.buffer_read(buffer, cx);
+                            }
+                        });
+                    });
+                    this.list_state.scroll_to_end();
+                    cx.notify();
+                }
+                Ok(SteerOutcome::NoRunningTurn) => {
+                    // The queue only sends when a turn stops, so it can't deliver this
+                    // message if the turn stopped while the agent was answering.
+                    if this.thread.read(cx).status() == ThreadStatus::Idle
+                        && !this.is_loading_contents
+                    {
+                        this.send_content(
+                            Task::ready(Ok(Some((content, tracked_buffers)))),
+                            false,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        this.add_to_queue(content, tracked_buffers, window, cx);
+                    }
+                }
+                Err(error) => {
+                    // The agent may have read the message before the error, so let the user
+                    // decide whether to send it again.
+                    this.add_to_queue(content, tracked_buffers, window, cx);
+                    this.message_queue.pause();
+                    this.handle_thread_error(error, cx);
+                }
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn steer_with_queue_entry(
+        &mut self,
+        id: QueueEntryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.as_native_thread(cx).is_some() {
+            self.toggle_queue_entry_steer(id, cx);
+            return;
+        }
+        if !self
+            .message_queue
+            .entry_by_id(id)
+            .is_some_and(|entry| self.can_steer_with_entry(entry, cx))
+            || !self.validate_queued_entry(id, cx)
+        {
+            return;
+        }
+        if let Some(entry) = self.remove_from_queue(id, cx) {
+            self.steer_with_content(entry.content, entry.tracked_buffers, window, cx);
+        }
     }
 
     // message queueing
@@ -5985,6 +6105,13 @@ impl ThreadView {
     ) -> impl IntoElement {
         let focus_handle = self.message_editor.focus_handle(cx);
 
+        let tooltip = if self.as_native_thread(cx).is_some() {
+            "Interrupt the agent at its next step to send this message. \
+             When off, queued messages wait for the agent to finish."
+        } else {
+            "Give the agent this message at its next step, without stopping it."
+        };
+
         Button::new(("steer", index), "Steer")
             .label_size(LabelSize::Small)
             .toggle_state(steer_on)
@@ -5995,17 +6122,9 @@ impl ThreadView {
                         .map(|kb| kb.size(rems_from_px(12_f32))),
                 )
             })
-            .tooltip(move |_window, cx| {
-                Tooltip::with_meta(
-                    "Steer",
-                    None,
-                    "Interrupt the agent at its next step to send this message. \
-                     When off, queued messages wait for the agent to finish.",
-                    cx,
-                )
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_queue_entry_steer(entry_id, cx);
+            .tooltip(move |_window, cx| Tooltip::with_meta("Steer", None, tooltip, cx))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.steer_with_queue_entry(entry_id, window, cx);
             }))
     }
 
@@ -6038,6 +6157,7 @@ impl ThreadView {
                 let editor_focused = editor.focus_handle(cx).is_focused(_window);
                 let keybinding_size = rems_from_px(12_f32);
                 let steer_on = entry.steer;
+                let can_steer = is_native || self.can_steer_with_entry(entry, cx);
 
                 h_flex()
                     .group("queue_entry")
@@ -6089,7 +6209,7 @@ impl ThreadView {
                                         );
                                     })),
                             )
-                            .when(is_native, |row| {
+                            .when(can_steer, |row| {
                                 row.child(self.render_queue_steer_button(
                                     entry_id, index, is_next, steer_on, cx,
                                 ))
@@ -6163,7 +6283,7 @@ impl ThreadView {
                                         );
                                     })),
                             )
-                            .when(is_native, |row| {
+                            .when(can_steer, |row| {
                                 row.child(self.render_queue_steer_button(
                                     entry_id, index, is_next, steer_on, cx,
                                 ))
@@ -7005,7 +7125,8 @@ impl ThreadView {
                 .on_click(cx.listener(|this, _event, _, cx| this.cancel_generation(cx)))
                 .into_any_element()
         } else {
-            let send_icon = if is_generating {
+            let can_steer = self.can_steer_with(&message_editor.text(cx), cx);
+            let send_icon = if is_generating && !can_steer {
                 IconName::QueueMessage
             } else {
                 IconName::Send
@@ -7032,9 +7153,26 @@ impl ThreadView {
                                     h_flex()
                                         .gap_2()
                                         .justify_between()
-                                        .child(Label::new("Queue and Send"))
+                                        .child(Label::new(if can_steer {
+                                            "Steer"
+                                        } else {
+                                            "Queue and Send"
+                                        }))
                                         .child(KeyBinding::for_action_in(&Chat, &focus_handle, cx)),
                                 )
+                                .when(can_steer, |this| {
+                                    this.child(
+                                        h_flex()
+                                            .gap_2()
+                                            .justify_between()
+                                            .child(Label::new("Queue and Send"))
+                                            .child(KeyBinding::for_action_in(
+                                                &QueueMessage,
+                                                &focus_handle,
+                                                cx,
+                                            )),
+                                    )
+                                })
                                 .child(
                                     h_flex()
                                         .pt_1()
@@ -15058,15 +15196,22 @@ impl Render for ThreadView {
                 }
             }))
             .on_action(
-                cx.listener(|this, _: &ToggleSteerFirstQueuedMessage, _, cx| {
-                    if this.as_native_thread(cx).is_none() {
-                        return;
-                    }
+                cx.listener(|this, _: &ToggleSteerFirstQueuedMessage, window, cx| {
                     if let Some(id) = this.message_queue.first_id() {
-                        this.toggle_queue_entry_steer(id, cx);
+                        this.steer_with_queue_entry(id, window, cx);
                     }
                 }),
             )
+            .on_action(cx.listener(|this, _: &QueueMessage, window, cx| {
+                if this.thread.read(cx).status() == ThreadStatus::Generating
+                    && !this.message_editor.read(cx).is_empty(cx)
+                {
+                    cx.emit(AcpThreadViewEvent::Interacted);
+                    this.queue_message(this.message_editor.clone(), window, cx);
+                } else {
+                    this.send(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ClearMessageQueue, _, cx| {
                 this.clear_queue(cx);
             }))
@@ -15589,6 +15734,14 @@ fn leading_native_command(
                 == Some(acp_thread::CommandCategory::Native)
     });
     is_native.then(|| name.to_string())
+}
+
+/// Whether the message runs a slash command, which needs a turn of its own. A path such as
+/// `/etc/hosts` is not a command, and neither is text with a space before the `/`.
+fn starts_with_command(text: &str) -> bool {
+    text.strip_prefix('/')
+        .and_then(|rest| rest.split(char::is_whitespace).next())
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
 }
 
 /// Removes a leading `/command_name` token from `text`, returning the trimmed

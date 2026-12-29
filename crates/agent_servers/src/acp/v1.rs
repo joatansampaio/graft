@@ -11,12 +11,12 @@ use super::{
 };
 use acp_thread::{
     AgentConnection, AgentSessionInfo, AgentSessionList, AgentSessionListRequest,
-    AgentSessionListResponse, ElicitationStore,
+    AgentSessionListResponse, ElicitationStore, SteerOutcome,
 };
 use action_log::ActionLog;
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::{
-    Agent, Client, HandleDispatchFrom, JsonRpcRequest, Lines,
+    Agent, Client, HandleDispatchFrom, JsonRpcRequest, Lines, UntypedMessage,
     v1::{Builder, ConnectionTo, Responder},
     v2::Builder as V2Builder,
 };
@@ -74,6 +74,48 @@ async fn close_session_and_drain(
     drain_foreground_queue(dispatch_tx).await
 }
 
+/// An extension of ACP v1 by the Claude adapter. Unlike a prompt, it doesn't start a turn.
+const STEERING_METHOD: &str = "_session/steering";
+
+fn advertises_steering(meta: Option<&acp::Meta>) -> bool {
+    meta.and_then(|meta| meta.get("steering"))
+        .and_then(|steering| steering.get("supported"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn steering_request(params: acp::PromptRequest) -> Result<UntypedMessage> {
+    // By default the agent starts a turn itself when none is running. Its result would reach
+    // no prompt response, so ask it to hand the message back instead.
+    let params = params.meta(acp::Meta::from_iter([(
+        "steering".to_string(),
+        serde_json::json!({ "idleBehavior": "promptRequired" }),
+    )]));
+    UntypedMessage::new(STEERING_METHOD, params).map_err(map_acp_error)
+}
+
+fn steer_outcome(response: serde_json::Value) -> Result<SteerOutcome> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    enum Outcome {
+        Injected,
+        StartedNewTurn,
+        PromptRequired,
+    }
+
+    #[derive(Deserialize)]
+    struct SteeringResponse {
+        outcome: Outcome,
+    }
+
+    let response: SteeringResponse =
+        serde_json::from_value(response).context("Could not parse the steering response")?;
+    Ok(match response.outcome {
+        Outcome::Injected | Outcome::StartedNewTurn => SteerOutcome::Injected,
+        Outcome::PromptRequired => SteerOutcome::NoRunningTurn,
+    })
+}
+
 pub struct AcpConnection {
     id: AgentId,
     telemetry_id: SharedString,
@@ -85,6 +127,7 @@ pub struct AcpConnection {
     auth_status: Option<Rc<ConnectionAuthStatus>>,
     agent_server_store: WeakEntity<AgentServerStore>,
     agent_capabilities: acp::AgentCapabilities,
+    supports_steering: bool,
     /// Whether Zed advertised the subagents capability on this connection.
     accepts_subagent_updates: bool,
     request_elicitations: Entity<ElicitationStore>,
@@ -700,6 +743,7 @@ impl AcpConnection {
             cx,
         );
 
+        let supports_steering = advertises_steering(response.meta.as_ref());
         let agent_info = response.agent_info;
         let telemetry_id = agent_info
             .as_ref()
@@ -775,6 +819,7 @@ impl AcpConnection {
             sessions,
             pending_sessions: RefCell::new(HashMap::default()),
             agent_capabilities: response.agent_capabilities,
+            supports_steering,
             accepts_subagent_updates,
             request_elicitations,
             defaults,
@@ -825,6 +870,7 @@ impl AcpConnection {
             auth_status: None,
             agent_server_store,
             agent_capabilities,
+            supports_steering: false,
             accepts_subagent_updates,
             request_elicitations,
             defaults,
@@ -1909,6 +1955,34 @@ impl AgentConnection for AcpConnection {
         })
     }
 
+    fn supports_steering(&self, session_id: &acp_v2::SessionId) -> bool {
+        self.supports_steering
+            && self
+                .sessions
+                .borrow()
+                .get(session_id)
+                .is_some_and(|session| session.subagent_root.is_none())
+    }
+
+    fn steer(&self, params: acp_v2::PromptRequest, cx: &mut App) -> Task<Result<SteerOutcome>> {
+        if !self.supports_steering(&params.session_id) {
+            return Task::ready(Err(anyhow!("This session does not support steering")));
+        }
+        let request = match acp_thread::content::prompt_to_v1(params).and_then(steering_request) {
+            Ok(request) => request,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let connection = self.connection.clone();
+        cx.foreground_executor().spawn(async move {
+            let response = connection
+                .send_request(request)
+                .block_task()
+                .await
+                .map_err(map_acp_error)?;
+            steer_outcome(response)
+        })
+    }
+
     fn cancel(&self, session_id: &acp_v2::SessionId, _cx: &mut App) -> Result<()> {
         {
             let sessions = self.sessions.borrow();
@@ -2283,6 +2357,14 @@ pub mod test_support {
             cx: &App,
         ) -> Option<Rc<dyn AgentSessionRetry>> {
             self.inner.retry(session_id, cx)
+        }
+
+        fn supports_steering(&self, session_id: &acp_v2::SessionId) -> bool {
+            self.inner.supports_steering(session_id)
+        }
+
+        fn steer(&self, params: acp_v2::PromptRequest, cx: &mut App) -> Task<Result<SteerOutcome>> {
+            self.inner.steer(params, cx)
         }
 
         fn cancel(&self, session_id: &acp_v2::SessionId, cx: &mut App) -> Result<()> {
@@ -6333,6 +6415,50 @@ mod tests {
                 )),
             );
         }
+    }
+
+    #[test]
+    fn steering_is_supported_only_when_the_agent_says_so() {
+        let meta = |value| acp::Meta::from_iter([("steering".to_string(), value)]);
+        assert!(advertises_steering(Some(&meta(
+            serde_json::json!({ "supported": true })
+        ))));
+        assert!(!advertises_steering(Some(&meta(
+            serde_json::json!({ "supported": false })
+        ))));
+        assert!(!advertises_steering(Some(&meta(serde_json::json!({})))));
+        assert!(!advertises_steering(Some(&acp::Meta::new())));
+        assert!(!advertises_steering(None));
+    }
+
+    #[test]
+    fn steering_request_matches_the_adapter_contract() {
+        let request = steering_request(acp::PromptRequest::new("session", vec!["use tabs".into()]))
+            .expect("steering request");
+        assert_eq!(request.method, "_session/steering");
+        assert_eq!(
+            request.params,
+            serde_json::json!({
+                "sessionId": "session",
+                "prompt": [{ "type": "text", "text": "use tabs" }],
+                "_meta": { "steering": { "idleBehavior": "promptRequired" } },
+            })
+        );
+    }
+
+    #[test]
+    fn steering_outcomes_are_parsed() {
+        let outcome = |outcome: &str| steer_outcome(serde_json::json!({ "outcome": outcome }));
+        assert_eq!(outcome("injected").unwrap(), SteerOutcome::Injected);
+        assert_eq!(outcome("startedNewTurn").unwrap(), SteerOutcome::Injected);
+        assert_eq!(
+            steer_outcome(
+                serde_json::json!({ "outcome": "promptRequired", "reason": "noRunningTurn" })
+            )
+            .unwrap(),
+            SteerOutcome::NoRunningTurn
+        );
+        assert!(outcome("_future").is_err());
     }
 
     #[test]
