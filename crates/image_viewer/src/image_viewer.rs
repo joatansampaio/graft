@@ -84,10 +84,7 @@ pub fn copy_image(
 }
 
 fn pasteable_image(image: Arc<gpui::Image>) -> Result<Arc<gpui::Image>> {
-    if matches!(
-        image.format,
-        gpui::ImageFormat::Png | gpui::ImageFormat::Svg
-    ) {
+    if [gpui::ImageFormat::PNG, gpui::ImageFormat::SVG].contains(&image.format) {
         return Ok(image);
     }
     let mut png = std::io::Cursor::new(Vec::new());
@@ -96,7 +93,7 @@ fn pasteable_image(image: Arc<gpui::Image>) -> Result<Arc<gpui::Image>> {
         .write_to(&mut png, image::ImageFormat::Png)
         .context("converting the image to PNG")?;
     Ok(Arc::new(gpui::Image::from_bytes(
-        gpui::ImageFormat::Png,
+        gpui::ImageFormat::PNG,
         png.into_inner(),
     )))
 }
@@ -1220,7 +1217,7 @@ mod tests {
 
     fn test_image(red: u8) -> Arc<gpui::Image> {
         let bytes = format!("P3\n1 1\n255\n{red} 0 0\n").into_bytes();
-        Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Pnm, bytes))
+        Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::PNM, bytes))
     }
 
     async fn open_test_image(cx: &mut TestAppContext) -> (Entity<Project>, Entity<ImageItem>) {
@@ -1260,7 +1257,7 @@ mod tests {
     #[test]
     fn copied_images_are_png() {
         let image = pasteable_image(test_image(255)).expect("a PNM image converts");
-        assert_eq!(image.format, gpui::ImageFormat::Png);
+        assert_eq!(image.format, gpui::ImageFormat::PNG);
         let pixels = image::load_from_memory(&image.bytes)
             .expect("the copy decodes")
             .to_rgb8();
@@ -1276,7 +1273,7 @@ mod tests {
         let item = cx.read_from_clipboard().expect("the clipboard has an item");
         assert!(matches!(
             item.entries(),
-            [gpui::ClipboardEntry::Image(image)] if image.format == gpui::ImageFormat::Png
+            [gpui::ClipboardEntry::Image(image)] if image.format == gpui::ImageFormat::PNG
         ));
     }
 

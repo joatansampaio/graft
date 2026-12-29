@@ -1,6 +1,9 @@
 //! Table Cell Rendering
 
-use gpui::{AnyElement, ClipboardItem, ElementId, MouseButton, StatefulInteractiveElement};
+use gpui::{
+    AnyElement, ClipboardItem, ElementId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    StatefulInteractiveElement,
+};
 use ui::{Color, Divider, Label, LabelSize, SharedString, Tooltip, div, prelude::*};
 
 use crate::{
@@ -54,7 +57,26 @@ impl TableView {
             column: *data_cell_id.col,
             value: cell_content.clone(),
         };
+        let view = cx.entity();
         create_table_cell(display_cell_id, cell_content, vertical_alignment, cx)
+            .on_mouse_down(MouseButton::Left, {
+                let view = view.clone();
+                move |event: &MouseDownEvent, window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.handle_cell_mouse_down(data_cell_id, event, window, cx);
+                    });
+                }
+            })
+            .on_mouse_move({
+                let view = view;
+                move |event: &MouseMoveEvent, _window, cx| {
+                    if event.dragging() {
+                        view.update(cx, |this, cx| {
+                            this.handle_cell_mouse_move(data_cell_id, cx);
+                        });
+                    }
+                }
+            })
             .when_some(click_handler, |cell, handler| {
                 cell.cursor_pointer()
                     .text_color(cx.theme().colors().text_accent)

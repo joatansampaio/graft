@@ -177,7 +177,6 @@ pub enum IconName {
     Highlighter,
     HistoryRerun,
     Image,
-    Inception,
     Info,
     Json,
     Keyboard,

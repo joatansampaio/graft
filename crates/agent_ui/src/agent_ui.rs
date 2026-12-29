@@ -738,12 +738,20 @@ pub enum AgentInitialContent {
         blocks: Vec<acp_v2::ContentBlock>,
         auto_submit: bool,
     },
-    FromExternalSource(ExternalSourcePrompt),
+    FromExternalSource {
+        blocks: Vec<acp_v2::ContentBlock>,
+        needs_review: bool,
+    },
 }
 
 impl From<ExternalSourcePrompt> for AgentInitialContent {
     fn from(prompt: ExternalSourcePrompt) -> Self {
-        Self::FromExternalSource(prompt)
+        Self::FromExternalSource {
+            blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                prompt.into_string(),
+            ))],
+            needs_review: true,
+        }
     }
 }
 
@@ -1047,7 +1055,7 @@ fn update_command_palette_filter(cx: &mut App) {
             }
 
             match edit_prediction_provider {
-                EditPredictionProvider::None => {
+                EditPredictionProvider::None | EditPredictionProvider::RetiredMercury => {
                     filter.hide_namespace("edit_prediction");
                     filter.hide_namespace("copilot");
                     filter.hide_action_types(&edit_prediction_actions);
@@ -1060,8 +1068,7 @@ fn update_command_palette_filter(cx: &mut App) {
                 EditPredictionProvider::Zed
                 | EditPredictionProvider::Codestral
                 | EditPredictionProvider::Ollama
-                | EditPredictionProvider::OpenAiCompatibleApi
-                | EditPredictionProvider::Mercury => {
+                | EditPredictionProvider::OpenAiCompatibleApi => {
                     filter.show_namespace("edit_prediction");
                     filter.hide_namespace("copilot");
                     filter.show_action_types(edit_prediction_actions.iter());

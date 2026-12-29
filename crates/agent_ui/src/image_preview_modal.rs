@@ -77,7 +77,7 @@ impl PreviewImage {
                     Ok(format) => gpui::ImageFormat::from_mime_type(format.to_mime_type())
                         .context("this image format can't be copied")?,
                     Err(_) if path.extension().is_some_and(|extension| extension == "svg") => {
-                        gpui::ImageFormat::Svg
+                        gpui::ImageFormat::SVG
                     }
                     Err(error) => return Err(error.into()),
                 };

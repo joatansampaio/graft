@@ -529,7 +529,7 @@ pub(crate) fn draw_on_image(
         .write_to(&mut png, image::ImageFormat::Png)
         .context("converting the image to PNG")?;
     Ok(Arc::new(gpui::Image::from_bytes(
-        gpui::ImageFormat::Png,
+        gpui::ImageFormat::PNG,
         png.into_inner(),
     )))
 }
@@ -543,11 +543,11 @@ mod tests {
         image::RgbaImage::from_pixel(width, height, image::Rgba([255; 4]))
             .write_to(&mut png, image::ImageFormat::Png)
             .expect("a PNG in memory");
-        gpui::Image::from_bytes(gpui::ImageFormat::Png, png.into_inner())
+        gpui::Image::from_bytes(gpui::ImageFormat::PNG, png.into_inner())
     }
 
-    #[test]
-    fn draws_every_shape_on_the_copy() {
+    #[gpui::test]
+    fn draws_every_shape_on_the_copy(cx: &mut gpui::TestAppContext) {
         let shape = |shape, start: (f32, f32), end: (f32, f32)| Annotation::Shape {
             shape,
             start: point(start.0, start.1),
@@ -576,7 +576,7 @@ mod tests {
             &white_png(300, 250),
             &annotations,
             size(300, 250),
-            &SvgRenderer::new(Arc::new(())),
+            &SvgRenderer::new(Arc::new(()), cx.text_system().clone()),
         )
         .expect("the annotations draw");
         let copy = image::load_from_memory(copy.bytes())
