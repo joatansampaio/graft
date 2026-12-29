@@ -8,9 +8,10 @@ pub mod protocol;
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    App, Bounds, Context, Corners, CursorStyle, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
-    KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, RenderImage,
-    ScrollEvent, SharedString, Subscription, Task, Window, canvas, prelude::*, px, size,
+    App, Bounds, Context, Corners, CursorStyle, EventEmitter, FocusHandle, Focusable, Hsla,
+    KeyDownEvent, KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
+    RenderImage, ScrollEvent, SharedString, Subscription, Task, Window, canvas, prelude::*, px,
+    size,
 };
 use protocol::{Command, Event};
 use smol::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -64,6 +65,22 @@ pub fn is_available() -> bool {
     host_executable().is_some()
 }
 
+/// Opens a page that an agent made in a tab, still shut off from the network and other files.
+pub fn open_isolated(
+    url: Url,
+    background: Hsla,
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let embedding = Embedding {
+        background,
+        inline: false,
+    };
+    let view = cx.new(|cx| BrowserView::isolated(url, embedding, window, cx));
+    workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
+}
+
 pub fn open_url(
     url: Url,
     workspace: &mut Workspace,
@@ -82,6 +99,11 @@ enum Status {
 
 pub enum BrowserViewEvent {
     TitleChanged,
+    /// The height of an embedded page's content.
+    ContentHeight(Pixels),
+    /// The page shows its first picture, or never will.
+    Ready,
+    Exited,
 }
 
 /// The file the host writes frame pixels to, in the runtime directory, which is
@@ -134,8 +156,20 @@ fn read_frame(file: &std::fs::File, width: u32, height: u32) -> Result<Arc<Rende
     Ok(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 
+/// How a page that an agent made shows inside other content.
+#[derive(Clone, Copy)]
+pub struct Embedding {
+    /// Fills the page until it paints.
+    pub background: Hsla,
+    /// Without a toolbar, and with the wheel left to the surrounding content until the user clicks
+    /// the page.
+    pub inline: bool,
+}
+
 pub struct BrowserView {
     url: Url,
+    /// Only a page that an agent made has this. It can't reach the network or other files.
+    embedding: Option<Embedding>,
     address: SharedString,
     title: Option<SharedString>,
     focus_handle: FocusHandle,
@@ -156,6 +190,52 @@ pub struct BrowserView {
 
 impl BrowserView {
     pub fn new(url: Url, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_embedding(url, None, window, cx)
+    }
+
+    /// Shows a page that an agent made, shut off from the network and from other files.
+    pub fn isolated(
+        url: Url,
+        embedding: Embedding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_embedding(url, Some(embedding), window, cx)
+    }
+
+    /// The last picture of the page.
+    pub fn frame(&self) -> Option<&Arc<RenderImage>> {
+        self.frame.as_ref()
+    }
+
+    /// Hands over the last picture of the page, which the caller must drop from the window.
+    pub fn take_frame(&mut self) -> Option<Arc<RenderImage>> {
+        self.frame.take()
+    }
+
+    pub fn error(&self) -> Option<SharedString> {
+        match &self.status {
+            Status::Running => None,
+            Status::Failed(error) => Some(error.clone()),
+            Status::Exited => Some("The page's browser process exited.".into()),
+        }
+    }
+
+    /// Stops painting while nobody can see the page.
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.send(Command::Hidden(hidden));
+    }
+
+    fn is_inline(&self) -> bool {
+        self.embedding.is_some_and(|embedding| embedding.inline)
+    }
+
+    fn with_embedding(
+        url: Url,
+        embedding: Option<Embedding>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         let _subscriptions = vec![
             cx.on_focus(&focus_handle, window, |this, _, _| {
@@ -165,9 +245,16 @@ impl BrowserView {
                 this.send(Command::Focus(false));
             }),
         ];
+        cx.on_release_in(window, |this, window, _| {
+            if let Some(frame) = this.frame.take() {
+                window.drop_image(frame).log_err();
+            }
+        })
+        .detach();
         let mut this = Self {
             address: url.to_string().into(),
             url,
+            embedding,
             title: None,
             focus_handle,
             status: Status::Running,
@@ -217,6 +304,20 @@ impl BrowserView {
         let mut host = command
             .arg(format!("--graft-url={}", self.url))
             .arg(format!("--graft-frame-file={}", frame_file.path.display()))
+            .args(self.embedding.into_iter().flat_map(|embedding| {
+                let color = gpui::Rgba::from(embedding.background);
+                let byte = |channel: f32| (channel.clamp(0., 1.) * 255.).round() as u8;
+                [
+                    protocol::ISOLATED_ARGUMENT.to_string(),
+                    format!(
+                        "{}ff{:02x}{:02x}{:02x}",
+                        protocol::BACKGROUND_ARGUMENT,
+                        byte(color.r),
+                        byte(color.g),
+                        byte(color.b)
+                    ),
+                ]
+            }))
             .stdin(smol::process::Stdio::piped())
             .stdout(smol::process::Stdio::piped())
             .stderr(smol::process::Stdio::inherit())
@@ -280,6 +381,7 @@ impl BrowserView {
             this.update(cx, |this, cx| {
                 this.status = Status::Exited;
                 this.commands = None;
+                cx.emit(BrowserViewEvent::Exited);
                 cx.notify();
             })
             .ok();
@@ -303,6 +405,8 @@ impl BrowserView {
             // Every frame is a new image, so release the previous one from the
             // sprite atlas instead of letting frames pile up there.
             window.drop_image(previous).log_err();
+        } else {
+            cx.emit(BrowserViewEvent::Ready);
         }
         cx.notify();
     }
@@ -310,6 +414,9 @@ impl BrowserView {
     fn handle_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Frame { .. } => {}
+            Event::ContentHeight(height) => {
+                cx.emit(BrowserViewEvent::ContentHeight(px(height as f32)));
+            }
             Event::Title(title) => {
                 self.title = (!title.is_empty()).then(|| title.into());
                 cx.emit(BrowserViewEvent::TitleChanged);
@@ -395,8 +502,13 @@ impl BrowserView {
         });
     }
 
-    fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
+        if self.is_inline() && keystroke.key == "escape" {
+            window.blur(cx);
+            cx.stop_propagation();
+            return;
+        }
         let modifiers = cef_modifiers(&keystroke.modifiers, None);
         if let Some(key_code) = windows_key_code(&keystroke.key) {
             self.send(Command::Key {
@@ -496,7 +608,9 @@ impl BrowserView {
             .w_full()
             .min_h_0()
             .overflow_hidden()
-            .bg(gpui::white())
+            .bg(self
+                .embedding
+                .map_or(gpui::white(), |embedding| embedding.background))
             .cursor(self.cursor)
             .on_mouse_down(
                 MouseButton::Left,
@@ -558,7 +672,10 @@ impl BrowserView {
                     this.send(Command::MouseLeave { x, y, modifiers: 0 });
                 }
             }))
-            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                if this.is_inline() && !this.focus_handle.is_focused(window) {
+                    return;
+                }
                 let delta = event.delta.pixel_delta(px(40.));
                 let (x, y) = this.local_position(event.position);
                 this.send(Command::Wheel {
@@ -696,6 +813,9 @@ impl Item for BrowserView {
     fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
         match event {
             BrowserViewEvent::TitleChanged => f(ItemEvent::UpdateTab),
+            BrowserViewEvent::ContentHeight(_)
+            | BrowserViewEvent::Ready
+            | BrowserViewEvent::Exited => {}
         }
     }
 
@@ -731,9 +851,11 @@ impl Render for BrowserView {
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(cx.theme().colors().editor_background)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.key_down(event, cx)))
+            .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| this.key_up(event)))
-            .child(self.render_toolbar(cx))
+            .when(!self.is_inline(), |this| {
+                this.child(self.render_toolbar(cx))
+            })
             .child(self.render_content(cx))
     }
 }

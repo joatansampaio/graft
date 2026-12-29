@@ -6,6 +6,13 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Host argument that shuts the page off from the network and from every file but its own.
+pub const ISOLATED_ARGUMENT: &str = "--graft-isolated";
+/// Host argument with the color behind the page, as eight hex digits (ARGB).
+pub const BACKGROUND_ARGUMENT: &str = "--graft-background=";
+/// A page logs this and a number of CSS pixels to the console to tell how tall its content is.
+pub const CONTENT_HEIGHT_MESSAGE: &str = "graft-content-height:";
+
 pub const MODIFIER_SHIFT: u32 = 1 << 1;
 pub const MODIFIER_CONTROL: u32 = 1 << 2;
 pub const MODIFIER_ALT: u32 = 1 << 3;
@@ -70,6 +77,8 @@ pub enum Command {
     /// Graft finished reading the last frame, so the host may overwrite the
     /// frame file.
     FrameConsumed,
+    /// Nobody can see the page, so it needs no painting.
+    Hidden(bool),
     Navigate(String),
     Reload,
     GoBack,
@@ -103,4 +112,6 @@ pub enum Event {
         can_go_forward: bool,
     },
     Cursor(Cursor),
+    /// The height of an embedded page's content, in CSS pixels.
+    ContentHeight(u32),
 }

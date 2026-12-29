@@ -94,6 +94,17 @@ impl HostState {
 
 type SharedState = Rc<RefCell<HostState>>;
 
+/// Whether this host shows a page that an agent made for the conversation. Such a page must not
+/// reach anything outside itself.
+fn is_isolated() -> bool {
+    std::env::args().any(|argument| argument == protocol::ISOLATED_ARGUMENT)
+}
+
+/// What an isolated page may load: itself and data it carries.
+fn may_load(page_url: &str, url: &str) -> bool {
+    url == page_url || url.starts_with("data:") || url.starts_with("blob:")
+}
+
 wrap_app! {
     struct HostApp;
 
@@ -111,6 +122,22 @@ wrap_app! {
             command_line.append_switch(Some(&"hide-crash-restore-bubble".into()));
             command_line.append_switch(Some(&"use-mock-keychain".into()));
             command_line.append_switch(Some(&"password-store=basic".into()));
+            if is_isolated() {
+                // The request handler sees page loads, but not what WebSockets, WebRTC and DNS
+                // prefetching do. A proxy that isn't there and no name resolution stop those.
+                for (switch, value) in [
+                    ("proxy-server", "http://127.0.0.1:9"),
+                    ("proxy-bypass-list", "<-loopback>"),
+                    ("host-resolver-rules", "MAP * ~NOTFOUND"),
+                    ("force-webrtc-ip-handling-policy", "disable_non_proxied_udp"),
+                ] {
+                    command_line.append_switch_with_value(
+                        Some(&switch.into()),
+                        Some(&value.into()),
+                    );
+                }
+                command_line.append_switch(Some(&"disable-background-networking".into()));
+            }
         }
     }
 }
@@ -180,6 +207,29 @@ wrap_display_handler! {
             }
         }
 
+        fn on_console_message(
+            &self,
+            _browser: Option<&mut Browser>,
+            _level: LogSeverity,
+            message: Option<&CefString>,
+            _source: Option<&CefString>,
+            _line: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            let height = message
+                .map(|message| message.to_string())
+                .and_then(|message| {
+                    message
+                        .strip_prefix(protocol::CONTENT_HEIGHT_MESSAGE)?
+                        .parse()
+                        .ok()
+                });
+            let Some(height) = height else {
+                return 0;
+            };
+            self.state.borrow_mut().send(&Event::ContentHeight(height));
+            1
+        }
+
         fn on_cursor_change(
             &self,
             _browser: Option<&mut Browser>,
@@ -240,14 +290,108 @@ wrap_load_handler! {
     }
 }
 
+wrap_resource_request_handler! {
+    struct IsolatedResourceHandler {
+        page_url: String,
+    }
+
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            let url = request.map(|request| CefString::from(&request.url()).to_string());
+            if url.is_some_and(|url| may_load(&self.page_url, &url)) {
+                sys::cef_return_value_t::RV_CONTINUE.into()
+            } else {
+                sys::cef_return_value_t::RV_CANCEL.into()
+            }
+        }
+    }
+}
+
+wrap_request_handler! {
+    struct IsolatedRequestHandler {
+        page_url: String,
+    }
+
+    impl RequestHandler {
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _user_gesture: ::std::os::raw::c_int,
+            _is_redirect: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            let url = request.map(|request| CefString::from(&request.url()).to_string());
+            let is_the_page = url.is_some_and(|url| {
+                url.split('#').next() == self.page_url.split('#').next()
+            });
+            (!is_the_page) as i32
+        }
+
+        fn resource_request_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+            _is_navigation: ::std::os::raw::c_int,
+            _is_download: ::std::os::raw::c_int,
+            _request_initiator: Option<&CefString>,
+            _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
+        ) -> Option<ResourceRequestHandler> {
+            Some(IsolatedResourceHandler::new(self.page_url.clone()))
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct IsolatedLifeSpanHandler;
+
+    impl LifeSpanHandler {
+        fn on_before_popup(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: ::std::os::raw::c_int,
+            _target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            _target_disposition: WindowOpenDisposition,
+            _user_gesture: ::std::os::raw::c_int,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            1
+        }
+    }
+}
+
 wrap_client! {
     struct HostClient {
         render_handler: RenderHandler,
         display_handler: DisplayHandler,
         load_handler: LoadHandler,
+        request_handler: Option<RequestHandler>,
+        life_span_handler: Option<LifeSpanHandler>,
     }
 
     impl Client {
+        fn request_handler(&self) -> Option<RequestHandler> {
+            self.request_handler.clone()
+        }
+
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            self.life_span_handler.clone()
+        }
+
         fn render_handler(&self) -> Option<RenderHandler> {
             Some(self.render_handler.clone())
         }
@@ -265,21 +409,26 @@ wrap_client! {
 struct Options {
     url: String,
     frame_file: String,
+    background: Option<u32>,
 }
 
 fn parse_options() -> Result<Options> {
     let mut url = None;
     let mut frame_file = None;
+    let mut background = None;
     for argument in std::env::args().skip(1) {
         if let Some(value) = argument.strip_prefix("--graft-url=") {
             url = Some(value.to_string());
         } else if let Some(value) = argument.strip_prefix("--graft-frame-file=") {
             frame_file = Some(value.to_string());
+        } else if let Some(value) = argument.strip_prefix(protocol::BACKGROUND_ARGUMENT) {
+            background = Some(u32::from_str_radix(value, 16).context("bad background color")?);
         }
     }
     Ok(Options {
         url: url.context("missing --graft-url")?,
         frame_file: frame_file.context("missing --graft-frame-file")?,
+        background,
     })
 }
 
@@ -391,6 +540,7 @@ fn handle_command(command: Command, browser: &mut Browser, state: &SharedState) 
         }
         Command::Focus(focused) => host.set_focus(focused as i32),
         Command::FrameConsumed => state.borrow_mut().frame_consumed(),
+        Command::Hidden(hidden) => host.was_hidden(hidden as i32),
         Command::Navigate(url) => {
             if let Some(frame) = browser.main_frame() {
                 frame.load_url(Some(&url.as_str().into()));
@@ -451,8 +601,13 @@ fn run_browser(
     profile_directory: &std::path::Path,
 ) -> Result<()> {
     let cef_dir = env!("GRAFT_CEF_DIR");
+    let is_isolated = is_isolated();
+    // Linux can sandbox the page with user namespaces alone. Chromium refuses to start where the
+    // system doesn't allow those, and then Graft offers to open the page in a browser instead. The
+    // other platforms need a sandbox helper that Graft doesn't ship.
+    let uses_sandbox = is_isolated && cfg!(target_os = "linux");
     let settings = Settings {
-        no_sandbox: 1,
+        no_sandbox: !uses_sandbox as i32,
         windowless_rendering_enabled: 1,
         external_message_pump: 1,
         browser_subprocess_path: executable.to_string_lossy().as_ref().into(),
@@ -526,13 +681,17 @@ fn run_browser(
         ..Default::default()
     };
     let browser_settings = BrowserSettings {
-        windowless_frame_rate: 60,
+        // In a conversation, every frame redraws the whole window.
+        windowless_frame_rate: if is_isolated { 30 } else { 60 },
+        background_color: options.background.unwrap_or_default(),
         ..Default::default()
     };
     let mut client = HostClient::new(
         HostRenderHandler::new(state.clone()),
         HostDisplayHandler::new(state.clone()),
         HostLoadHandler::new(state.clone()),
+        is_isolated.then(|| IsolatedRequestHandler::new(options.url.clone())),
+        is_isolated.then(IsolatedLifeSpanHandler::new),
     );
     let mut browser = browser_host_create_browser_sync(
         Some(&window_info),
