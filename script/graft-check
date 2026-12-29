@@ -146,7 +146,7 @@ has "Live pages are shut off from the network" crates/browser_host/src/graft_bro
 has "Enter steers agents that support it" crates/agent_ui/src/conversation_view/thread_view.rs 'fn steer_with_editor'
 has "ACP v1 sends steered messages" crates/agent_servers/src/acp/v1.rs '"_session/steering"'
 default "Project diff single file mode setting" git_panel project_diff_single_file false
-has "Project diff toolbar has the single file toggle" crates/git_ui/src/project_diff.rs 'set_extra_diff_style_control\('
+has "Diff view toolbars have the single file toggle" crates/git_ui/src/diff_multibuffer.rs 'set_extra_diff_style_control\('
 has "Diff style controls render the extra toggle" crates/editor/src/split.rs '\.children\(extra_control\)'
 has "Project diff can show a single file" crates/git_ui/src/diff_multibuffer.rs 'fn set_file_filter'
 has "Docs describe the single file diff" docs/src/git.md '^### Single File Mode$'
