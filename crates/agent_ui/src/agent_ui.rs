@@ -1176,14 +1176,17 @@ mod tests {
             ]
         );
 
-        let text = "I made the diagram: **/home/me/login-flow.html**. \
-            Also *~/pages/a.html*, and file:///home/me/b%20c.html in a command.";
+        let text = format!(
+            "I made the diagram: **/home/me/login-flow.html**. \
+            Also *~/pages/a.html*, and {} in a command.",
+            util::uri!("file:///home/me/b%20c.html")
+        );
         assert_eq!(
-            html_paths_in_text(text),
+            html_paths_in_text(&text),
             vec![
                 PathBuf::from("/home/me/login-flow.html"),
                 util::paths::home_dir().join("pages/a.html"),
-                PathBuf::from("/home/me/b c.html"),
+                PathBuf::from(util::path!("/home/me/b c.html")),
             ]
         );
     }
