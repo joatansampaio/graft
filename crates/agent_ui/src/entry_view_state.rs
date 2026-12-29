@@ -28,6 +28,7 @@ use ui::{Context, TextSize};
 use workspace::Workspace;
 
 use crate::message_editor::{MessageEditor, MessageEditorEvent, SharedSessionCapabilities};
+use crate::visualization::VisualizationView;
 
 /// Top padding, in rems, inside agent terminals. The tool card adds it to the
 /// scrollable terminal's height so the number of visible rows doesn't change.
@@ -76,6 +77,7 @@ pub struct EntryViewState {
     expanded_session_message_cards: HashSet<acp_v2::MessageId>,
     /// Groups of tool calls the user opened, keyed by the group's first tool call.
     expanded_tool_call_groups: HashSet<acp_v2::ToolCallId>,
+    visualizations: HashMap<acp_v2::ToolCallId, Entity<VisualizationView>>,
 }
 
 impl EntryViewState {
@@ -101,7 +103,15 @@ impl EntryViewState {
             collapsed_image_tool_calls: HashSet::default(),
             expanded_session_message_cards: HashSet::default(),
             expanded_tool_call_groups: HashSet::default(),
+            visualizations: HashMap::default(),
         }
+    }
+
+    pub(crate) fn visualization(
+        &self,
+        tool_call_id: &acp_v2::ToolCallId,
+    ) -> Option<&Entity<VisualizationView>> {
+        self.visualizations.get(tool_call_id)
     }
 
     pub(crate) fn is_tool_call_group_expanded(&self, first_tool_call: &acp_v2::ToolCallId) -> bool {
@@ -421,6 +431,21 @@ impl EntryViewState {
             }
             AgentThreadEntry::ToolCall(tool_call) => {
                 let id = tool_call.id.clone();
+                if !self.visualizations.contains_key(&id)
+                    && crate::visualization::is_visualization(tool_call)
+                    && let Some(input) = agent_mods::visualization_from_tool_call(
+                        tool_call.tool_name.as_deref(),
+                        tool_call.raw_input.as_ref(),
+                    )
+                {
+                    let workspace = self.workspace.clone();
+                    let view = cx.new(|cx| VisualizationView::new(input, workspace, window, cx));
+                    self.visualizations.insert(id.clone(), view);
+                }
+                let tool_call = match thread.read(cx).entries().get(index) {
+                    Some(AgentThreadEntry::ToolCall(tool_call)) => tool_call,
+                    _ => return,
+                };
                 let materialize_content =
                     materialize_tool_calls || self.is_tool_call_content_visible(tool_call);
                 let terminals = tool_call.terminals().cloned().collect::<Vec<_>>();
@@ -1286,6 +1311,7 @@ fn joins_tool_call_group(entry: &AgentThreadEntry) -> bool {
                 && tool_call.authorization_id().is_none()
                 && !tool_call_has_image(tool_call)
                 && crate::projectless::suggested_project(tool_call).is_none()
+                && !crate::visualization::is_visualization(tool_call)
         }
         AgentThreadEntry::AssistantMessage(message) => {
             !message.indented

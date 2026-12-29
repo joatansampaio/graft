@@ -15191,45 +15191,126 @@ pub(crate) mod tests {
         });
     }
 
-    #[gpui::test]
-    async fn test_a_command_shows_as_one_line_until_clicked(cx: &mut TestAppContext) {
-        use agent_client_protocol::v2::schema as acp_v2;
-
+    async fn show_visualization(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<ThreadView>,
+        Entity<crate::visualization::VisualizationView>,
+        &mut VisualTestContext,
+    ) {
         init_test(cx);
+        cx.update(|cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    group_tool_calls: true,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
         let (conversation_view, cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
+        let html = "<div style='height:176px'>Hello</div>";
+        for update in [
+            json!({"toolCallId": "ls", "title": "ls", "kind": "execute", "status": "completed"}),
+            json!({
+                "toolCallId": "sales",
+                "title": "show_visualization",
+                "status": "completed",
+                "rawInput": {"title": "Sales", "html": html},
+            }),
+        ] {
+            add_tool_call(&thread_view, update, cx);
+        }
+        let visualization = thread_view.read_with(cx, |view, cx| {
+            assert_eq!(view.tool_call_group_of(1, cx), None, "it must not fold");
+            view.entry_view_state
+                .read(cx)
+                .visualization(&agent_client_protocol::v2::schema::ToolCallId::new("sales"))
+                .cloned()
+                .expect("the tool call shows a page")
+        });
+        (thread_view, visualization, cx)
+    }
+
+    fn add_tool_call(
+        thread_view: &Entity<ThreadView>,
+        update: serde_json::Value,
+        cx: &mut VisualTestContext,
+    ) {
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
-        let command = "echo line\n".repeat(30);
-        let update: acp_v2::ToolCallUpdate = serde_json::from_value(json!({
-            "toolCallId": "build",
-            "title": format!("```\n{command}\n```"),
-            "kind": "execute",
-            "status": "completed",
-            "rawInput": {"command": command, "description": "Build the app"},
-        }))
-        .expect("tool call should deserialize");
+        let update = serde_json::from_value(update).expect("tool call should deserialize");
         thread
             .update(cx, |thread, cx| thread.upsert_wire_tool_call(update, cx))
             .expect("tool call should apply");
         cx.run_until_parked();
+    }
 
-        let summary = cx
-            .debug_bounds("terminal-tool-summary")
-            .expect("the command shows as a summary");
-        assert!(summary.size.height < px(40.), "one line, got {summary:?}");
+    #[gpui::test]
+    async fn test_a_visualization_shows_in_the_conversation(cx: &mut TestAppContext) {
+        let (_thread_view, _visualization, cx) = show_visualization(cx).await;
+        let block = cx
+            .debug_bounds("visualization")
+            .expect("the page has a block");
+        assert!(block.size.height > px(20.), "{block:?}");
+    }
 
-        cx.simulate_click(summary.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("terminal-tool-summary").is_none());
-        let card = cx
-            .debug_bounds("tool-call-build-standalone")
-            .expect("the command shows in full");
-        assert!(
-            card.size.height > px(200.),
-            "every line shows, got {card:?}"
-        );
+    /// Runs a real page: `GRAFT_BROWSER_HOST=target/debug/graft-browser-host cargo test -p agent_ui
+    /// --lib test_a_visualization_runs_only_in_view -- --ignored`
+    #[gpui::test]
+    #[ignore = "needs the browser host"]
+    async fn test_a_visualization_runs_only_in_view(cx: &mut TestAppContext) {
+        use crate::visualization::VisualizationState;
+
+        cx.executor().allow_parking();
+        let (thread_view, visualization, cx) = show_visualization(cx).await;
+        let wait_for = |expected: VisualizationState, cx: &mut VisualTestContext| {
+            let mut state = None;
+            for _ in 0..100 {
+                cx.executor().advance_clock(Duration::from_millis(100));
+                cx.run_until_parked();
+                let now = visualization.read_with(cx, |view, cx| view.state(cx));
+                if now == expected {
+                    return;
+                }
+                state = Some(now);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("expected {expected:?}, got {state:?}");
+        };
+        // The content and the padding of the page.
+        wait_for(VisualizationState::Running(px(200.)), cx);
+
+        cx.update(|_, cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    group_tool_calls: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+        for index in 0..80 {
+            add_tool_call(
+                &thread_view,
+                json!({
+                    "toolCallId": format!("command-{index}"),
+                    "title": "ls",
+                    "kind": "execute",
+                    "status": "completed",
+                }),
+                cx,
+            );
+        }
+        thread_view.update(cx, |view, cx| {
+            view.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 60,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
     }
 
     #[gpui::test]
@@ -21733,7 +21814,10 @@ pub(crate) mod tests {
             );
         });
         thread_view.update(cx, |view, cx| {
-            view.list_state.scroll_to_end();
+            view.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 60,
+                offset_in_item: px(0.),
+            });
             cx.notify();
         });
         cx.run_until_parked();

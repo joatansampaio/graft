@@ -10371,6 +10371,13 @@ impl ThreadView {
                         tool_call,
                         cx,
                     ))
+                } else if let Some(visualization) = self
+                    .entry_view_state
+                    .read(cx)
+                    .visualization(&tool_call.id)
+                    .cloned()
+                {
+                    this.child(visualization)
                 } else if let Some(suggestion) = crate::projectless::suggested_project(tool_call) {
                     this.child(self.render_suggested_project(suggestion, cx))
                 } else if has_terminals {

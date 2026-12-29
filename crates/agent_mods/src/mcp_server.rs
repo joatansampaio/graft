@@ -1,8 +1,9 @@
 use crate::{
     GUIDE_TOOL_NAME, INSTRUCTIONS_TOOL_NAME, InstalledMod, LIST_PROJECTS_TOOL_NAME,
     MCP_SERVER_NAME, ModManifest, PROJECTS_FILE_FLAG, SAVE_MOD_TOOL_NAME, SET_SLOT_TOOL_NAME,
-    SUGGEST_PROJECT_TOOL_NAME, SaveModInput, SetSlotInput, SlotName, SuggestProjectInput,
-    UPDATE_CARDS_TOOL_NAME, UpdateCardsInput, load_mods,
+    SHOW_VISUALIZATION_TOOL_NAME, SUGGEST_PROJECT_TOOL_NAME, SaveModInput, SetSlotInput,
+    ShowVisualizationInput, SlotName, SuggestProjectInput, UPDATE_CARDS_TOOL_NAME,
+    UpdateCardsInput, load_mods,
 };
 use anyhow::{Context as _, Result, bail};
 use collections::HashSet;
@@ -129,6 +130,7 @@ impl Server {
             save_mod_tool(),
             guide_tool(),
             instructions_tool(),
+            show_visualization_tool(),
         ];
         if self.projects_file.is_some() {
             tools.push(list_projects_tool());
@@ -307,6 +309,7 @@ impl Server {
             SAVE_MOD_TOOL_NAME => self.save_mod(arguments),
             GUIDE_TOOL_NAME => Ok(MOD_GUIDE.to_string()),
             INSTRUCTIONS_TOOL_NAME => self.mod_instructions(arguments),
+            SHOW_VISUALIZATION_TOOL_NAME => check_visualization(arguments),
             LIST_PROJECTS_TOOL_NAME if let Some(projects_file) = &self.projects_file => {
                 crate::projectless::list_projects(projects_file)
             }
@@ -457,6 +460,24 @@ fn instructions_tool() -> Value {
     );
     tool["annotations"]["readOnlyHint"] = json!(true);
     tool
+}
+
+fn show_visualization_tool() -> Value {
+    let mut tool = tool_definition(
+        SHOW_VISUALIZATION_TOOL_NAME,
+        schemars::schema_for!(ShowVisualizationInput),
+        "",
+    );
+    // It only shows a page that can't reach anything.
+    tool["annotations"]["readOnlyHint"] = json!(true);
+    tool
+}
+
+fn check_visualization(arguments: Value) -> Result<String> {
+    serde_json::from_value::<ShowVisualizationInput>(arguments)
+        .context("reading the visualization")?
+        .check()?;
+    Ok("The user sees the page in the conversation.".into())
 }
 
 #[derive(schemars::JsonSchema)]
@@ -766,7 +787,8 @@ mod tests {
                 UPDATE_CARDS_TOOL_NAME,
                 SAVE_MOD_TOOL_NAME,
                 GUIDE_TOOL_NAME,
-                INSTRUCTIONS_TOOL_NAME
+                INSTRUCTIONS_TOOL_NAME,
+                SHOW_VISUALIZATION_TOOL_NAME
             ]
         );
         for tool in response["result"]["tools"].as_array().into_iter().flatten() {
@@ -779,6 +801,26 @@ mod tests {
             );
         }
         assert!(response["result"]["tools"][0]["inputSchema"].is_object());
+    }
+
+    #[test]
+    fn checks_visualizations() {
+        let server = test_server(&[]);
+        let show = |arguments: Value| {
+            let result = server
+                .call_tool(&json!({"name": SHOW_VISUALIZATION_TOOL_NAME, "arguments": arguments}));
+            let shows = crate::visualization_from_tool_call(None, Some(&arguments)).is_some();
+            assert_eq!(result["isError"], !shows, "{result}");
+            shows
+        };
+        assert!(show(json!({"title": "Sales", "html": "<p>1</p>"})));
+        assert!(show(json!({
+            "title": "Sales", "html": "<p>1</p>", "libraries": ["d3", "chart.js"], "height": 300
+        })));
+        assert!(!show(json!({"title": "Sales", "html": " "})));
+        assert!(!show(
+            json!({"title": "Sales", "html": "<p>1</p>", "libraries": ["jquery"]})
+        ));
     }
 
     #[test]
@@ -805,7 +847,7 @@ mod tests {
 
         server.projects_file = Some(projects_file);
         assert!(server.instructions().contains("suggest_project"));
-        assert_eq!(server.tools().len(), 7);
+        assert_eq!(server.tools().len(), 8);
         let list = server.call_tool(&json!({"name": LIST_PROJECTS_TOOL_NAME}));
         let list = list["content"][0]["text"].as_str().unwrap_or_default();
         assert!(list.contains("shop"), "{list}");

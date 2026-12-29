@@ -4,6 +4,7 @@ mod mcp_server;
 mod project_slots;
 mod projectless;
 mod slot_view;
+mod visualization;
 
 pub use commands::*;
 pub use content::*;
@@ -15,6 +16,7 @@ pub use slot_view::{
     mock_layout, mock_release_checklist, mock_review_board, mock_work_items, pending_questions,
     slot_attention, slot_view_key,
 };
+pub use visualization::*;
 
 use anyhow::{Context as _, Result, ensure};
 use collections::{BTreeMap, HashSet};
