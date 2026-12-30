@@ -164,6 +164,7 @@ has "Mod actions can open a subagent's view" crates/agent_mods/src/content.rs 'p
 has "SQL Server crate is in the workspace" Cargo.toml '"crates/mssql"'
 has "SQL Server connections panel loads with the workspace" crates/zed/src/zed.rs 'mssql::ConnectionsPanel::load'
 has "SQL files can run queries" assets/keymaps/specific-overrides.json '"ctrl-enter": "mssql::RunQuery"'
+has "The new thread menu can continue a Claude Code cloud session" crates/agent_ui/src/agent_panel.rs 'ContextMenuEntry::new\("Continue Cloud Session…"\)'
 
 if [[ -z "$since" ]] && git rev-parse -q --verify HEAD^2 >/dev/null; then
     since=$(git rev-parse HEAD^1)
@@ -190,7 +191,7 @@ if $run_tests; then
         cargo test -p agent_mods --lib &&
         cargo test -p mssql --lib &&
         cargo test -p sidebar --lib test_live_subagents_show_under_their_thread_and_open_on_click &&
-        cargo test -p agent_ui --lib -- test_mod_ test_project_scoped_mod_slots_are_shared_between_conversations test_a_mod_subagent_action_opens_that_subagents_view; then
+        cargo test -p agent_ui --lib -- test_mod_ test_project_scoped_mod_slots_are_shared_between_conversations test_a_mod_subagent_action_opens_that_subagents_view test_continue_cloud_session_runs_teleport_instead_of_init_command; then
         pass "Graft feature tests pass"
     else
         fail "Graft feature tests"

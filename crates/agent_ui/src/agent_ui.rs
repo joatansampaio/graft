@@ -537,6 +537,9 @@ actions!(
         ImportThreadsFromOtherChannels,
         /// Starts a new terminal thread.
         NewTerminalThread,
+        /// Opens a terminal thread that lists your Claude Code cloud sessions, so you can
+        /// pick one and continue it in this project.
+        ContinueCloudSession,
     ]
 );
 
