@@ -55,6 +55,8 @@ Cards are for pieces of work: one per review, per failing test, per migration st
 
 A mod can also paint boxes, stats, list rows and cards with its own colors: backgrounds, gradients, borders, an accent bar on the left edge, shadows and a glow. Stats can be clickable, for example to filter a list to the items they count.
 
+A button or menu entry can ask for text before it runs, such as an optional note. A small box opens where you clicked: press Enter to submit it, Shift+Enter for a new line, or Escape to close it.
+
 When a block is selectable, tick cards to choose which ones the block's buttons apply to. With nothing ticked, they apply to all cards. A button like "Approve selected" sends the agent a prompt listing the chosen cards.
 
 Cards update in place. The agent creates them, then starts a subagent per card and tells each one which card it owns. Each subagent calls `update_mod_cards` as it works, so you watch every card move while the main agent continues.

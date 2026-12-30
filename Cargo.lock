@@ -385,6 +385,7 @@ dependencies = [
  "futures 0.3.34",
  "gpui",
  "log",
+ "menu",
  "paths",
  "schemars 1.0.4",
  "serde",

@@ -424,6 +424,16 @@
     },
   },
   {
+    // The text box a mod's action asks for, which sits inside the thread.
+    "context": "ModAsk > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "menu::Confirm",
+      "shift-enter": "editor::Newline",
+      "escape": "menu::Cancel",
+    },
+  },
+  {
     "context": "Elicitation || (Elicitation > Editor)",
     "use_key_equivalents": true,
     "bindings": {

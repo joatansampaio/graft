@@ -741,6 +741,9 @@ pub struct Action {
     /// More text for the confirmation dialog, such as what will be pushed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_detail: Option<String>,
+    /// Asks the user for text in a small floating box before the action runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<AskData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     #[serde(default)]
@@ -819,6 +822,29 @@ pub struct MenuEntry {
     /// More text for the confirmation dialog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_detail: Option<String>,
+    /// Asks the user for text in a small floating box before the entry runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<AskData>,
+}
+
+/// A floating text box that opens where the user clicked. What they type replaces `{{answer}}`
+/// in the action's `prompt` or `input`; it's empty when they type nothing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AskData {
+    /// Says what to type, such as `Extra context (optional)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    /// Text the box starts with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// The button that runs the action. Defaults to the action's label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit: Option<String>,
+    /// Keeps the button disabled until the user types something.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
 }
 
 /// A file to open in the editor.
@@ -1433,6 +1459,37 @@ impl Validator {
         self.optional_text("confirmation detail", detail, MAX_TEXT_CHARS)
     }
 
+    fn ask(
+        &self,
+        label: &str,
+        ask: Option<&AskData>,
+        confirm: Option<&str>,
+        target: &Target,
+    ) -> Result<()> {
+        let Some(ask) = ask else {
+            return Ok(());
+        };
+        ensure!(
+            confirm.is_none(),
+            "{label:?} has both ask and confirm; give one"
+        );
+        ensure!(
+            [target.prompt, target.input]
+                .into_iter()
+                .flatten()
+                .any(|text| text.contains("{{answer}}")),
+            "{label:?} asks for text, so its prompt or input needs {{{{answer}}}}"
+        );
+        self.optional_text("ask label", ask.label.as_deref(), MAX_LABEL_CHARS)?;
+        self.optional_text(
+            "ask placeholder",
+            ask.placeholder.as_deref(),
+            MAX_LABEL_CHARS,
+        )?;
+        self.optional_text("ask value", ask.value.as_deref(), MAX_PROMPT_CHARS)?;
+        self.optional_text("ask submit", ask.submit.as_deref(), MAX_LABEL_CHARS)
+    }
+
     fn form_id(&mut self, id: &str) -> Result<()> {
         validate_id(id)?;
         ensure!(
@@ -1480,20 +1537,24 @@ impl Validator {
             action.confirm.as_deref(),
             action.confirm_detail.as_deref(),
         )?;
-        validate_target(
-            &format!("action {:?}", action.label),
-            Target {
-                prompt: action.prompt.as_deref(),
-                url: action.url.as_deref(),
-                command: action.command.as_deref(),
-                input: action.input.as_deref(),
-                run: action.run.as_deref(),
-                new_conversation: action.new_conversation,
-                open: action.open.as_ref(),
-                diff: action.diff,
-                subagent: action.subagent.as_deref(),
-            },
-        )
+        let target = Target {
+            prompt: action.prompt.as_deref(),
+            url: action.url.as_deref(),
+            command: action.command.as_deref(),
+            input: action.input.as_deref(),
+            run: action.run.as_deref(),
+            new_conversation: action.new_conversation,
+            open: action.open.as_ref(),
+            diff: action.diff,
+            subagent: action.subagent.as_deref(),
+        };
+        self.ask(
+            &action.label,
+            action.ask.as_ref(),
+            action.confirm.as_deref(),
+            &target,
+        )?;
+        validate_target(&format!("action {:?}", action.label), target)
     }
 
     fn menu_entry(&mut self, entry: &MenuEntry) -> Result<()> {
@@ -1515,20 +1576,24 @@ impl Validator {
                     entry.confirm.as_deref(),
                     entry.confirm_detail.as_deref(),
                 )?;
-                validate_target(
-                    &format!("menu entry {:?}", entry.label),
-                    Target {
-                        prompt: entry.prompt.as_deref(),
-                        url: entry.url.as_deref(),
-                        command: entry.command.as_deref(),
-                        input: entry.input.as_deref(),
-                        run: entry.run.as_deref(),
-                        new_conversation: entry.new_conversation,
-                        open: entry.open.as_ref(),
-                        diff: entry.diff,
-                        subagent: entry.subagent.as_deref(),
-                    },
-                )
+                let target = Target {
+                    prompt: entry.prompt.as_deref(),
+                    url: entry.url.as_deref(),
+                    command: entry.command.as_deref(),
+                    input: entry.input.as_deref(),
+                    run: entry.run.as_deref(),
+                    new_conversation: entry.new_conversation,
+                    open: entry.open.as_ref(),
+                    diff: entry.diff,
+                    subagent: entry.subagent.as_deref(),
+                };
+                self.ask(
+                    &entry.label,
+                    entry.ask.as_ref(),
+                    entry.confirm.as_deref(),
+                    &target,
+                )?;
+                validate_target(&format!("menu entry {:?}", entry.label), target)
             }
         }
     }
@@ -1896,7 +1961,7 @@ fn fit_node(value: &mut serde_json::Value, parent_key: Option<&str>) {
 fn display_text_limit(item_type: Option<&str>, key: &str) -> Option<usize> {
     match key {
         "title" | "subtitle" | "label" | "detail" | "badge" | "tooltip" | "empty_text"
-        | "attention" | "group" | "placeholder" | "confirm" => Some(MAX_LABEL_CHARS),
+        | "attention" | "group" | "placeholder" | "confirm" | "submit" => Some(MAX_LABEL_CHARS),
         "body" | "confirm_detail" => Some(MAX_TEXT_CHARS),
         "text" => Some(if item_type == Some("heading") {
             MAX_LABEL_CHARS
@@ -2147,6 +2212,10 @@ pub fn expand_item_actions(items: &mut [SlotItem], expand: &dyn Fn(&str) -> Stri
 }
 
 /// Fills `{{input.<id>}}` placeholders with what the user typed or picked.
+pub fn expand_answer(text: &str, answer: &str) -> String {
+    fill_placeholders(text, |name| (name == "answer").then(|| answer.to_string()))
+}
+
 pub fn expand_input_placeholders(
     prompt: &str,
     value_for: impl Fn(&str) -> Option<String>,

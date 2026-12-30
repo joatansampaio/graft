@@ -224,6 +224,21 @@ Placeholders that Graft fills in when the user clicks:
   `{{cards}}`; a row's id is its `id`, or its title when it has none
 - anywhere in the slot: `{{input.<id>}}`, what the user typed in that input or picked in that
   select (see "Forms")
+- with an `ask`: `{{answer}}`, what the user typed in its floating box
+
+#### Asking for text first
+
+An action or menu entry with `ask` opens a small floating text box where the user clicked, and runs
+once they submit it. Enter submits, Shift+Enter adds a line and Escape closes it. What they typed
+replaces `{{answer}}` in the `prompt` or `input`, and is empty when they typed nothing, so an
+optional note doesn't cost an extra step; set `required` when the action needs it. Use it for a
+note or a name that goes with one action, and an `input` for text that stays on screen. It can't be
+combined with `confirm`.
+
+```json
+{"label": "Work on this", "command": "work-on", "input": "{{row.id}}|{{answer}}",
+ "ask": {"label": "Extra context (optional)", "placeholder": "Anything to know first?", "submit": "Start"}}
+```
 
 #### Opening code, the diff, and confirming first
 

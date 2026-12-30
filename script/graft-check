@@ -155,6 +155,7 @@ has "Mod answers reach a busy agent through its queue" crates/agent_ui/src/conve
 has "Project-scoped mods share slots across conversations" crates/agent_mods/src/project_slots.rs 'pub struct ProjectModSlots'
 has "Mod prompts can go to a run's conversation" crates/agent_ui/src/conversation_view/mod_slots.rs 'fn route_mod_prompt'
 has "Mod actions can open files and the diff, and confirm first" crates/agent_mods/src/content.rs 'pub confirm: Option<String>'
+has "Mod actions can ask for text in a floating box" crates/agent_mods/src/slot_view.rs 'struct AskPopover'
 has "Mod commands can refresh on their own" crates/agent_mods/src/agent_mods.rs 'pub refresh_seconds'
 has "Mod pills take colors and open menus" crates/agent_mods/src/content.rs 'pub fn parse_color'
 has "The mods side panel can be resized and moved to the left" crates/agent_ui/src/conversation_view/mod_slots.rs 'fn panel_width_for_drag'
@@ -190,7 +191,7 @@ if $run_tests; then
         cargo test -p agent_mods --lib &&
         cargo test -p mssql --lib &&
         cargo test -p sidebar --lib test_live_subagents_show_under_their_thread_and_open_on_click &&
-        cargo test -p agent_ui --lib -- test_mod_ test_project_scoped_mod_slots_are_shared_between_conversations test_a_mod_subagent_action_opens_that_subagents_view; then
+        cargo test -p agent_ui --lib -- test_mod_ test_typing_in_a_mod_panels_text_boxes test_project_scoped_mod_slots_are_shared_between_conversations test_a_mod_subagent_action_opens_that_subagents_view; then
         pass "Graft feature tests pass"
     else
         fail "Graft feature tests"

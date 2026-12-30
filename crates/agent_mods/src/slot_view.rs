@@ -1,9 +1,10 @@
 use crate::{
-    Action, ActionStyle, Card, CardStatus, CardsBlock, ChecklistItem, FieldData, InputData, Layout,
-    ListRow, MenuEntry, MenuEntryKind, OpenFile, PillData, QuestionData, SelectData, SelectStyle,
-    SlotContent, SlotItem, SlotName, Step, StepState, Tab, TextStyle, Tone, cards_progress,
-    expand_card_prompt, expand_cards_prompt, expand_input_placeholders, expand_list_prompt,
-    expand_row_prompt, parse_color, parse_icon, row_key,
+    Action, ActionStyle, AskData, Card, CardStatus, CardsBlock, ChecklistItem, FieldData,
+    InputData, Layout, ListRow, MenuEntry, MenuEntryKind, OpenFile, PillData, QuestionData,
+    SelectData, SelectStyle, SlotContent, SlotItem, SlotName, Step, StepState, Tab, TextStyle,
+    Tone, cards_progress, expand_answer, expand_card_prompt, expand_cards_prompt,
+    expand_input_placeholders, expand_list_prompt, expand_row_prompt, parse_color, parse_icon,
+    row_key,
 };
 use crate::{
     Align, BorderSpec, BoxData, Fill, Justify, Size, Space, StyleData, TRANSPARENT, TextData,
@@ -14,8 +15,9 @@ use component::{Component, ComponentScope, example_group_with_title, single_exam
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClickEvent, Context,
-    DismissEvent, ElementId, Entity, FontWeight, Hsla, SharedString, WeakEntity, Window,
-    ease_in_out, linear_color_stop, linear_gradient, pulsating_between, px, relative, rems,
+    DismissEvent, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
+    Pixels, Point, SharedString, Subscription, WeakEntity, Window, anchored, deferred, ease_in_out,
+    linear_color_stop, linear_gradient, pulsating_between, px, relative, rems,
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
 use ui::{
@@ -190,6 +192,15 @@ type OnEvent = Rc<dyn Fn(ModEvent, &mut Window, &mut App)>;
 #[derive(Default)]
 pub struct ModInputs {
     fields: HashMap<String, InputSlot>,
+    ask: Option<OpenAsk>,
+}
+
+/// The floating text box of the action the user clicked last, drawn by the slot it belongs to.
+struct OpenAsk {
+    slot_key: SharedString,
+    position: Point<Pixels>,
+    popover: Entity<AskPopover>,
+    _subscription: Subscription,
 }
 
 struct InputSlot {
@@ -237,10 +248,47 @@ impl ModInputs {
         field
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn field_for_tests(&self, key: &str) -> Option<&Entity<InputField>> {
+        self.fields.get(key).map(|slot| &slot.field)
+    }
+
     pub fn value(&self, key: &str, cx: &App) -> Option<String> {
         self.fields
             .get(key)
             .map(|slot| slot.field.read(cx).text(cx))
+    }
+
+    fn open_ask(
+        &mut self,
+        slot_key: SharedString,
+        popover: Entity<AskPopover>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let subscription = cx.subscribe_in(
+            &popover,
+            window,
+            |this, popover, _: &DismissEvent, window, cx| {
+                popover.update(cx, |popover, cx| popover.restore_focus(window, cx));
+                this.ask = None;
+                window.refresh();
+            },
+        );
+        self.ask = Some(OpenAsk {
+            slot_key,
+            position: window.mouse_position(),
+            popover: popover.clone(),
+            _subscription: subscription,
+        });
+        window.refresh();
+        // The box is drawn deferred, so it can only take the focus once it's in the dispatch
+        // tree. By then a menu that opened it has closed and given the focus back.
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, cx| {
+                popover.update(cx, |popover, cx| popover.take_focus(window, cx));
+            });
+        });
     }
 
     pub fn clear(&self, key: &str, window: &mut Window, cx: &mut App) {
@@ -272,28 +320,30 @@ impl FormValues {
             .map(|value| value.trim().to_string())
     }
 
-    fn fill(&self, text: &str, cx: &App) -> String {
-        expand_input_placeholders(text, |id| self.value(id, cx))
-    }
-
     fn fill_event(&self, event: ModEvent, cx: &App) -> ModEvent {
-        match event {
-            ModEvent::Prompt(prompt) => ModEvent::Prompt(self.fill(&prompt, cx)),
-            ModEvent::RunCommand { command, input } => ModEvent::RunCommand {
-                command,
-                input: input.map(|input| self.fill(&input, cx)),
-            },
-            ModEvent::Route {
-                prompt,
-                run,
-                new_conversation,
-            } => ModEvent::Route {
-                prompt: prompt.map(|prompt| self.fill(&prompt, cx)),
-                run: run.map(|run| self.fill(&run, cx)),
-                new_conversation,
-            },
-            event => event,
-        }
+        fill_event_text(event, &|text| {
+            expand_input_placeholders(text, |id| self.value(id, cx))
+        })
+    }
+}
+
+fn fill_event_text(event: ModEvent, fill: &dyn Fn(&str) -> String) -> ModEvent {
+    match event {
+        ModEvent::Prompt(prompt) => ModEvent::Prompt(fill(&prompt)),
+        ModEvent::RunCommand { command, input } => ModEvent::RunCommand {
+            command,
+            input: input.map(|input| fill(&input)),
+        },
+        ModEvent::Route {
+            prompt,
+            run,
+            new_conversation,
+        } => ModEvent::Route {
+            prompt: prompt.map(|prompt| fill(&prompt)),
+            run: run.map(|run| fill(&run)),
+            new_conversation,
+        },
+        event => event,
     }
 }
 
@@ -461,27 +511,20 @@ impl SlotView {
         })
     }
 
-    /// Like [`Self::handler`], but asks the user first when the action has a confirmation.
-    fn confirmed_handler(
+    /// Like [`Self::handler`], but takes the action's first step before it runs.
+    fn action_handler(
         &self,
         event: ModEvent,
-        confirmation: Option<Confirmation>,
-    ) -> Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static> {
-        let Some(confirmation) = confirmation else {
-            return Box::new(self.handler(event));
-        };
+        action: &Action,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         let on_event = self.on_event.clone();
         let form = self.form.clone();
-        Box::new(move |_, window, cx| {
+        let first_step = FirstStep::for_action(action);
+        move |_, window, cx| {
             if let Some(on_event) = &on_event {
-                confirmation.ask(
-                    form.fill_event(event.clone(), cx),
-                    on_event.clone(),
-                    window,
-                    cx,
-                );
+                first_step.run(event.clone(), on_event.clone(), &form, window, cx);
             }
-        })
+        }
     }
 
     fn route_event(
@@ -598,10 +641,7 @@ impl SlotView {
             })
             .disabled(self.on_event.is_none() || event.is_none())
             .when_some(event, |button, event| {
-                button.on_click(self.confirmed_handler(
-                    event,
-                    Confirmation::new(&action.label, &action.confirm, &action.confirm_detail),
-                ))
+                button.on_click(self.action_handler(event, action))
             })
             .into_any_element()
     }
@@ -691,10 +731,7 @@ impl SlotView {
             });
         let container = match (event, &data.action) {
             (Some(event), Some(action)) if self.on_event.is_some() => {
-                let handler = self.confirmed_handler(
-                    event,
-                    Confirmation::new(&action.label, &action.confirm, &action.confirm_detail),
-                );
+                let handler = self.action_handler(event, action);
                 container
                     .cursor_pointer()
                     .hover(move |style| hover_style(style, is_tinted, hover))
@@ -876,6 +913,20 @@ impl SlotView {
         }
     }
 
+    fn render_ask(&self, cx: &App) -> Option<AnyElement> {
+        let ask = self.form.inputs.as_ref()?.read(cx).ask.as_ref()?;
+        (ask.slot_key == self.key).then(|| {
+            deferred(
+                anchored()
+                    .position(ask.position)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(ask.popover.clone()),
+            )
+            .with_priority(1)
+            .into_any_element()
+        })
+    }
+
     fn render_input(&self, input: &InputData) -> AnyElement {
         let field = self.fields.get(&input_key(&self.key, &input.id)).cloned();
         v_flex()
@@ -890,6 +941,7 @@ impl SlotView {
             })
             .child(match field {
                 Some(field) => div()
+                    .debug_selector(|| format!("mod-input-{}", input.id))
                     .when(self.is_band(), |this| this.w(px(220.)))
                     .child(field)
                     .into_any_element(),
@@ -1121,17 +1173,13 @@ impl SlotView {
                                 if let Some(menu) = handle.borrow().as_ref() {
                                     menu.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
                                 }
-                                let event = form.fill_event(event, cx);
-                                match Confirmation::new(
-                                    &action.label,
-                                    &action.confirm,
-                                    &action.confirm_detail,
-                                ) {
-                                    Some(confirmation) => {
-                                        confirmation.ask(event, on_event.clone(), window, cx)
-                                    }
-                                    None => on_event(event, window, cx),
-                                }
+                                FirstStep::for_action(&action).run(
+                                    event,
+                                    on_event.clone(),
+                                    &form,
+                                    window,
+                                    cx,
+                                );
                             },
                         );
                     }
@@ -1426,10 +1474,7 @@ impl SlotView {
         else {
             return stat.into_any_element();
         };
-        let handler = self.confirmed_handler(
-            event,
-            Confirmation::new(&action.label, &action.confirm, &action.confirm_detail),
-        );
+        let handler = self.action_handler(event, action);
         let hover = cx.theme().colors().element_hover;
         let is_tinted = style.is_some_and(StyleData::has_fill);
         stat.id(self.element_id(path))
@@ -1704,11 +1749,7 @@ impl SlotView {
                 detail: entry.detail.clone(),
                 tone: entry.tone,
                 icon: icon_for(entry.icon.as_deref()),
-                confirmation: Confirmation::new(
-                    &entry.label,
-                    &entry.confirm,
-                    &entry.confirm_detail,
-                ),
+                first_step: FirstStep::for_entry(entry),
                 event: Self::open_event(
                     entry.open.as_ref(),
                     entry.diff,
@@ -1797,7 +1838,7 @@ impl SlotView {
                         tone: row.pills.first().map(|pill| pill.tone).unwrap_or_default(),
                         icon: icon_for(row.icon.as_deref()),
                         event: Self::row_event(row),
-                        confirmation: None,
+                        first_step: FirstStep::None,
                     });
                 } else {
                     // A dropdown can't open another, so a row's menu lists under its title.
@@ -2182,7 +2223,7 @@ impl SlotView {
                         Tone::Muted
                     },
                     event: None,
-                    confirmation: None,
+                    first_step: FirstStep::None,
                 })
                 .collect();
             return self.render_dropdown(path, label, Some(IconName::ListTodo), entries);
@@ -2284,7 +2325,7 @@ impl SlotView {
                         .unwrap_or_default(),
                     icon: icon_for(card.icon.as_deref()),
                     event: card.url.clone().map(ModEvent::OpenUrl),
-                    confirmation: None,
+                    first_step: FirstStep::None,
                 })
                 .collect();
             return h_flex()
@@ -2676,6 +2717,7 @@ impl RenderOnce for SlotView {
         let heading = self.show_header.then(|| self.render_heading()).flatten();
         let items = self.render_items(&self.content.items, "item", cx);
         let actions = self.render_actions(&self.content.actions, "slot");
+        let ask = self.render_ask(cx);
         let colors = cx.theme().colors();
 
         match self.slot {
@@ -2697,6 +2739,7 @@ impl RenderOnce for SlotView {
                 .children(heading)
                 .children(items)
                 .children(actions)
+                .children(ask)
                 .into_any_element(),
             SlotName::Panel => v_flex()
                 .id(self.element_id("panel"))
@@ -2706,6 +2749,7 @@ impl RenderOnce for SlotView {
                     this.child(v_flex().gap_1().children(heading).children(actions))
                 })
                 .children(items)
+                .children(ask)
                 .into_any_element(),
         }
     }
@@ -2891,6 +2935,221 @@ impl Confirmation {
     }
 }
 
+/// What happens between a click on an action and the action running.
+#[derive(Clone, Default)]
+enum FirstStep {
+    #[default]
+    None,
+    Confirm(Confirmation),
+    Ask {
+        ask: AskData,
+        action_label: String,
+    },
+}
+
+impl FirstStep {
+    fn new(
+        label: &str,
+        confirm: &Option<String>,
+        confirm_detail: &Option<String>,
+        ask: &Option<AskData>,
+    ) -> Self {
+        if let Some(ask) = ask {
+            return Self::Ask {
+                ask: ask.clone(),
+                action_label: label.to_string(),
+            };
+        }
+        Confirmation::new(label, confirm, confirm_detail).map_or(Self::None, Self::Confirm)
+    }
+
+    fn for_action(action: &Action) -> Self {
+        Self::new(
+            &action.label,
+            &action.confirm,
+            &action.confirm_detail,
+            &action.ask,
+        )
+    }
+
+    fn for_entry(entry: &MenuEntry) -> Self {
+        Self::new(
+            &entry.label,
+            &entry.confirm,
+            &entry.confirm_detail,
+            &entry.ask,
+        )
+    }
+
+    fn run(
+        &self,
+        event: ModEvent,
+        on_event: OnEvent,
+        form: &FormValues,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match self {
+            Self::None => on_event(form.fill_event(event, cx), window, cx),
+            Self::Confirm(confirmation) => {
+                confirmation.ask(form.fill_event(event, cx), on_event, window, cx)
+            }
+            Self::Ask { ask, action_label } => {
+                let Some(inputs) = form.inputs.clone() else {
+                    return;
+                };
+                let event = form.fill_event(event, cx);
+                let popover =
+                    cx.new(|cx| AskPopover::new(ask, action_label, event, on_event, window, cx));
+                inputs.update(cx, |inputs, cx| {
+                    inputs.open_ask(form.slot_key.clone(), popover, window, cx)
+                });
+            }
+        }
+    }
+}
+
+/// Asks for text before an action runs.
+struct AskPopover {
+    label: Option<SharedString>,
+    submit_label: SharedString,
+    required: bool,
+    field: Entity<InputField>,
+    event: ModEvent,
+    on_event: OnEvent,
+    previous_focus: Option<FocusHandle>,
+    _edits: Subscription,
+}
+
+impl EventEmitter<DismissEvent> for AskPopover {}
+
+impl Focusable for AskPopover {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.field.focus_handle(cx)
+    }
+}
+
+impl AskPopover {
+    fn new(
+        ask: &AskData,
+        action_label: &str,
+        event: ModEvent,
+        on_event: OnEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let field = cx.new(|cx| {
+            let field = InputField::new(window, cx, ask.placeholder.as_deref().unwrap_or_default());
+            field.editor().set_multiline(Some(12), window, cx);
+            if let Some(value) = &ask.value {
+                field.set_text(value, window, cx);
+            }
+            field
+        });
+        let editor = field.read(cx).editor().clone();
+        let this = cx.weak_entity();
+        let edits = editor.subscribe(
+            Box::new(move |_, _, cx| {
+                this.update(cx, |_, cx| cx.notify()).ok();
+            }),
+            window,
+            cx,
+        );
+        Self {
+            label: ask.label.clone().map(Into::into),
+            submit_label: ask
+                .submit
+                .clone()
+                .unwrap_or_else(|| action_label.to_string())
+                .into(),
+            required: ask.required,
+            field,
+            event,
+            on_event,
+            previous_focus: None,
+            _edits: edits,
+        }
+    }
+
+    fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.previous_focus = window.focused(cx);
+        window.focus(&self.focus_handle(cx), cx);
+    }
+
+    fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_handle(cx).contains_focused(window, cx)
+            && let Some(previous_focus) = self.previous_focus.take()
+        {
+            window.focus(&previous_focus, cx);
+        }
+    }
+
+    fn can_submit(&self, cx: &App) -> bool {
+        !self.required || !self.field.read(cx).is_empty(cx)
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_submit(cx) {
+            return;
+        }
+        let answer = self.field.read(cx).text(cx);
+        let event = fill_event_text(self.event.clone(), &|text| {
+            expand_answer(text, answer.trim())
+        });
+        let on_event = self.on_event.clone();
+        cx.emit(DismissEvent);
+        // The host reads the slot's inputs while it handles the event, so let this update end.
+        window.defer(cx, move |window, cx| on_event(event, window, cx));
+    }
+}
+
+impl Render for AskPopover {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("mod-ask")
+            .key_context("ModAsk")
+            .occlude()
+            .elevation_2(cx)
+            .w(rems(24.))
+            .p_2()
+            .gap_2()
+            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| this.submit(window, cx)))
+            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
+            // A stray click must not lose what the user typed; Escape and Cancel still close it.
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.field.read(cx).is_empty(cx) {
+                    cx.emit(DismissEvent);
+                }
+            }))
+            .when_some(self.label.clone(), |this, label| {
+                this.child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
+            })
+            .child(
+                div()
+                    .debug_selector(|| "mod-ask-field".into())
+                    .child(self.field.clone()),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .justify_end()
+                    .child(
+                        Button::new("mod-ask-cancel", "Cancel")
+                            .style(ButtonStyle::Subtle)
+                            .label_size(LabelSize::Small)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
+                    )
+                    .child(
+                        Button::new("mod-ask-submit", self.submit_label.clone())
+                            .style(ButtonStyle::Tinted(TintColor::Accent))
+                            .label_size(LabelSize::Small)
+                            .disabled(!self.can_submit(cx))
+                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                    ),
+            )
+    }
+}
+
 #[derive(Clone, Default)]
 struct DropdownEntry {
     kind: MenuEntryKind,
@@ -2899,7 +3158,7 @@ struct DropdownEntry {
     tone: Tone,
     icon: Option<IconName>,
     event: Option<ModEvent>,
-    confirmation: Option<Confirmation>,
+    first_step: FirstStep,
 }
 
 impl DropdownEntry {
@@ -3695,7 +3954,7 @@ fn build_context_menu(
                 MenuEntryKind::Entry => {
                     let render_entry = entry.clone();
                     let event = entry.event.clone();
-                    let confirmation = entry.confirmation.clone();
+                    let first_step = entry.first_step.clone();
                     let on_event = on_event.clone();
                     let form = form.clone();
                     menu.item(ContextMenuItem::custom_entry(
@@ -3704,13 +3963,7 @@ fn build_context_menu(
                             let (Some(on_event), Some(event)) = (&on_event, &event) else {
                                 return;
                             };
-                            let event = form.fill_event(event.clone(), cx);
-                            match &confirmation {
-                                Some(confirmation) => {
-                                    confirmation.ask(event, on_event.clone(), window, cx)
-                                }
-                                None => on_event(event, window, cx),
-                            }
+                            first_step.run(event.clone(), on_event.clone(), &form, window, cx);
                         },
                         None,
                     ))

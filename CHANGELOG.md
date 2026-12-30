@@ -6,6 +6,16 @@ Add new work under "Unreleased" as it lands. Move it under a date heading when y
 
 ## Unreleased
 
+## 2026-12-30
+
+### Added
+
+- **Mod actions can ask for text.** A button or menu entry of a mod can open a small floating text box before it runs, for an optional note or a name.
+
+### Fixed
+
+- Multi-line text boxes in mods show what you type.
+
 ## 2026-12-29
 
 ### Fixed

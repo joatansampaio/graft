@@ -1677,6 +1677,10 @@ mod tests {
             json!({"label": "Commit and push", "prompt": "Commit and push.",
                    "confirm": "Commit 3 work items and push?",
                    "confirm_detail": "3 commits, 8 files to origin/main"}),
+            json!({"label": "Work on this", "prompt": "Work on PRJ-1. {{answer}}",
+                   "ask": {"label": "Extra context (optional)", "submit": "Start"}}),
+            json!({"label": "Rename", "command": "rename", "input": "PRJ-1|{{answer}}",
+                   "ask": {"value": "Old name", "required": true}}),
         ] {
             content(valid.clone())
                 .validate()
@@ -1693,6 +1697,9 @@ mod tests {
             json!({"label": "Line zero", "open": {"path": "a.rs", "line": 0}}),
             json!({"label": "Detail only", "prompt": "Go.", "confirm_detail": "Why"}),
             json!({"label": "Empty", "prompt": "Go.", "confirm": " "}),
+            json!({"label": "Answer goes nowhere", "prompt": "Go.", "ask": {}}),
+            json!({"label": "Both", "prompt": "{{answer}}", "ask": {}, "confirm": "Sure?"}),
+            json!({"label": "Not a prompt", "diff": true, "ask": {}}),
         ] {
             assert!(content(invalid.clone()).validate().is_err(), "{invalid}");
         }

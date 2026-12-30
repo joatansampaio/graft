@@ -24,6 +24,7 @@ fs.workspace = true
 futures.workspace = true
 gpui.workspace = true
 log.workspace = true
+menu.workspace = true
 paths.workspace = true
 schemars.workspace = true
 serde.workspace = true

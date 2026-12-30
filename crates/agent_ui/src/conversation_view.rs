@@ -8521,6 +8521,175 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_typing_in_a_mod_panels_text_boxes(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let mut manifest = agent_mods::ModManifest::parse(
+                &serde_json::json!({
+                    "id": "form", "name": "Form", "slots": ["panel"], "instructions": "x"
+                })
+                .to_string(),
+            )
+            .expect("valid mod");
+            manifest.startup.panel = Some(
+                serde_json::from_value(serde_json::json!({"items": [
+                    {"type": "tabs", "id": "tabs", "tabs": [{"label": "Items", "items": [
+                        {"type": "group", "id": "group", "title": "To Do", "collapsible": true, "items": [
+                            {"type": "box", "id": "form", "items": [
+                                {"type": "input", "id": "short", "label": "Short"},
+                                {"type": "input", "id": "long", "label": "Long", "multiline": true}
+                            ]}
+                        ]}
+                    ]}]}
+                ]}))
+                .expect("valid content"),
+            );
+            agent_mods::AgentMods::set_for_tests(vec![manifest], cx);
+        });
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let key = agent_mods::slot_view_key("form", agent_mods::SlotName::Panel);
+        for (id, selector) in [("short", "mod-input-short"), ("long", "mod-input-long")] {
+            let bounds = cx.debug_bounds(selector).expect("the text box is drawn");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            cx.simulate_input("hello");
+            cx.run_until_parked();
+            let typed = active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
+                view.mod_inputs
+                    .read(cx)
+                    .value(&format!("{key}/input#{id}"), cx)
+            });
+            assert_eq!(typed.as_deref(), Some("hello"), "typed in {id}");
+            let text_width = active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
+                let field = view
+                    .mod_inputs
+                    .read(cx)
+                    .field_for_tests(&format!("{key}/input#{id}"))
+                    .expect("the field exists");
+                let editor = field
+                    .read(cx)
+                    .editor()
+                    .as_any()
+                    .downcast_ref::<Entity<Editor>>()
+                    .expect("an editor")
+                    .read(cx);
+                editor
+                    .last_bounds()
+                    .expect("the editor is drawn")
+                    .size
+                    .width
+            });
+            assert!(
+                text_width > bounds.size.width / 2.,
+                "the text of {id} is {text_width} wide in a box of {}",
+                bounds.size.width
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_mod_actions_ask_for_text_in_a_floating_box(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                settings::DEFAULT_KEYMAP_PATH,
+                cx,
+            )
+            .expect("the default keymap loads");
+            cx.bind_keys(bindings);
+            let mut manifest = agent_mods::ModManifest::parse(
+                &serde_json::json!({
+                    "id": "asks", "name": "Asks", "slots": ["panel"], "instructions": "x"
+                })
+                .to_string(),
+            )
+            .expect("valid mod");
+            manifest.startup.panel = Some(
+                serde_json::from_value(serde_json::json!({"items": [
+                    {"type": "box", "id": "start", "action": {
+                        "label": "Work on this", "prompt": "Work on PRJ-1. [{{answer}}]",
+                        "ask": {"label": "Extra context (optional)", "submit": "Start"}
+                    }, "items": [
+                        {"type": "input", "id": "target", "label": "PRJ-1"}
+                    ]}
+                ]}))
+                .expect("valid content"),
+            );
+            agent_mods::AgentMods::set_for_tests(vec![manifest], cx);
+        });
+        let connection = StubAgentConnection::new();
+        // Each turn ends at once, so the next prompt is sent instead of queued.
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("Done.".into()),
+        )]);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        cx.run_until_parked();
+
+        let redraw = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        let messages = |cx: &mut VisualTestContext| {
+            active_thread(&conversation_view, cx)
+                .read_with(cx, |view, cx| view.thread.read(cx).to_markdown(cx))
+        };
+        let open = |cx: &mut VisualTestContext| {
+            redraw(cx);
+            let bounds = cx
+                .debug_bounds("mod-input-target")
+                .expect("the box is drawn");
+            // The label above the field belongs to the box, so clicking it runs its action.
+            cx.simulate_click(
+                bounds.origin + gpui::point(px(4.), px(-6.)),
+                gpui::Modifiers::none(),
+            );
+            redraw(cx);
+            let bounds = cx
+                .debug_bounds("mod-ask-field")
+                .expect("the floating box opens");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+
+        open(cx);
+        cx.simulate_input("never sent");
+        cx.simulate_keystrokes("escape");
+        redraw(cx);
+        assert!(
+            cx.debug_bounds("mod-ask-field").is_none(),
+            "escape closes it"
+        );
+        assert!(!messages(cx).contains("Work on PRJ-1"));
+
+        open(cx);
+        cx.simulate_input("first");
+        cx.simulate_keystrokes("shift-enter");
+        cx.simulate_input("second");
+        cx.simulate_keystrokes("enter");
+        redraw(cx);
+        assert!(
+            cx.debug_bounds("mod-ask-field").is_none(),
+            "enter closes it"
+        );
+        let sent = messages(cx);
+        assert!(sent.contains("Work on PRJ-1. [first\nsecond]"), "{sent}");
+
+        open(cx);
+        cx.simulate_keystrokes("enter");
+        redraw(cx);
+        let sent = messages(cx);
+        assert!(sent.contains("Work on PRJ-1. []"), "{sent}");
+    }
+
+    #[gpui::test]
     async fn test_queue_resumes_after_stop_and_new_message(cx: &mut TestAppContext) {
         init_test(cx);
 
