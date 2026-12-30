@@ -1,8 +1,7 @@
 use std::{
-    borrow::Cow,
     cell::Cell,
     fmt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::Rc,
     sync::{
         Arc,
@@ -51,11 +50,10 @@ use crate::{
     NewNativeAgentThreadFromSummary,
 };
 use crate::{
-    AgentDiffPane, ContinueCloudSession, ConversationView, CopyThreadToClipboard, Follow,
-    LoadThreadFromClipboard, NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown,
-    OpenAgentDiff, RenameSelectedThread, ResetFastModeWarnings, ResetTrialEndUpsell,
-    ResetTrialUpsell, ShowAllSidebarThreadMetadata, ShowThreadMetadata, ToggleNewThreadMenu,
-    ToggleOptionsMenu,
+    AgentDiffPane, ConversationView, CopyThreadToClipboard, Follow, LoadThreadFromClipboard,
+    NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown, OpenAgentDiff, RenameSelectedThread,
+    ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell, ShowAllSidebarThreadMetadata,
+    ShowThreadMetadata, ToggleNewThreadMenu, ToggleOptionsMenu,
     conversation_view::{
         AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
     },
@@ -100,7 +98,7 @@ use ui::{
     ContextMenu, ContextMenuEntry, GradientFade, IconButton, KeyBinding, PopoverMenu,
     PopoverMenuHandle, ProjectEmptyState, Tab, Tooltip, prelude::*, utils::WithRemSize,
 };
-use util::{ResultExt as _, shell::ShellKind};
+use util::ResultExt as _;
 use workspace::{
     CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, PathList, SerializedPathList,
     ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace, WorkspaceId,
@@ -177,7 +175,6 @@ const LAST_USED_AGENT_KEY: &str = "agent_panel__last_used_external_agent";
 const LAST_CREATED_ENTRY_KIND_KEY: &str = "agent_panel__last_created_entry_kind";
 const TERMINAL_AGENT_TELEMETRY_ID: &str = "terminal";
 const TERMINAL_INIT_COMMAND_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
-const CLOUD_SESSION_TERMINAL_TITLE: &str = "Cloud Session";
 const KNOWN_TERMINAL_AGENT_COMMANDS: &[&str] = &[
     "agent", // Unfortunately, both Cursor cli + grok
     "agy",
@@ -216,50 +213,6 @@ fn terminal_program_to_report(
         };
     *last_observed_program = current_program;
     program_to_report
-}
-
-enum TerminalInitCommand {
-    FromSettings,
-    ClaudeCloudSession { claude_path: Option<PathBuf> },
-}
-
-impl TerminalInitCommand {
-    fn resolve(self, shell_kind: ShellKind, cx: &App) -> Option<String> {
-        match self {
-            Self::FromSettings => AgentSettings::get_global(cx)
-                .terminal_init_command
-                .clone()
-                .filter(|command| !command.trim().is_empty()),
-            Self::ClaudeCloudSession { claude_path } => Some(claude_cloud_session_command(
-                claude_path.as_deref(),
-                shell_kind,
-            )),
-        }
-    }
-}
-
-fn claude_cloud_session_command(claude_path: Option<&Path>, shell_kind: ShellKind) -> String {
-    let program = claude_path
-        .and_then(|path| path.to_str())
-        .and_then(|path| shell_kind.try_quote_prefix_aware(path))
-        .map(Cow::into_owned)
-        .unwrap_or_else(|| "claude".to_string());
-    format!("{program} --teleport")
-}
-
-/// Claude Code's installer puts the CLI in `~/.local/bin` but doesn't always add
-/// that folder to `PATH`, which would leave a bare `claude` unrecognized.
-fn claude_cli_path_when_not_on_path() -> Option<PathBuf> {
-    if which::which("claude").is_ok() {
-        return None;
-    }
-    let file_name = if cfg!(windows) {
-        "claude.exe"
-    } else {
-        "claude"
-    };
-    let path = paths::home_dir().join(".local").join("bin").join(file_name);
-    path.is_file().then_some(path)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -533,19 +486,6 @@ pub fn init(cx: &mut App) {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                         panel.update(cx, |panel, cx| {
                             panel.new_terminal(
-                                Some(workspace),
-                                AgentThreadSource::AgentPanel,
-                                window,
-                                cx,
-                            )
-                        });
-                        workspace.focus_panel::<AgentPanel>(window, cx);
-                    }
-                })
-                .register_action(|workspace, _: &ContinueCloudSession, window, cx| {
-                    if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
-                        panel.update(cx, |panel, cx| {
-                            panel.continue_cloud_session(
                                 Some(workspace),
                                 AgentThreadSource::AgentPanel,
                                 window,
@@ -2203,51 +2143,11 @@ impl AgentPanel {
             None,
             true,
             true,
-            TerminalInitCommand::FromSettings,
+            true,
             source,
             window,
             cx,
         );
-    }
-
-    /// Claude Code doesn't publish a way to list cloud sessions, so this runs its
-    /// interactive picker in a terminal thread rather than listing them ourselves.
-    pub fn continue_cloud_session(
-        &mut self,
-        workspace: Option<&Workspace>,
-        source: AgentThreadSource,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.supports_terminal(cx) {
-            return;
-        }
-        let working_directory = self.terminal_working_directory(workspace, cx);
-        let is_local = self.project.read(cx).is_local();
-        cx.spawn_in(window, async move |this, cx| {
-            let claude_path = if is_local {
-                cx.background_spawn(async { claude_cli_path_when_not_on_path() })
-                    .await
-            } else {
-                None
-            };
-            this.update_in(cx, |this, window, cx| {
-                this.spawn_terminal(
-                    TerminalId::new(),
-                    working_directory,
-                    None,
-                    Some(SharedString::new_static(CLOUD_SESSION_TERMINAL_TITLE)),
-                    None,
-                    true,
-                    true,
-                    TerminalInitCommand::ClaudeCloudSession { claude_path },
-                    source,
-                    window,
-                    cx,
-                );
-            })
-        })
-        .detach_and_log_err(cx);
     }
 
     fn terminal_working_directory(
@@ -2297,7 +2197,7 @@ impl AgentPanel {
         created_at: Option<DateTime<Utc>>,
         select: bool,
         focus: bool,
-        init_command: TerminalInitCommand,
+        run_init_command: bool,
         source: AgentThreadSource,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2308,6 +2208,7 @@ impl AgentPanel {
         // as empty and spawning a second, "initial" terminal on activation.
         self.pending_terminal_spawn = Some(terminal_id);
         let terminal_working_directory = working_directory.clone();
+        let init_command = Self::terminal_init_command(run_init_command, cx);
         let terminal_task = self.create_terminal_shell(working_directory, cx);
         let workspace = self.workspace.clone();
         let workspace_id = self.workspace_id;
@@ -2332,7 +2233,6 @@ impl AgentPanel {
                 }
             };
             this.update_in(cx, |this, window, cx| {
-                let init_command = init_command.resolve(terminal.read(cx).shell_kind(), cx);
                 let terminal_for_init_command = terminal.clone();
                 let terminal_view = cx.new(|cx| {
                     let mut view =
@@ -2379,6 +2279,13 @@ impl AgentPanel {
         self.project.update(cx, |project, cx| {
             project.create_terminal_shell(working_directory, cx)
         })
+    }
+
+    fn terminal_init_command(run_init_command: bool, cx: &App) -> Option<String> {
+        run_init_command
+            .then(|| AgentSettings::get_global(cx).terminal_init_command.clone())
+            .flatten()
+            .filter(|command| !command.trim().is_empty())
     }
 
     fn write_terminal_init_command(
@@ -2709,7 +2616,7 @@ impl AgentPanel {
             Some(metadata.created_at),
             true,
             focus,
-            TerminalInitCommand::FromSettings,
+            true,
             source,
             window,
             cx,
@@ -5486,7 +5393,7 @@ impl AgentPanel {
             None,
             true,
             false,
-            TerminalInitCommand::FromSettings,
+            true,
             source,
             window,
             cx,
@@ -5510,7 +5417,7 @@ impl AgentPanel {
             None,
             true,
             false,
-            TerminalInitCommand::FromSettings,
+            true,
             source,
             window,
             cx,
@@ -6370,55 +6277,6 @@ impl AgentPanel {
                             menu
                         })
                         .separator()
-                        .when(supports_terminal, |menu| {
-                            let documentation_side = crate::ui::documentation_aside_side(cx);
-                            menu.item(
-                                ContextMenuEntry::new("Continue Cloud Session…")
-                                    .icon(IconName::CloudDownload)
-                                    .icon_color(Color::Muted)
-                                    .action(Box::new(ContinueCloudSession))
-                                    .documentation_aside(documentation_side, |_| {
-                                        v_flex()
-                                            .gap_1()
-                                            .child(Label::new(
-                                                "Pick a Claude Code session you started on \
-                                                 claude.ai/code or with claude --cloud, \
-                                                 and continue it here in a terminal thread.",
-                                            ))
-                                            .child(
-                                                Label::new(
-                                                    "Needs the Claude Code CLI signed in with a \
-                                                     claude.ai account, and a clean git state \
-                                                     in this repository.",
-                                                )
-                                                .size(LabelSize::Small)
-                                                .color(Color::Muted),
-                                            )
-                                            .into_any_element()
-                                    })
-                                    .handler({
-                                        let workspace = workspace.clone();
-                                        move |window, cx| {
-                                            if let Some(workspace) = workspace.upgrade() {
-                                                workspace.update(cx, |workspace, cx| {
-                                                    if let Some(panel) =
-                                                        workspace.panel::<AgentPanel>(cx)
-                                                    {
-                                                        panel.update(cx, |panel, cx| {
-                                                            panel.continue_cloud_session(
-                                                                Some(workspace),
-                                                                AgentThreadSource::AgentPanel,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
-                                                });
-                                            }
-                                        }
-                                    }),
-                            )
-                        })
                         .item(
                             ContextMenuEntry::new("Add More Agents")
                                 .icon(IconName::Plus)
@@ -7277,7 +7135,7 @@ impl AgentPanel {
             None,
             focus,
             focus,
-            TerminalInitCommand::FromSettings,
+            true,
             AgentThreadSource::AgentPanel,
             window,
             cx,
@@ -7314,7 +7172,7 @@ impl AgentPanel {
             Some(metadata.created_at),
             true,
             focus,
-            TerminalInitCommand::FromSettings,
+            true,
             source,
             window,
             cx,
@@ -7346,13 +7204,13 @@ impl AgentPanel {
         created_at: Option<DateTime<Utc>>,
         select: bool,
         focus: bool,
-        init_command: TerminalInitCommand,
+        run_init_command: bool,
         source: AgentThreadSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        let init_command = Self::terminal_init_command(run_init_command, cx);
         let terminal = self.build_display_only_terminal(cx);
-        let init_command = init_command.resolve(terminal.read(cx).shell_kind(), cx);
         let terminal_for_init_command = terminal.clone();
         let terminal_view = cx.new(|cx| {
             let mut view = TerminalView::new(
@@ -8269,99 +8127,6 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_continue_cloud_session_runs_teleport_instead_of_init_command(
-        cx: &mut TestAppContext,
-    ) {
-        let (panel, mut cx) = setup_panel(cx).await;
-        cx.update(|_, cx| {
-            let mut settings = AgentSettings::get_global(cx).clone();
-            settings.terminal_init_command = Some("claude".to_string());
-            AgentSettings::override_global(settings, cx);
-        });
-
-        let (terminal_landed, spawn_gate) = futures::channel::oneshot::channel::<()>();
-        panel.update_in(&mut cx, |panel, window, cx| {
-            panel.test_terminal_spawn_gate = Some(spawn_gate);
-            panel.continue_cloud_session(None, AgentThreadSource::AgentPanel, window, cx);
-        });
-        terminal_landed
-            .send(())
-            .expect("the panel should still be waiting on the terminal spawn");
-        cx.run_until_parked();
-
-        let (terminal_id, title) = panel.read_with(&cx, |panel, cx| {
-            let terminals = panel.terminals(cx);
-            assert_eq!(terminals.len(), 1);
-            let terminal = terminals
-                .first()
-                .expect("cloud session terminal should exist");
-            assert_eq!(panel.active_terminal_id(), Some(terminal.id));
-            (terminal.id, terminal.title.clone())
-        });
-        assert_eq!(title.as_ref(), CLOUD_SESSION_TERMINAL_TITLE);
-
-        let terminal = panel.read_with(&cx, |panel, cx| {
-            panel
-                .terminals
-                .get(&terminal_id)
-                .expect("terminal should exist")
-                .view
-                .read(cx)
-                .terminal()
-                .clone()
-        });
-        // The program may be a full path to the CLI, depending on where this
-        // machine has it installed; `claude_cloud_session_command` covers that.
-        let input_log = terminal.update(&mut cx, |terminal, _| terminal.take_input_log());
-        assert_eq!(
-            input_log.len(),
-            1,
-            "expected one command, got {input_log:?}"
-        );
-        let command = String::from_utf8_lossy(&input_log[0]);
-        assert!(
-            command.contains("claude") && command.ends_with(" --teleport\r"),
-            "expected the teleport command instead of the init command, got {command:?}"
-        );
-    }
-
-    #[test]
-    fn test_claude_cloud_session_command() {
-        assert_eq!(
-            claude_cloud_session_command(None, ShellKind::Posix),
-            "claude --teleport"
-        );
-        assert_eq!(
-            claude_cloud_session_command(
-                Some(Path::new("/home/user/.local/bin/claude")),
-                ShellKind::Posix
-            ),
-            "/home/user/.local/bin/claude --teleport"
-        );
-        assert_eq!(
-            claude_cloud_session_command(
-                Some(Path::new("/home/jo smith/.local/bin/claude")),
-                ShellKind::Posix
-            ),
-            "'/home/jo smith/.local/bin/claude' --teleport"
-        );
-        assert_eq!(
-            claude_cloud_session_command(
-                Some(Path::new(r"C:\Users\jo\.local\bin\claude.exe")),
-                ShellKind::PowerShell
-            ),
-            r"C:\Users\jo\.local\bin\claude.exe --teleport"
-        );
-        assert_eq!(
-            claude_cloud_session_command(
-                Some(Path::new(r"C:\Users\Jo Smith\.local\bin\claude.exe")),
-                ShellKind::PowerShell
-            ),
-            r#"&'C:\Users\Jo Smith\.local\bin\claude.exe' --teleport"#
-        );
-    }
-
-    #[gpui::test]
     async fn test_restored_terminal_runs_init_command_once(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
         cx.update(|_, cx| {
@@ -8469,7 +8234,7 @@ mod tests {
                 None,
                 true,
                 true,
-                TerminalInitCommand::FromSettings,
+                true,
                 AgentThreadSource::AgentPanel,
                 window,
                 cx,
@@ -10306,7 +10071,7 @@ mod tests {
                     None,
                     true,
                     true,
-                    TerminalInitCommand::FromSettings,
+                    false,
                     AgentThreadSource::AgentPanel,
                     window,
                     cx,

@@ -2249,8 +2249,8 @@ impl Terminal {
         self.init_command_startup_marker = Some(init_command_startup_marker(marker_id));
         self.init_command_startup_tx = Some(startup_tx);
 
-        let mut input =
-            init_command_startup_marker_command(self.shell_kind(), marker_id).into_bytes();
+        let shell_kind = self.template.shell.shell_kind(self.path_style.is_windows());
+        let mut input = init_command_startup_marker_command(shell_kind, marker_id).into_bytes();
         input.push(b'\x0d');
         self.write_to_pty(input);
 
@@ -2293,10 +2293,6 @@ impl Terminal {
 
     pub fn is_pty(&self) -> bool {
         matches!(self.terminal_type, TerminalType::Pty { .. })
-    }
-
-    pub fn shell_kind(&self) -> ShellKind {
-        self.template.shell.shell_kind(self.path_style.is_windows())
     }
 
     pub fn write_init_command_after_startup(

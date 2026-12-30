@@ -52,12 +52,6 @@ The command is sent to the shell as if you had typed it, so it is interpreted by
 
 You can also configure this from the Settings UI under **AI**, via the "Terminal Thread Init Command" field.
 
-## Continuing a Claude Code Cloud Session {#continue-cloud-session}
-
-Sessions you start on [claude.ai/code](https://claude.ai/code) or with `claude --cloud` run in the cloud, so they don't appear in Graft's thread list. To continue one here, choose **Continue Cloud Session…** in the new-thread menu, or run {#action agent::ContinueCloudSession}. Graft opens a Terminal Thread that runs `claude --teleport` in your project instead of your init command. Pick a session from the list, and Claude Code checks out its branch and continues the conversation in the thread.
-
-This needs the Claude Code CLI, signed in with a claude.ai account. Graft runs `claude` from your `PATH`, or from `~/.local/bin` (where Claude Code's installer puts it) when it isn't on your `PATH`. It also needs a clean git state in a checkout of the session's repository. A teleported session runs on your machine from then on, like any other local Claude Code session.
-
 ## Terminal Thread Titles {#terminal-thread-titles}
 
 The terminal title in the toolbar updates automatically to reflect the running shell or process. You can set a custom name by clicking the title or the pencil icon that appears on hover. In the Threads Sidebar, right-click a Terminal Thread and select **Rename Title**, or select it and press {#kb agent::RenameSelectedThread}.
