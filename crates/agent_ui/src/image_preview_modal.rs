@@ -501,7 +501,10 @@ impl ImagePreviewModal {
                 px(lines.y * SCROLL_LINE_PIXELS),
             ),
         };
-        if event.modifiers.control || event.modifiers.platform {
+        if event.modifiers.alt {
+            self.pan += delta;
+            cx.notify();
+        } else {
             let amount = f32::from(delta.y);
             let factor = if amount > 0. {
                 1. + amount.abs() * 0.01
@@ -509,9 +512,6 @@ impl ImagePreviewModal {
                 1. / (1. + amount.abs() * 0.01)
             };
             self.set_zoom(self.zoom * factor, cx);
-        } else {
-            self.pan += delta;
-            cx.notify();
         }
     }
 

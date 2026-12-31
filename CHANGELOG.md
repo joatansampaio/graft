@@ -6,6 +6,12 @@ Add new work under "Unreleased" as it lands. Move it under a date heading when y
 
 ## Unreleased
 
+## 2026-12-31
+
+### Changed
+
+- The mouse wheel zooms in the image dialog. Hold Alt to move the image with it.
+
 ## 2026-12-30
 
 ### Added

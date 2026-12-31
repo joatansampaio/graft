@@ -15566,6 +15566,28 @@ pub(crate) mod tests {
         cx.simulate_keystrokes("0");
         assert_eq!(modal.read_with(cx, |modal, _| modal.zoom()), 1.);
 
+        let scroll = |modifiers, cx: &mut VisualTestContext| {
+            let center = cx.update(|window, _| window.viewport_size().center());
+            cx.simulate_event(gpui::ScrollEvent {
+                position: center,
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(50.))),
+                modifiers,
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            });
+            modal.read_with(cx, |modal, _| (modal.zoom(), modal.pan()))
+        };
+        assert_eq!(
+            scroll(gpui::Modifiers::default(), cx),
+            (1.5, gpui::Point::default()),
+            "the wheel zooms"
+        );
+        assert_eq!(
+            scroll(gpui::Modifiers::alt(), cx),
+            (1.5, point(px(0.), px(50.))),
+            "the wheel moves the image with alt"
+        );
+
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert!(
