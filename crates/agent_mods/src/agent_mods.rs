@@ -4,6 +4,9 @@ mod mcp_server;
 mod project_slots;
 mod projectless;
 mod slot_view;
+// Decodes with Media Foundation; other platforms don't offer the tool yet.
+#[cfg(windows)]
+mod video;
 mod visualization;
 
 pub use commands::*;

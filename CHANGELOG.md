@@ -11,6 +11,7 @@ Add new work under "Unreleased" as it lands. Move it under a date heading when y
 ### Added
 
 - **Mod actions can ask for text.** A button or menu entry of a mod can open a small floating text box before it runs, for an optional note or a name.
+- **Agents can watch videos on Windows.** The new `view_video` tool lets an agent look at a video file, such as a screen recording you share: it gets frames labeled with their times and can look closer at a short moment. Videos are decoded on your computer, not uploaded.
 
 ### Fixed
 

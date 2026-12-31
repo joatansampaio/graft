@@ -378,12 +378,14 @@ name = "agent_mods"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "collections",
  "component",
  "db",
  "fs",
  "futures 0.3.34",
  "gpui",
+ "image",
  "log",
  "menu",
  "paths",
@@ -394,6 +396,7 @@ dependencies = [
  "ui",
  "ui_input",
  "util",
+ "windows 0.62.2",
 ]
 
 [[package]]

@@ -132,6 +132,8 @@ impl Server {
             instructions_tool(),
             show_visualization_tool(),
         ];
+        #[cfg(windows)]
+        tools.push(view_video_tool());
         if self.projects_file.is_some() {
             tools.push(list_projects_tool());
             tools.push(suggest_project_tool());
@@ -303,6 +305,14 @@ impl Server {
     fn call_tool(&self, params: &Value) -> Value {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+        // Unlike the other tools, it answers with images.
+        #[cfg(windows)]
+        if name == crate::video::VIEW_VIDEO_TOOL_NAME {
+            return match crate::video::view_video(arguments) {
+                Ok(content) => json!({ "content": content, "isError": false }),
+                Err(error) => tool_result(true, &format!("{error:#}")),
+            };
+        }
         let result = match name {
             SET_SLOT_TOOL_NAME => self.check_set_slot(arguments),
             UPDATE_CARDS_TOOL_NAME => self.check_update_cards(arguments),
@@ -469,6 +479,17 @@ fn show_visualization_tool() -> Value {
         "",
     );
     // It only shows a page that can't reach anything.
+    tool["annotations"]["readOnlyHint"] = json!(true);
+    tool
+}
+
+#[cfg(windows)]
+fn view_video_tool() -> Value {
+    let mut tool = tool_definition(
+        crate::video::VIEW_VIDEO_TOOL_NAME,
+        schemars::schema_for!(crate::video::ViewVideoInput),
+        "",
+    );
     tool["annotations"]["readOnlyHint"] = json!(true);
     tool
 }
@@ -780,17 +801,18 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        assert_eq!(
-            names,
-            [
-                SET_SLOT_TOOL_NAME,
-                UPDATE_CARDS_TOOL_NAME,
-                SAVE_MOD_TOOL_NAME,
-                GUIDE_TOOL_NAME,
-                INSTRUCTIONS_TOOL_NAME,
-                SHOW_VISUALIZATION_TOOL_NAME
-            ]
-        );
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut expected = vec![
+            SET_SLOT_TOOL_NAME,
+            UPDATE_CARDS_TOOL_NAME,
+            SAVE_MOD_TOOL_NAME,
+            GUIDE_TOOL_NAME,
+            INSTRUCTIONS_TOOL_NAME,
+            SHOW_VISUALIZATION_TOOL_NAME,
+        ];
+        #[cfg(windows)]
+        expected.push(crate::video::VIEW_VIDEO_TOOL_NAME);
+        assert_eq!(names, expected);
         for tool in response["result"]["tools"].as_array().into_iter().flatten() {
             assert!(tool["inputSchema"].is_object(), "{tool}");
             assert!(
@@ -844,10 +866,11 @@ mod tests {
         };
         assert_eq!(suggest(&server, &project)["isError"], true);
         assert!(!server.instructions().contains("suggest_project"));
+        let tool_count = server.tools().len();
 
         server.projects_file = Some(projects_file);
         assert!(server.instructions().contains("suggest_project"));
-        assert_eq!(server.tools().len(), 8);
+        assert_eq!(server.tools().len(), tool_count + 2);
         let list = server.call_tool(&json!({"name": LIST_PROJECTS_TOOL_NAME}));
         let list = list["content"][0]["text"].as_str().unwrap_or_default();
         assert!(list.contains("shop"), "{list}");

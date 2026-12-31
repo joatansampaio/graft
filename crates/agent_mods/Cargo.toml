@@ -33,6 +33,11 @@ ui.workspace = true
 ui_input.workspace = true
 util.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+base64.workspace = true
+image.workspace = true
+windows = { workspace = true, features = ["Win32_Media_MediaFoundation"] }
+
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
