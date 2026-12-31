@@ -124,14 +124,19 @@ impl Server {
     }
 
     fn tools(&self) -> Vec<Value> {
-        let mut tools = vec![
-            set_slot_tool(),
-            update_cards_tool(),
+        let mut tools = Vec::new();
+        // Their schemas describe every slot component and cost an agent about 17,000 tokens of
+        // context per request, which only pays off when there is a mod to fill.
+        if self.visible_mods().next().is_some() {
+            tools.push(set_slot_tool());
+            tools.push(update_cards_tool());
+        }
+        tools.extend([
             save_mod_tool(),
             guide_tool(),
             instructions_tool(),
             show_visualization_tool(),
-        ];
+        ]);
         #[cfg(windows)]
         tools.push(view_video_tool());
         if self.projects_file.is_some() {
@@ -234,8 +239,7 @@ impl Server {
             ));
         }
         if !any {
-            instructions
-                .push_str("None are turned on. Don't call set_mod_slot or update_mod_cards.\n");
+            instructions.push_str("None are turned on.\n");
         }
         instructions
     }
@@ -567,10 +571,88 @@ fn save_mod_tool() -> Value {
         schemars::schema_for!(SaveModInput),
         "Create or change one of the user's Graft mods.",
     );
+    // The startup content would pull in the schema of every slot component, about 10,000 tokens
+    // that every request carries. mod_guide documents the components, and saving checks them.
+    tool["inputSchema"]["$defs"]["ModManifest"]["properties"]["startup"] = json!({
+        "type": "object",
+        "description": "What the mod shows as soon as a conversation opens, before the agent does \
+            anything. Use it for a mod that should always be there, such as a side panel with a \
+            \"Load my work\" button. Leave it out otherwise.",
+        "properties": {
+            "band": {
+                "type": "object",
+                "description": "Shown in the band: a slot content object, as set_mod_slot takes \
+                    it. mod_guide lists its components. Only for mods that declare the band slot.",
+            },
+            "panel": {
+                "type": "object",
+                "description": "Shown in the side panel, so the panel opens with every \
+                    conversation: a slot content object, as set_mod_slot takes it. mod_guide \
+                    lists its components. Only for mods that declare the panel slot.",
+            },
+            "command": {
+                "type": "string",
+                "description": "A command from the mod's `commands` that runs whenever a \
+                    conversation opens, so the slot fills with live data without asking the \
+                    agent.",
+            },
+        },
+        "additionalProperties": false,
+    });
+    remove_unreferenced_definitions(&mut tool["inputSchema"]);
     // With `replace`, it overwrites a mod file.
     tool["annotations"]["destructiveHint"] = json!(true);
     tool["annotations"]["idempotentHint"] = json!(false);
     tool
+}
+
+/// Drops the `$defs` entries that nothing outside `$defs`, directly or through other
+/// definitions, refers to.
+fn remove_unreferenced_definitions(schema: &mut Value) {
+    fn collect_references(value: &Value, references: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if key == "$ref"
+                        && let Some(name) = child.as_str().and_then(|r| r.strip_prefix("#/$defs/"))
+                    {
+                        references.push(name.to_string());
+                    } else {
+                        collect_references(child, references);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect_references(item, references);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(definitions) = schema.get("$defs").and_then(Value::as_object).cloned() else {
+        return;
+    };
+    let mut pending = Vec::new();
+    if let Value::Object(map) = &*schema {
+        for (key, child) in map {
+            if key != "$defs" {
+                collect_references(child, &mut pending);
+            }
+        }
+    }
+    let mut reachable = HashSet::default();
+    while let Some(name) = pending.pop() {
+        if reachable.insert(name.clone())
+            && let Some(definition) = definitions.get(&name)
+        {
+            collect_references(definition, &mut pending);
+        }
+    }
+    if let Some(Value::Object(definitions)) = schema.get_mut("$defs") {
+        definitions.retain(|name, _| reachable.contains(name));
+    }
 }
 
 fn tool_definition(name: &str, schema: schemars::Schema, fallback_description: &str) -> Value {
@@ -823,6 +905,59 @@ mod tests {
             );
         }
         assert!(response["result"]["tools"][0]["inputSchema"].is_object());
+    }
+
+    #[test]
+    fn offers_slot_tools_only_with_a_mod_turned_on() {
+        let names = |server: &Server| {
+            server
+                .tools()
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        let with_mod = names(&test_server(&[]));
+        assert!(with_mod.iter().any(|name| name == SET_SLOT_TOOL_NAME));
+        assert!(with_mod.iter().any(|name| name == UPDATE_CARDS_TOOL_NAME));
+
+        let server = test_server(&["tickets"]);
+        let without_mod = names(&server);
+        assert!(!without_mod.iter().any(|name| name == SET_SLOT_TOOL_NAME));
+        assert!(!without_mod.iter().any(|name| name == UPDATE_CARDS_TOOL_NAME));
+        assert!(without_mod.iter().any(|name| name == SAVE_MOD_TOOL_NAME));
+        assert!(server.instructions().contains("None are turned on."));
+    }
+
+    #[test]
+    fn save_mod_schema_stays_small_and_complete() {
+        let tool = save_mod_tool();
+        let size = tool.to_string().len();
+        assert!(size < 16_000, "save_mod's definition is {size} characters");
+
+        let schema = &tool["inputSchema"];
+        let definitions = schema["$defs"].as_object().cloned().unwrap_or_default();
+        assert!(definitions.contains_key("ModManifest"));
+        assert!(!definitions.contains_key("SlotContent"));
+        let mut references = Vec::<String>::new();
+        let mut pending = vec![schema.clone()];
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::Object(map) => {
+                    for (key, child) in map {
+                        match child.as_str() {
+                            Some(reference) if key == "$ref" => references.push(reference.into()),
+                            _ => pending.push(child),
+                        }
+                    }
+                }
+                Value::Array(items) => pending.extend(items),
+                _ => {}
+            }
+        }
+        for reference in references {
+            let name = reference.strip_prefix("#/$defs/").unwrap_or(&reference);
+            assert!(definitions.contains_key(name), "dangling {reference}");
+        }
     }
 
     #[test]

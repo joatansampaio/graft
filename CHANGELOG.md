@@ -16,6 +16,7 @@ Add new work under "Unreleased" as it lands. Move it under a date heading when y
 ### Fixed
 
 - Multi-line text boxes in mods show what you type.
+- Agents and their subagents start faster. Graft's own tools now take about 3,500 tokens of every request instead of about 29,000: the mod slot tools only appear when a mod is turned on, and `save_mod` no longer carries every component's description. A local model's subagent test went from 84 to 37 seconds.
 
 ## 2026-12-29
 
